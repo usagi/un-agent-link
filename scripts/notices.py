@@ -20,7 +20,7 @@ def graph():
             "--filter-platform", triple,
         ], cwd=ROOT)
         for p in json.loads(raw)["packages"]:
-            if p["source"]:
+            if p["source"] or Path(p["manifest_path"]).is_relative_to(ROOT / "vendor"):
                 crates.setdefault(p["id"], (p, []))[1].append(platform)
     return sorted(crates.values(), key=lambda x: (x[0]["name"], x[0]["version"]))
 

@@ -11,10 +11,12 @@ categories = ["network-programming", "asynchronous"]
 
 [features]
 default = []
-zenoh-transport = ["dep:zenoh", "dep:base64", "dep:serde_json"]
+zenoh-transport = ["dep:zenoh", "dep:serde_json"]
+test-helpers = []
 
 [dependencies]
-base64 = { version = "0.22", optional = true }
+base64 = "0.22"
+ring = "0.17"
 serde_json = { version = "1", optional = true }
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }

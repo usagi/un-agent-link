@@ -170,6 +170,15 @@ impl AdminSyncQueueLimits {
                 "admin_and_sync max_items and max_bytes must be non-zero",
             ));
         }
+        if self.reserved_sync_items == 0
+            || self.reserved_sync_bytes == 0
+            || self.reserved_renew_items == 0
+            || self.reserved_renew_bytes == 0
+        {
+            return Err(TransportError::InvalidConfig(
+                "admin_and_sync lane reservations must be non-zero",
+            ));
+        }
         if self
             .reserved_sync_items
             .saturating_add(self.reserved_renew_items)
@@ -281,6 +290,8 @@ enum LaneStorage<T> {
         limits: AdminSyncQueueLimits,
         sync_items: VecDeque<StoredItem<T>>,
         sync_bytes: usize,
+        /// `CaRenewCommit` prioritized ahead of `CaRenew` inside the renew turn.
+        renew_commit_items: VecDeque<StoredItem<T>>,
         renew_items: VecDeque<StoredItem<T>>,
         renew_bytes: usize,
         prefer_sync_next: bool,
@@ -294,7 +305,7 @@ struct QueueState<T> {
 }
 
 /// Single bounded inbound queue enforcing raw size cap, item cap, byte budget,
-/// and `Full` vs `Closed` distinction.
+/// multi-consumer safe notification, and `Full` vs `Closed` distinction.
 pub struct InboundQueue<T> {
     kind: QueueKind,
     clock: Arc<dyn Clock>,
@@ -330,6 +341,7 @@ impl<T> InboundQueue<T> {
                     limits,
                     sync_items: VecDeque::new(),
                     sync_bytes: 0,
+                    renew_commit_items: VecDeque::new(),
                     renew_items: VecDeque::new(),
                     renew_bytes: 0,
                     prefer_sync_next: true,
@@ -388,6 +400,7 @@ impl<T> InboundQueue<T> {
                 limits,
                 sync_items,
                 sync_bytes,
+                renew_commit_items,
                 renew_items,
                 renew_bytes,
                 ..
@@ -395,12 +408,12 @@ impl<T> InboundQueue<T> {
                 let is_sync = purpose == Purpose::StateSync;
                 let total_after_items = current_depth.saturating_add(1);
                 let total_after_bytes = bytes_used.saturating_add(raw_bytes);
+                let renew_count = renew_commit_items.len().saturating_add(renew_items.len());
                 if total_after_items > limits.max_items || total_after_bytes > limits.max_bytes {
                     false
                 } else if is_sync {
-                    let needed_renew_items = limits
-                        .reserved_renew_items
-                        .saturating_sub(renew_items.len());
+                    let needed_renew_items =
+                        limits.reserved_renew_items.saturating_sub(renew_count);
                     let needed_renew_bytes =
                         limits.reserved_renew_bytes.saturating_sub(*renew_bytes);
                     if total_after_items.saturating_add(needed_renew_items) > limits.max_items
@@ -422,7 +435,11 @@ impl<T> InboundQueue<T> {
                         false
                     } else {
                         *renew_bytes = renew_bytes.saturating_add(raw_bytes);
-                        renew_items.push_back(stored);
+                        if purpose == Purpose::CaRenewCommit {
+                            renew_commit_items.push_back(stored);
+                        } else {
+                            renew_items.push_back(stored);
+                        }
                         true
                     }
                 }
@@ -443,27 +460,41 @@ impl<T> InboundQueue<T> {
 
     /// Non-blocking receive; returns `None` when empty.
     pub fn try_recv(&self) -> Option<QueuedItem<T>> {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let stored = pop_locked(&mut guard.storage)?;
-        let now_ms = self.clock.now_ms();
-        let wait_ms = now_ms.saturating_sub(stored.enqueued_at_ms);
-        guard.metrics.current_depth = guard.metrics.current_depth.saturating_sub(1);
-        guard.metrics.bytes_used = guard.metrics.bytes_used.saturating_sub(stored.raw_bytes);
-        guard.metrics.last_queue_wait_ms = wait_ms;
-        guard.metrics.max_queue_wait_ms = guard.metrics.max_queue_wait_ms.max(wait_ms);
-        Some(QueuedItem {
-            purpose: stored.purpose,
-            raw_bytes: stored.raw_bytes,
-            enqueued_at_ms: stored.enqueued_at_ms,
-            queue_wait_ms: wait_ms,
-            item: stored.item,
-        })
+        let (queued, has_more) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let stored = pop_locked(&mut guard.storage)?;
+            let now_ms = self.clock.now_ms();
+            let wait_ms = now_ms.saturating_sub(stored.enqueued_at_ms);
+            guard.metrics.current_depth = guard.metrics.current_depth.saturating_sub(1);
+            guard.metrics.bytes_used = guard.metrics.bytes_used.saturating_sub(stored.raw_bytes);
+            guard.metrics.last_queue_wait_ms = wait_ms;
+            guard.metrics.max_queue_wait_ms = guard.metrics.max_queue_wait_ms.max(wait_ms);
+            let more = guard.metrics.current_depth > 0;
+            (
+                QueuedItem {
+                    purpose: stored.purpose,
+                    raw_bytes: stored.raw_bytes,
+                    enqueued_at_ms: stored.enqueued_at_ms,
+                    queue_wait_ms: wait_ms,
+                    item: stored.item,
+                },
+                more,
+            )
+        };
+        if has_more {
+            // Ensure another concurrently parked consumer is woken when backlog remains.
+            self.notify.notify_one();
+        }
+        Some(queued)
     }
 
     /// Waits asynchronously for the next item; returns `None` only after close and drain.
+    /// Uses `enable()` before checking queue state to avoid multi-consumer lost wakeups.
     pub async fn recv(&self) -> Option<QueuedItem<T>> {
         loop {
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             if let Some(item) = self.try_recv() {
                 return Some(item);
             }
@@ -509,12 +540,14 @@ fn pop_locked<T>(storage: &mut LaneStorage<T>) -> Option<StoredItem<T>> {
         LaneStorage::AdminSync {
             sync_items,
             sync_bytes,
+            renew_commit_items,
             renew_items,
             renew_bytes,
             prefer_sync_next,
             ..
         } => {
-            let take_sync = match (sync_items.is_empty(), renew_items.is_empty()) {
+            let renew_empty = renew_commit_items.is_empty() && renew_items.is_empty();
+            let take_sync = match (sync_items.is_empty(), renew_empty) {
                 (true, true) => return None,
                 (false, true) => true,
                 (true, false) => false,
@@ -529,7 +562,10 @@ fn pop_locked<T>(storage: &mut LaneStorage<T>) -> Option<StoredItem<T>> {
                 *sync_bytes = sync_bytes.saturating_sub(item.raw_bytes);
                 Some(item)
             } else {
-                let item = renew_items.pop_front()?;
+                // Prioritize CaRenewCommit ahead of CaRenew inside the renew turn.
+                let item = renew_commit_items
+                    .pop_front()
+                    .or_else(|| renew_items.pop_front())?;
                 *renew_bytes = renew_bytes.saturating_sub(item.raw_bytes);
                 Some(item)
             }
@@ -659,7 +695,7 @@ impl TokenBucket {
     }
 }
 
-/// Pre-verification per-transport-peer rate limiter configuration (§4.2).
+/// Pre-verification rate limiter configuration (§4.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PreAuthRateLimitConfig {
     pub tokens_per_sec: u32,
@@ -688,7 +724,11 @@ impl PreAuthRateLimitConfig {
     }
 }
 
-/// Bounded per-transport-peer token bucket applied before signature verification (§4.2).
+/// Bounded per-key token bucket applied before signature verification (§4.2).
+///
+/// When used with a backend that exposes per-peer transport IDs (such as `InMemoryBus`),
+/// enforces per-peer fairness. On stable Zenoh 1.10.2 callbacks where peer identity is
+/// not exposed, acts as a global per-purpose ingress cap.
 pub struct PreAuthPeerLimiter {
     config: PreAuthRateLimitConfig,
     clock: Arc<dyn Clock>,
@@ -731,6 +771,7 @@ impl PreAuthPeerLimiter {
 }
 
 /// Post-verification per-`sender_node` fairness configuration (§4.2).
+/// Enforced by the daemon after `un-agent-link-protocol` signature verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PostAuthSenderConfig {
     pub max_concurrent_per_sender: usize,
@@ -889,6 +930,7 @@ impl Drop for SenderConcurrencyPermit {
 }
 
 /// Bounded in-flight byte budget guarding simultaneous decrypt/decompress buffers (§4.1).
+/// Enforced by the daemon during post-dequeue payload processing.
 pub struct InFlightByteBudget {
     max_bytes: usize,
     used_bytes: Arc<Mutex<usize>>,

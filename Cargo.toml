@@ -67,3 +67,6 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globa
 
 [profile.release]
 strip = "symbols"
+
+[patch.crates-io]
+zenoh-link-tls = { path = "vendor/zenoh-link-tls" }

@@ -1,5 +1,6 @@
-//! Shared transport types, connection modes, standalone policy, live-reload backoff,
-//! and the deterministic `InMemoryBackend` fault-injection harness (`docs/zenoh-transport.md` §3, §5.1).
+//! Shared transport types, connection modes, credential verification, standalone policy,
+//! live-reload backoff, and the deterministic `InMemoryBackend` fault-injection harness
+//! (`docs/zenoh-transport.md` §3, §5.1).
 
 use crate::error::TransportError;
 use crate::keys::{KeyExprV2, max_reply_bytes};
@@ -8,15 +9,25 @@ use crate::queue::{
     PreAuthRateLimitConfig, QueuedItem, SystemClock, TransportPeerId,
 };
 use crate::scheduler::{OutboundMetrics, OutboundScheduler, OutboundSchedulerConfig};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::net::{SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
+use un_agent_link_protocol::cert::{
+    VerifiedLeafCert, parse_single_cert_pem, verify_ca_cert, verify_leaf_cert,
+};
 use un_agent_link_protocol::crypto::sha256;
 use un_agent_link_protocol::{ClusterId, NodeName, Purpose};
 use zeroize::Zeroizing;
+
+/// Default hard cap on replies collected from a wildcard `node/*/info` query.
+pub const MAX_WILDCARD_REPLIES: usize = 256;
 
 /// Strategy for reloading renewed TLS credentials (§3.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +75,8 @@ impl Default for ConnectionMode {
 }
 
 impl ConnectionMode {
-    /// Validates that all endpoints use `tls/` with a valid non-empty authority.
+    /// Validates that all endpoints are strict `tls/<host>:<port>` without query or
+    /// fragment overrides (`?`, `#`, `@`, whitespace, control characters) (§3.2).
     pub fn validate(&self) -> Result<(), TransportError> {
         match self {
             Self::Auto { .. } => Ok(()),
@@ -75,7 +87,7 @@ impl ConnectionMode {
                     ));
                 }
                 for ep in listen {
-                    validate_tls_endpoint(ep)?;
+                    validate_tls_endpoint(ep, true)?;
                 }
                 Ok(())
             }
@@ -86,7 +98,7 @@ impl ConnectionMode {
                     ));
                 }
                 for ep in connect {
-                    validate_tls_endpoint(ep)?;
+                    validate_tls_endpoint(ep, false)?;
                 }
                 Ok(())
             }
@@ -98,8 +110,11 @@ impl ConnectionMode {
                         "ExplicitBoth requires non-empty listen and connect endpoints",
                     ));
                 }
-                for ep in listen.iter().chain(connect.iter()) {
-                    validate_tls_endpoint(ep)?;
+                for ep in listen {
+                    validate_tls_endpoint(ep, true)?;
+                }
+                for ep in connect {
+                    validate_tls_endpoint(ep, false)?;
                 }
                 Ok(())
             }
@@ -116,7 +131,11 @@ impl ConnectionMode {
         match self {
             Self::Auto { .. } | Self::OutboundOnly { .. } => ReloadStrategy::DualSessionSwap,
             Self::ExplicitListen { listen, .. } | Self::ExplicitBoth { listen, .. } => {
-                if listen.iter().all(|ep| ep.ends_with(":0")) {
+                if !listen.is_empty()
+                    && listen
+                        .iter()
+                        .all(|ep| parse_tls_port(ep).is_ok_and(|port| port == 0))
+                {
                     ReloadStrategy::DualSessionSwap
                 } else {
                     ReloadStrategy::StopThenRebind
@@ -126,7 +145,19 @@ impl ConnectionMode {
     }
 }
 
-fn validate_tls_endpoint(ep: &str) -> Result<(), TransportError> {
+/// Strictly parses `tls/<host>:<port>` and rejects any `?`/`#`/`@`/`/` suffix that
+/// could override Zenoh TLS configuration parameters such as `#enable_mtls=false` (§3.2).
+pub fn validate_tls_endpoint(ep: &str, allow_port_zero: bool) -> Result<u16, TransportError> {
+    let port = parse_tls_port(ep)?;
+    if !allow_port_zero && port == 0 {
+        return Err(TransportError::InvalidConfig(
+            "connect endpoint port must be non-zero",
+        ));
+    }
+    Ok(port)
+}
+
+fn parse_tls_port(ep: &str) -> Result<u16, TransportError> {
     let Some(authority) = ep.strip_prefix("tls/") else {
         return Err(TransportError::InvalidConfig(
             "all endpoints must start with tls/",
@@ -135,13 +166,61 @@ fn validate_tls_endpoint(ep: &str) -> Result<(), TransportError> {
     if authority.is_empty()
         || authority
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '@' | '/'))
     {
         return Err(TransportError::InvalidConfig(
-            "invalid tls/ endpoint authority",
+            "invalid characters or parameter suffix in tls/ endpoint",
         ));
     }
-    Ok(())
+    let (_, port_str) = authority
+        .rsplit_once(':')
+        .ok_or(TransportError::InvalidConfig(
+            "tls/ endpoint must include :port",
+        ))?;
+    // Reject leading zeros or signs (e.g. "+7447", "007447") for all address families.
+    if port_str.is_empty()
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+        || (port_str.len() > 1 && port_str.starts_with('0'))
+    {
+        return Err(TransportError::InvalidConfig(
+            "non-canonical port in tls/ endpoint",
+        ));
+    }
+    if let Ok(addr) = authority.parse::<SocketAddrV4>() {
+        return Ok(addr.port());
+    }
+    if let Ok(addr) = authority.parse::<SocketAddrV6>() {
+        return Ok(addr.port());
+    }
+    // Hostname:port (strict RFC-1123 ASCII labels).
+    let (host, _) = authority
+        .rsplit_once(':')
+        .ok_or(TransportError::InvalidConfig(
+            "tls/ endpoint must include :port",
+        ))?;
+    if !is_valid_hostname(host) {
+        return Err(TransportError::InvalidConfig(
+            "invalid hostname in tls/ endpoint",
+        ));
+    }
+    port_str
+        .parse::<u16>()
+        .map_err(|_| TransportError::InvalidConfig("invalid port in tls/ endpoint"))
+}
+
+fn is_valid_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 /// Mutual TLS PEM credentials for Protocol v2 links.
@@ -173,6 +252,7 @@ impl TlsCredentials {
         }
     }
 
+    /// Basic non-empty check used by config validation.
     pub fn validate(&self) -> Result<(), TransportError> {
         if self.ca_pem.is_empty() || self.cert_pem.is_empty() || self.key_pem.is_empty() {
             return Err(TransportError::InvalidConfig(
@@ -182,10 +262,80 @@ impl TlsCredentials {
         Ok(())
     }
 
-    /// Computes SHA-256 fingerprint of `cert_pem` for credential-mismatch detection (§3.4).
-    pub fn cert_fingerprint_sha256(&self) -> [u8; 32] {
-        sha256(&self.cert_pem)
+    /// Strictly validates CA cert, leaf cert chain, validity window, expected CN,
+    /// and private-key match before opening a TLS session (fail closed, §3.2, §3.4).
+    pub fn validate_for_node(
+        &self,
+        expected_node: &NodeName,
+        now_unix: u64,
+    ) -> Result<VerifiedLeafCert, TransportError> {
+        self.validate()?;
+        let ca_der = parse_single_cert_pem(&self.ca_pem)?;
+        let _ca_pub = verify_ca_cert(&ca_der, now_unix)?;
+        let leaf_der = parse_single_cert_pem(&self.cert_pem)?;
+        let leaf = verify_leaf_cert(&ca_der, &leaf_der, expected_node, now_unix)?;
+        let key_der = parse_single_pkcs8_key_pem(&self.key_pem)?;
+        let kp = Ed25519KeyPair::from_pkcs8_maybe_unchecked(&key_der)
+            .map_err(|_| TransportError::InvalidConfig("invalid Ed25519 PKCS#8 private key"))?;
+        if kp.public_key().as_ref() != leaf.ed25519_pub.as_slice() {
+            return Err(TransportError::InvalidConfig(
+                "TLS private key does not match leaf certificate public key",
+            ));
+        }
+        Ok(leaf)
     }
+
+    /// Computes canonical SHA-256 fingerprint of the leaf certificate DER when valid PEM,
+    /// avoiding false mismatches across LF/CRLF line endings.
+    pub fn cert_fingerprint_sha256(&self) -> [u8; 32] {
+        if let Ok(der) = parse_single_cert_pem(&self.cert_pem) {
+            sha256(&der)
+        } else {
+            sha256(&self.cert_pem)
+        }
+    }
+}
+
+fn parse_single_pkcs8_key_pem(pem_bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, TransportError> {
+    let text = std::str::from_utf8(pem_bytes)
+        .map_err(|_| TransportError::InvalidConfig("private key PEM must be valid UTF-8"))?;
+    let mut b64 = Zeroizing::new(String::new());
+    let mut in_block = false;
+    let mut saw_block = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == "-----BEGIN PRIVATE KEY-----" {
+            if saw_block || in_block {
+                return Err(TransportError::InvalidConfig(
+                    "multiple private key blocks in PEM",
+                ));
+            }
+            in_block = true;
+            continue;
+        }
+        if trimmed == "-----END PRIVATE KEY-----" {
+            if !in_block {
+                return Err(TransportError::InvalidConfig(
+                    "unexpected END PRIVATE KEY marker",
+                ));
+            }
+            in_block = false;
+            saw_block = true;
+            continue;
+        }
+        if in_block {
+            b64.push_str(trimmed);
+        }
+    }
+    if !saw_block || in_block || b64.is_empty() {
+        return Err(TransportError::InvalidConfig(
+            "expected a single PKCS#8 PRIVATE KEY PEM block",
+        ));
+    }
+    let der = BASE64
+        .decode(b64.as_bytes())
+        .map_err(|_| TransportError::InvalidConfig("invalid base64 in private key PEM"))?;
+    Ok(Zeroizing::new(der))
 }
 
 /// Complete configuration for opening a Protocol v2 transport node.
@@ -195,6 +345,10 @@ pub struct TransportConfig {
     pub local_node: NodeName,
     pub mode: ConnectionMode,
     pub tls: TlsCredentials,
+    /// Known cluster member CNs permitted by per-CN ACL rules (§3.2).
+    pub allowed_peers: BTreeSet<NodeName>,
+    /// Revoked cluster member CNs excluded from ACL rules (§3.2).
+    pub revoked_peers: BTreeSet<NodeName>,
     pub queues: InboundQueuesConfig,
     pub pre_auth_limiter: PreAuthRateLimitConfig,
     pub outbound: OutboundSchedulerConfig,
@@ -208,6 +362,15 @@ impl TransportConfig {
         self.pre_auth_limiter.validate()?;
         self.outbound.validate()?;
         Ok(())
+    }
+
+    /// Returns `allowed_peers` minus `revoked_peers` and `local_node`.
+    pub fn effective_allowed_peers(&self) -> BTreeSet<NodeName> {
+        self.allowed_peers
+            .iter()
+            .filter(|n| *n != &self.local_node && !self.revoked_peers.contains(*n))
+            .cloned()
+            .collect()
     }
 }
 
@@ -229,7 +392,7 @@ pub enum ArtifactSendRoute {
 /// Enforces the `artifact send` non-listening rule (§3.3).
 ///
 /// - Never silently bypasses a live daemon on `IpcError`.
-/// - Standalone mode requires `DaemonAbsent`, explicit opt-in, and an explicit target endpoint.
+/// - Standalone mode requires `DaemonAbsent`, explicit opt-in, and an explicit non-zero target.
 pub fn decide_artifact_transport(
     probe: &IpcProbeResult,
     allow_standalone: bool,
@@ -251,16 +414,27 @@ pub fn decide_artifact_transport(
                     "standalone mode requires an explicit tls/ target endpoint",
                 ));
             };
-            validate_tls_endpoint(target)?;
+            validate_tls_endpoint(target, false)?;
             Ok(ArtifactSendRoute::StandaloneOutboundOnly)
         }
     }
 }
 
+/// Serializable snapshot of `ReloadBackoffState` persisted outside the session object (§3.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReloadBackoffSnapshot {
+    pub active_cert_sha256: Option<[u8; 32]>,
+    pub persisted_cert_sha256: [u8; 32],
+    pub consecutive_failures: u32,
+    pub next_retry_at_ms: Option<u64>,
+    pub base_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+}
+
 /// Persisted-outside-session backoff and mismatch state for live TLS reload (§3.4).
 #[derive(Debug, Clone)]
 pub struct ReloadBackoffState {
-    active_cert_sha256: [u8; 32],
+    active_cert_sha256: Option<[u8; 32]>,
     persisted_cert_sha256: [u8; 32],
     consecutive_failures: u32,
     next_retry_at_ms: Option<u64>,
@@ -273,7 +447,7 @@ impl ReloadBackoffState {
         let base = base_backoff_ms.max(1);
         let max = max_backoff_ms.max(base);
         Self {
-            active_cert_sha256: initial_cert_sha256,
+            active_cert_sha256: Some(initial_cert_sha256),
             persisted_cert_sha256: initial_cert_sha256,
             consecutive_failures: 0,
             next_retry_at_ms: None,
@@ -282,13 +456,49 @@ impl ReloadBackoffState {
         }
     }
 
+    pub fn from_snapshot(snap: ReloadBackoffSnapshot) -> Self {
+        let base = snap.base_backoff_ms.max(1);
+        let max = snap.max_backoff_ms.max(base);
+        Self {
+            active_cert_sha256: snap.active_cert_sha256,
+            persisted_cert_sha256: snap.persisted_cert_sha256,
+            consecutive_failures: snap.consecutive_failures,
+            next_retry_at_ms: snap.next_retry_at_ms,
+            base_backoff_ms: base,
+            max_backoff_ms: max,
+        }
+    }
+
+    pub const fn snapshot(&self) -> ReloadBackoffSnapshot {
+        ReloadBackoffSnapshot {
+            active_cert_sha256: self.active_cert_sha256,
+            persisted_cert_sha256: self.persisted_cert_sha256,
+            consecutive_failures: self.consecutive_failures,
+            next_retry_at_ms: self.next_retry_at_ms,
+            base_backoff_ms: self.base_backoff_ms,
+            max_backoff_ms: self.max_backoff_ms,
+        }
+    }
+
     pub fn set_persisted_cert_sha256(&mut self, sha: [u8; 32]) {
         self.persisted_cert_sha256 = sha;
     }
 
+    pub const fn active_cert_sha256(&self) -> Option<[u8; 32]> {
+        self.active_cert_sha256
+    }
+
+    pub const fn persisted_cert_sha256(&self) -> [u8; 32] {
+        self.persisted_cert_sha256
+    }
+
+    pub const fn next_retry_at_ms(&self) -> Option<u64> {
+        self.next_retry_at_ms
+    }
+
     /// Returns `true` when persisted credentials differ from the active TLS session (`doctor`).
     pub fn has_credential_mismatch(&self) -> bool {
-        self.active_cert_sha256 != self.persisted_cert_sha256
+        self.active_cert_sha256 != Some(self.persisted_cert_sha256)
     }
 
     pub fn should_attempt_reload(&self, now_ms: u64) -> bool {
@@ -296,6 +506,11 @@ impl ReloadBackoffState {
             return false;
         }
         self.next_retry_at_ms.is_none_or(|t| now_ms >= t)
+    }
+
+    /// Marks the active session stopped (e.g., after closing old session before a failed rebind).
+    pub fn mark_inactive(&mut self) {
+        self.active_cert_sha256 = None;
     }
 
     pub fn record_failure(&mut self, now_ms: u64) {
@@ -309,11 +524,14 @@ impl ReloadBackoffState {
         self.next_retry_at_ms = Some(now_ms.saturating_add(delay));
     }
 
+    /// Records the newly activated session certificate fingerprint WITHOUT overwriting
+    /// `persisted_cert_sha256` (so a concurrent newer persistence update stays visible).
     pub fn record_success(&mut self, active_cert_sha256: [u8; 32]) {
-        self.active_cert_sha256 = active_cert_sha256;
-        self.persisted_cert_sha256 = active_cert_sha256;
-        self.consecutive_failures = 0;
-        self.next_retry_at_ms = None;
+        self.active_cert_sha256 = Some(active_cert_sha256);
+        if !self.has_credential_mismatch() {
+            self.consecutive_failures = 0;
+            self.next_retry_at_ms = None;
+        }
     }
 
     pub const fn consecutive_failures(&self) -> u32 {
@@ -324,26 +542,40 @@ impl ReloadBackoffState {
 /// Reply handle for a single inbound query.
 ///
 /// Dropping this handle without calling `send` performs a silent transport drop
-/// without signing `SignedAckV2` (§4.2).
+/// without signing `SignedAckV2` (§4.2). Calling `send` submits the encoded reply
+/// locally to the transport reply channel; it does not guarantee network delivery.
 pub struct ReplyHandle {
+    purpose: Purpose,
     tx: oneshot::Sender<Vec<u8>>,
 }
 
 impl fmt::Debug for ReplyHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ReplyHandle").finish()
+        f.debug_struct("ReplyHandle")
+            .field("purpose", &self.purpose)
+            .finish()
     }
 }
 
 impl ReplyHandle {
-    pub fn new(tx: oneshot::Sender<Vec<u8>>) -> Self {
-        Self { tx }
+    pub fn new(purpose: Purpose, tx: oneshot::Sender<Vec<u8>>) -> Self {
+        Self { purpose, tx }
     }
 
-    /// Sends raw encoded reply bytes back to the requester.
-    /// Returns `Err(bytes)` if the requester already timed out or disconnected.
-    pub fn send(self, bytes: Vec<u8>) -> Result<(), Vec<u8>> {
-        self.tx.send(bytes)
+    /// Validates reply size against the normative limit and submits bytes locally
+    /// to the transport reply queue. Returns `Err(TransportError::Backend(_))` if
+    /// the local receiver has already been dropped.
+    pub fn send(self, bytes: Vec<u8>) -> Result<(), TransportError> {
+        let max = max_reply_bytes(self.purpose);
+        if bytes.len() > max {
+            return Err(TransportError::ReplySizeLimit {
+                actual: bytes.len(),
+                max,
+            });
+        }
+        self.tx
+            .send(bytes)
+            .map_err(|_| TransportError::Backend("reply receiver closed".into()))
     }
 }
 
@@ -441,12 +673,17 @@ impl FaultPlan {
     }
 }
 
+enum PacketOp {
+    Publication,
+    Query(oneshot::Sender<Vec<u8>>),
+}
+
 struct PendingPacket {
     target: NodeName,
     raw_key: String,
     sender_peer: TransportPeerId,
     payload: Vec<u8>,
-    reply_tx: Option<oneshot::Sender<Vec<u8>>>,
+    op: PacketOp,
 }
 
 struct NodeSlot {
@@ -521,6 +758,39 @@ impl InMemoryBus {
         })
     }
 
+    /// Removes `node` from the bus registry and closes its inbound queues.
+    pub fn unregister_node(&self, node: &NodeName) {
+        let removed = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.reorder_buffers.retain(|(n, _), _| n != node);
+            state.nodes.remove(node)
+        };
+        if let Some(slot) = removed {
+            slot.queues.close_all();
+        }
+    }
+
+    /// Flushes any partially filled reorder buffers in reverse order.
+    pub fn flush_reorder_buffers(&self) {
+        let pending: Vec<(Arc<NodeSlot>, PendingPacket)> = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            let drained = std::mem::take(&mut state.reorder_buffers);
+            for ((target, _), mut buf) in drained {
+                if let Some(slot) = state.nodes.get(&target).cloned() {
+                    buf.reverse();
+                    for pkt in buf {
+                        out.push((Arc::clone(&slot), pkt));
+                    }
+                }
+            }
+            out
+        };
+        for (slot, pkt) in pending {
+            let _ = deliver_one(&slot, self.cluster_id, pkt);
+        }
+    }
+
     pub fn set_faults(&self, plan: FaultPlan) {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).faults = plan;
     }
@@ -552,7 +822,7 @@ impl InMemoryBus {
             .contains(&key)
     }
 
-    /// Directly injects a raw frame into `target` (useful for spoofed-key tests).
+    /// Directly injects a raw frame into `target` (useful for spoofed-key and queue tests).
     pub fn inject_raw_publication(
         &self,
         target: &NodeName,
@@ -647,7 +917,15 @@ fn deliver_query(
         return Err(TransportError::NoResponder);
     }
     let raw_len = payload.len();
-    if raw_len <= purpose.max_encoded_envelope_bytes() && !slot.pre_auth.allow(&peer_id) {
+    if raw_len > purpose.max_encoded_envelope_bytes() {
+        slot.queues.queue_for(purpose).record_oversize();
+        return Err(TransportError::SizeLimit {
+            purpose,
+            actual: raw_len,
+            max: purpose.max_encoded_envelope_bytes(),
+        });
+    }
+    if !slot.pre_auth.allow(&peer_id) {
         slot.queues.queue_for(purpose).record_rate_limited();
         return Err(TransportError::RateLimited);
     }
@@ -659,7 +937,7 @@ fn deliver_query(
             raw_key: raw_key.to_owned(),
             peer_id,
             payload,
-            reply: ReplyHandle::new(reply_tx),
+            reply: ReplyHandle::new(purpose, reply_tx),
         }),
     )
 }
@@ -770,7 +1048,7 @@ impl InMemoryNode {
                 raw_key: key.clone(),
                 sender_peer: peer_id.clone(),
                 payload: payload.clone(),
-                reply_tx: None,
+                op: PacketOp::Publication,
             })
             .await;
         }
@@ -778,6 +1056,9 @@ impl InMemoryNode {
     }
 
     /// Sends a unicast query scheduled via `OutboundScheduler` with strict size checks.
+    ///
+    /// Receiver-side `QueueFull`, `QueueClosed`, and `RateLimited` silently drop without
+    /// signing and appear to the caller as `NoResponder`, matching real Zenoh behavior (§4.2).
     pub async fn get_unicast(
         &self,
         key: &KeyExprV2,
@@ -821,19 +1102,27 @@ impl InMemoryNode {
                     .actions
                     .iter()
                     .any(|a| matches!(a, FaultAction::DropReply { .. }) && a.matches(purpose));
-                let delivered = deliver_with_faults(
+                if let Err(err) = deliver_with_faults(
                     &bus,
                     PendingPacket {
                         target: dest,
                         raw_key,
                         sender_peer: peer_id,
                         payload,
-                        reply_tx: Some(reply_tx),
+                        op: PacketOp::Query(reply_tx),
                     },
                     purpose,
                 )
-                .await;
-                delivered?;
+                .await
+                {
+                    return Err(match err {
+                        TransportError::QueueFull { .. }
+                        | TransportError::QueueClosed { .. }
+                        | TransportError::RateLimited
+                        | TransportError::InvalidKey(_) => TransportError::NoResponder,
+                        other => other,
+                    });
+                }
                 let bytes = reply_rx.await.map_err(|_| TransportError::NoResponder)?;
                 if drop_reply {
                     return Err(TransportError::NoResponder);
@@ -851,6 +1140,7 @@ impl InMemoryNode {
     }
 
     /// Sends a wildcard `node/*/info` query and collects bounded replies within `rpc_timeout`.
+    /// Deadline starts before dispatch so injected delays count against `rpc_timeout`.
     pub async fn get_wildcard_info(
         &self,
         payload: Vec<u8>,
@@ -864,6 +1154,18 @@ impl InMemoryNode {
                 max,
             });
         }
+        let _global = self.scheduler.acquire_global_permit(None).await?;
+        let deadline = tokio::time::Instant::now() + rpc_timeout;
+        let wild_raw = KeyExprV2::info_wildcard(self.bus.cluster_id).to_key_string();
+        let drop_reply = self
+            .bus
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .faults
+            .actions
+            .iter()
+            .any(|a| matches!(a, FaultAction::DropReply { .. }) && a.matches(Purpose::Info));
         let targets: Vec<NodeName> = self
             .bus
             .state
@@ -877,32 +1179,44 @@ impl InMemoryNode {
         let mut rxs = Vec::with_capacity(targets.len());
         let peer_id = TransportPeerId(format!("inmem:{}", self.name));
         for target in targets {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
             if self.bus.is_partitioned(&self.name, &target) {
                 continue;
             }
-            let key = KeyExprV2::info(self.bus.cluster_id, target.clone());
-            let raw_key = key.to_key_string();
+            let reply_key = KeyExprV2::info(self.bus.cluster_id, target.clone());
+            let reply_raw = reply_key.to_key_string();
             let (reply_tx, reply_rx) = oneshot::channel();
-            let delivered = deliver_with_faults(
-                &self.bus,
-                PendingPacket {
-                    target,
-                    raw_key: raw_key.clone(),
-                    sender_peer: peer_id.clone(),
-                    payload: payload.clone(),
-                    reply_tx: Some(reply_tx),
-                },
-                Purpose::Info,
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let delivered = tokio::time::timeout(
+                remaining,
+                deliver_with_faults(
+                    &self.bus,
+                    PendingPacket {
+                        target,
+                        raw_key: wild_raw.clone(),
+                        sender_peer: peer_id.clone(),
+                        payload: payload.clone(),
+                        op: PacketOp::Query(reply_tx),
+                    },
+                    Purpose::Info,
+                ),
             )
             .await;
-            if delivered.is_ok() {
-                rxs.push((key, raw_key, reply_rx));
+            if matches!(delivered, Ok(Ok(()))) {
+                rxs.push((reply_key, reply_raw, reply_rx));
             }
         }
-        let deadline = tokio::time::Instant::now() + rpc_timeout;
+        if drop_reply {
+            return Ok(Vec::new());
+        }
         let max_rep = max_reply_bytes(Purpose::Info);
         let mut replies = Vec::new();
         for (key, raw_key, rx) in rxs {
+            if replies.len() >= MAX_WILDCARD_REPLIES {
+                break;
+            }
             if let Ok(Ok(bytes)) = tokio::time::timeout_at(deadline, rx).await
                 && bytes.len() <= max_rep
             {
@@ -984,13 +1298,21 @@ async fn deliver_with_faults(
         return Ok(());
     }
     if copies > 1 {
+        let is_query = matches!(pkt.op, PacketOp::Query(_));
         for _ in 0..(copies - 1) {
+            let dup_op = if is_query {
+                // Keep duplicated queries as genuine InboundItem::Query items.
+                let (dummy_tx, _dummy_rx) = oneshot::channel();
+                PacketOp::Query(dummy_tx)
+            } else {
+                PacketOp::Publication
+            };
             let dup = PendingPacket {
                 target: pkt.target.clone(),
                 raw_key: pkt.raw_key.clone(),
                 sender_peer: pkt.sender_peer.clone(),
                 payload: pkt.payload.clone(),
-                reply_tx: None,
+                op: dup_op,
             };
             let _ = deliver_one(&slot, bus.cluster_id, dup);
         }
@@ -1003,8 +1325,8 @@ fn deliver_one(
     cluster_id: ClusterId,
     pkt: PendingPacket,
 ) -> Result<(), TransportError> {
-    match pkt.reply_tx {
-        Some(tx) => deliver_query(
+    match pkt.op {
+        PacketOp::Query(tx) => deliver_query(
             slot,
             cluster_id,
             &pkt.raw_key,
@@ -1012,6 +1334,8 @@ fn deliver_one(
             pkt.payload,
             tx,
         ),
-        None => deliver_publication(slot, cluster_id, &pkt.raw_key, pkt.sender_peer, pkt.payload),
+        PacketOp::Publication => {
+            deliver_publication(slot, cluster_id, &pkt.raw_key, pkt.sender_peer, pkt.payload)
+        }
     }
 }

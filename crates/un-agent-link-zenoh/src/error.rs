@@ -1,17 +1,37 @@
 //! Error types for the Protocol v2 Zenoh transport binding.
 
 use crate::queue::QueueKind;
-use un_agent_link_protocol::{ProtocolError, Purpose};
+use un_agent_link_protocol::{ProtocolError, Purpose, SignedAckV2};
 
 /// Reason why a caller must rediscover `IssuerEpochV2` (§2.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RediscoveryReason {
     /// Responder returned `SignedAckV2 { status: Rejected, subcode: NotActiveIssuer }`.
-    NotActiveIssuer,
+    /// The verified ACK is preserved so callers can inspect `detail_cbor` for the latest epoch.
+    NotActiveIssuer { ack: Box<SignedAckV2> },
     /// Renewal request timed out (e.g., queryable already undeclared after step-down).
     Timeout,
     /// No active queryable answered the renewal request.
     NoResponder,
+}
+
+/// Stage at which a stop-then-rebind live certificate reload failed (§3.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebindPhase {
+    CloseOld,
+    OpenNew,
+    RestoreIssuer,
+}
+
+/// Structured error returned by `reload_stop_then_rebind` so callers know
+/// exact session state and whether active-issuer role must be restored (§3.4).
+#[derive(Debug, thiserror::Error)]
+#[error("stop-then-rebind reload failed during {phase:?} (was_issuer={was_issuer}): {source}")]
+pub struct StopRebindError {
+    pub phase: RebindPhase,
+    pub was_issuer: bool,
+    #[source]
+    pub source: TransportError,
 }
 
 /// Transport-layer error returned by queue, scheduler, key, and backend operations.
@@ -36,7 +56,7 @@ pub enum TransportError {
     #[error("inbound queue {queue:?} is closed")]
     QueueClosed { queue: QueueKind },
 
-    #[error("request dropped by pre-auth peer rate limit")]
+    #[error("request dropped by pre-auth rate limit")]
     RateLimited,
 
     #[error("outbound queue wait deadline expired")]
@@ -44,6 +64,9 @@ pub enum TransportError {
 
     #[error("outbound RPC timeout expired after dispatch")]
     RpcTimeout,
+
+    #[error("outbound destination registry is at capacity")]
+    TooManyDestinations,
 
     #[error("no responder replied to query")]
     NoResponder,
@@ -68,7 +91,8 @@ pub enum TransportError {
 }
 
 impl TransportError {
-    /// Returns `true` when the error requires triggering `IssuerEpochV2` rediscovery (§2.2).
+    /// Returns `true` when a renewal operation error requires triggering
+    /// `IssuerEpochV2` rediscovery (§2.2).
     pub const fn should_rediscover_active_issuer(&self) -> bool {
         matches!(
             self,
@@ -77,5 +101,15 @@ impl TransportError {
                 | Self::NoResponder
                 | Self::RediscoveryRequired { .. }
         )
+    }
+
+    /// Returns the preserved `SignedAckV2` when rejected as `NotActiveIssuer`.
+    pub fn not_active_issuer_ack(&self) -> Option<&SignedAckV2> {
+        match self {
+            Self::RediscoveryRequired {
+                reason: RediscoveryReason::NotActiveIssuer { ack },
+            } => Some(ack),
+            _ => None,
+        }
     }
 }
