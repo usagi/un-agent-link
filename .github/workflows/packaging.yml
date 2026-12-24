@@ -13,11 +13,11 @@ jobs:
         include:
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            asset: un-packagemanager-1.0.0-linux-x86_64.tar.gz
+            asset: un-packagemanager-1.2.0-linux-x86_64.tar.gz
             option: --linux-kit
           - runner: windows-2025
             target: x86_64-pc-windows-msvc
-            asset: un-packagemanager-1.0.0-windows-x86_64.zip
+            asset: un-packagemanager-1.2.0-windows-x86_64.zip
             option: --msvc-kit
     runs-on: ${{ matrix.runner }}
     defaults:
@@ -48,7 +48,7 @@ jobs:
           OPTION: ${{ matrix.option }}
         run: |
           mkdir kit
-          curl -fsSL --retry 3 "https://github.com/usagi/un-packagemanager/releases/download/v1.0.0/$ASSET" -o "kit/$ASSET"
+          curl -fsSL --retry 3 "https://github.com/usagi/un-packagemanager/releases/download/1.2.0/$ASSET" -o "kit/$ASSET"
           cargo build --frozen --release -p un-agent-link --bin un-agent-link --target "$TARGET"
           PY=python3
           if [[ "$RUNNER_OS" == "Windows" ]]; then
