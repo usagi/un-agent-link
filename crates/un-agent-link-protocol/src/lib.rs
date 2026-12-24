@@ -25,8 +25,9 @@ pub mod state;
 
 pub use cert::{VerifiedLeafCert, VerifiedRecipient};
 pub use envelope::{
-    CachedOutcome, OpenedEnvelope, PayloadV2, ReplayCache, ReplayDecision, ReplayPermit,
-    SealedEnvelope, SentRequestContext, SignedAckV2, SignedEnvelopeV2, VerifiedEnvelope,
+    CachedOutcome, EnvelopeTarget, OpenedEnvelope, PayloadV2, ReplayCache, ReplayDecision,
+    ReplayPermit, SealedEnvelope, SentRequestContext, SignedAckV2, SignedEnvelopeV2,
+    VerifiedEnvelope,
 };
 pub use error::{
     PostAuthError, PreAuthError, ProtocolError, ReceiveDecision, VerifiedEnvelopeMeta,
@@ -34,7 +35,9 @@ pub use error::{
 pub use identity::{
     CertSerial, ClusterId, MailboxId, MailboxKey, NodeName, RequestId, SafeFilename,
 };
-pub use state::{DaemonTrustState, IssuanceSet, IssuerEpochStore, RevocationSet};
+pub use state::{
+    DaemonTrustState, IssuanceSet, IssuerEpochStore, RevocationInsertResult, RevocationSet,
+};
 
 /// Protocol magic bytes (`"UALP"`).
 pub const PROTOCOL_MAGIC: [u8; 4] = *b"UALP";
@@ -49,6 +52,8 @@ pub const MAX_CBOR_DEPTH: usize = 16;
 pub const MAX_CBOR_ELEMENTS: usize = 16_384;
 /// Maximum encrypted CA backup blob size in bytes (§7.5).
 pub const MAX_CA_BACKUP_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum cumulative CBOR element budget for `CaBackupV2` plaintext (§7.5).
+pub const MAX_CA_BACKUP_ELEMENTS: usize = 2_000_000;
 
 /// Clock skew forward tolerance in seconds (§5.4).
 pub const CLOCK_SKEW_FORWARD_SECS: u64 = 300;

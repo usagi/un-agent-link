@@ -3,9 +3,9 @@
 
 use crate::cbor::{CborValue, ClosedMap, decode, encode_map_entries};
 use crate::cert::VerifiedLeafCert;
-use crate::crypto::{Ed25519Keypair, ed25519_verify_strict, sha256};
+use crate::crypto::{Ed25519Keypair, ed25519_verify_strict, random_bytes, sha256};
 use crate::identity::{CertSerial, ClusterId, NodeName, reject_forbidden_control_chars};
-use crate::{EXPIRY_GRACE_SECS, ProtocolError, Purpose, REVOCATION_CERT_PRUNE_GRACE_SECS, domains};
+use crate::{ProtocolError, Purpose, REVOCATION_CERT_PRUNE_GRACE_SECS, domains};
 use ring::digest::{Context, SHA256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
@@ -44,9 +44,33 @@ impl DaemonTrustState {
         }
     }
 
+    /// Evaluate whether inbound `state_sync` traffic is allowed in this state (§6.4).
+    /// `RecoverySyncOnly` permits replies to our own outbound requests only.
+    pub const fn allows_inbound_state_sync(self, is_reply_to_outbound: bool) -> bool {
+        match self {
+            Self::Healthy | Self::BootstrapSyncRequired | Self::RestoredHold => true,
+            Self::RecoverySyncOnly => is_reply_to_outbound,
+        }
+    }
+
     /// Returns whether certificate issuance is permitted in this trust state.
     pub const fn allows_issuance(self) -> bool {
         matches!(self, Self::Healthy)
+    }
+
+    /// Apply persisted floor checks without promoting `RestoredHold` or `BootstrapSyncRequired` to `Healthy`.
+    pub const fn apply_floor(
+        self,
+        local_rev_count: u64,
+        floor_rev_count: u64,
+        local_iss_count: u64,
+        floor_iss_count: u64,
+    ) -> Self {
+        if local_rev_count < floor_rev_count || local_iss_count < floor_iss_count {
+            Self::RecoverySyncOnly
+        } else {
+            self
+        }
     }
 
     /// Evaluate whether persisted counts meet external floor markers (§6.4).
@@ -56,11 +80,12 @@ impl DaemonTrustState {
         local_iss_count: u64,
         floor_iss_count: u64,
     ) -> Self {
-        if local_rev_count < floor_rev_count || local_iss_count < floor_iss_count {
-            Self::RecoverySyncOnly
-        } else {
-            Self::Healthy
-        }
+        Self::Healthy.apply_floor(
+            local_rev_count,
+            floor_rev_count,
+            local_iss_count,
+            floor_iss_count,
+        )
     }
 }
 
@@ -500,6 +525,14 @@ impl RevocationCheckpointV2 {
     }
 }
 
+/// Outcome of `RevocationSet::insert_verified_at`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevocationInsertResult {
+    Inserted,
+    Duplicate,
+    IgnoredExpired,
+}
+
 /// G-Set CRDT store of verified `RevocationEntryV2` records (§6.4).
 #[derive(Debug, Default, Clone)]
 pub struct RevocationSet {
@@ -523,47 +556,56 @@ impl RevocationSet {
         Ok(self.entries.insert(digest, entry).is_none())
     }
 
-    /// Insert a verified revocation entry, ignoring already-expired `scope = 3` entries.
+    /// Insert a verified revocation entry, ignoring `scope = 3` entries only when
+    /// the authoritative `IssuanceEventV2` confirms `max(cert_not_after, ev.not_after) + 86_400 < now_unix`.
     pub fn insert_verified_at(
         &mut self,
         entry: RevocationEntryV2,
         ca_pub: &[u8; 32],
         cluster_id: ClusterId,
+        issuances: &IssuanceSet,
         now_unix: u64,
-    ) -> Result<bool, ProtocolError> {
+    ) -> Result<RevocationInsertResult, ProtocolError> {
         entry.verify(ca_pub, cluster_id)?;
-        if entry.is_prunable(now_unix) {
-            return Ok(false);
+        if entry.scope == RevocationScope::Certificate
+            && let Some(serial) = entry.cert_serial
+            && let Some(auth_not_after) = issuances.max_not_after_for_serial(serial)
+        {
+            let eff_not_after = entry.cert_not_after.max(auth_not_after);
+            if now_unix > eff_not_after.saturating_add(REVOCATION_CERT_PRUNE_GRACE_SECS) {
+                return Ok(RevocationInsertResult::IgnoredExpired);
+            }
         }
         let digest = entry.entry_digest()?;
-        Ok(self.entries.insert(digest, entry).is_none())
+        if self.entries.insert(digest, entry).is_none() {
+            Ok(RevocationInsertResult::Inserted)
+        } else {
+            Ok(RevocationInsertResult::Duplicate)
+        }
     }
 
-    /// Prune expired `scope = 3` entries.
-    ///
-    /// When `issuances` is supplied, an entry is pruned only when the authoritative
-    /// `IssuanceEventV2` for that serial is present and `max(entry.cert_not_after, ev.not_after) + 86_400 < now_unix`.
+    /// Prune expired `scope = 3` entries using authoritative `IssuanceEventV2.not_after`.
     /// Entries without a matching issuance record are retained conservatively.
-    pub fn prune(&mut self, now_unix: u64, issuances: Option<&IssuanceSet>) -> usize {
+    pub fn prune(&mut self, now_unix: u64, issuances: &IssuanceSet) -> usize {
         let before = self.entries.len();
         self.entries.retain(|_, e| {
             if e.scope != RevocationScope::Certificate {
                 return true;
             }
-            if let Some(iss) = issuances {
-                let Some(serial) = e.cert_serial else {
-                    return true;
-                };
-                let Some(auth_not_after) = iss.max_not_after_for_serial(serial) else {
-                    return true;
-                };
-                let eff_not_after = e.cert_not_after.max(auth_not_after);
-                now_unix <= eff_not_after.saturating_add(REVOCATION_CERT_PRUNE_GRACE_SECS)
-            } else {
-                !e.is_prunable(now_unix)
-            }
+            let Some(serial) = e.cert_serial else {
+                return true;
+            };
+            let Some(auth_not_after) = issuances.max_not_after_for_serial(serial) else {
+                return true;
+            };
+            let eff_not_after = e.cert_not_after.max(auth_not_after);
+            now_unix <= eff_not_after.saturating_add(REVOCATION_CERT_PRUNE_GRACE_SECS)
         });
         before - self.entries.len()
+    }
+
+    pub fn contains_serial(&self, serial: CertSerial) -> bool {
+        self.entries.values().any(|e| e.cert_serial == Some(serial))
     }
 
     pub fn len(&self) -> usize {
@@ -738,11 +780,26 @@ impl IssuerEpochV2 {
 pub struct IssuerEpochStore {
     highest_epoch: Option<u64>,
     highest_entries: Vec<((u64, [u8; 32]), IssuerEpochV2)>,
+    standby_until_promoted: bool,
 }
 
 impl IssuerEpochStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Mark the node as standby after restoring a CA backup until explicit `ca promote`.
+    pub fn mark_restored_standby(&mut self) {
+        self.standby_until_promoted = true;
+    }
+
+    /// Clear restored standby hold after an explicit `ca promote` completes.
+    pub fn clear_standby_on_promote(&mut self) {
+        self.standby_until_promoted = false;
+    }
+
+    pub fn is_standby(&self) -> bool {
+        self.standby_until_promoted
     }
 
     /// Verify and record an `IssuerEpochV2`, updating the highest known epoch deterministically.
@@ -794,9 +851,11 @@ impl IssuerEpochStore {
         Ok(self.highest_entries.last().map(|(_, e)| e))
     }
 
-    /// Returns true iff `trust_state` allows issuance, no conflict exists, and `local_node` is the active issuer.
+    /// Returns true iff `trust_state` allows issuance, not held in restored standby,
+    /// no conflict exists, and `local_node` is the active issuer.
     pub fn can_issue(&self, local_node: &NodeName, trust_state: DaemonTrustState) -> bool {
-        trust_state.allows_issuance()
+        !self.standby_until_promoted
+            && trust_state.allows_issuance()
             && matches!(self.current_active(), Ok(Some(e)) if &e.active_issuer_node == local_node)
     }
 
@@ -1019,7 +1078,7 @@ struct ObservedLeaf {
 #[derive(Debug, Default, Clone)]
 pub struct IssuanceSet {
     events: BTreeMap<[u8; 32], IssuanceEventV2>,
-    observed_leaves: BTreeMap<(NodeName, CertSerial), ObservedLeaf>,
+    observed_leaves: BTreeMap<(NodeName, CertSerial, [u8; 32]), ObservedLeaf>,
 }
 
 impl IssuanceSet {
@@ -1042,10 +1101,25 @@ impl IssuanceSet {
         Ok(true)
     }
 
-    /// Observe an authenticated leaf certificate after signature verification completes.
+    pub fn contains_serial(&self, serial: CertSerial) -> bool {
+        self.events.values().any(|e| e.cert_serial == serial)
+            || self.observed_leaves.values().any(|o| o.serial == serial)
+    }
+
+    /// Observe an authenticated leaf certificate without overwriting conflicting records sharing a serial.
     pub fn observe_leaf(&mut self, leaf: &VerifiedLeafCert) {
+        let mut h = Context::new(&SHA256);
+        h.update(leaf.node_name.as_str().as_bytes());
+        h.update(leaf.serial.as_bytes());
+        h.update(&leaf.ext.initial_pubkey_sha256);
+        h.update(&leaf.ed25519_pubkey_sha256);
+        h.update(&leaf.ext.cert_seq.to_be_bytes());
+        h.update(&leaf.not_after.to_be_bytes());
+        let d = h.finish();
+        let mut key_hash = [0u8; 32];
+        key_hash.copy_from_slice(d.as_ref());
         self.observed_leaves.insert(
-            (leaf.node_name.clone(), leaf.serial),
+            (leaf.node_name.clone(), leaf.serial, key_hash),
             ObservedLeaf {
                 node_name: leaf.node_name.clone(),
                 serial: leaf.serial,
@@ -1071,10 +1145,9 @@ impl IssuanceSet {
         revocations: &RevocationSet,
         now_unix: u64,
     ) -> Vec<ObservedLeaf> {
-        let grace_floor = now_unix.saturating_sub(EXPIRY_GRACE_SECS);
         let mut out = Vec::new();
         for ev in self.events.values() {
-            if &ev.node_name != node || ev.not_after < grace_floor {
+            if &ev.node_name != node || ev.not_after < now_unix {
                 continue;
             }
             if revocations.is_revoked(node, &ev.current_pubkey_sha256, ev.cert_serial) {
@@ -1090,7 +1163,7 @@ impl IssuanceSet {
             });
         }
         for obs in self.observed_leaves.values() {
-            if &obs.node_name != node || obs.not_after < grace_floor {
+            if &obs.node_name != node || obs.not_after < now_unix {
                 continue;
             }
             if revocations.is_revoked(node, &obs.current_pubkey_sha256, obs.serial) {
@@ -1225,6 +1298,27 @@ impl IssuanceSet {
         }
         Ok((page, has_more))
     }
+}
+
+/// Generate a random positive 128-bit serial unique across known issuance and revocation records (§6.1).
+pub fn generate_unique_serial(
+    revocations: &RevocationSet,
+    issuances: &IssuanceSet,
+) -> Result<CertSerial, ProtocolError> {
+    for _ in 0..16 {
+        let mut bytes = random_bytes::<16>()?;
+        bytes[0] &= 0x7F;
+        if bytes.iter().all(|b| *b == 0) {
+            continue;
+        }
+        let serial = CertSerial::from_bytes(bytes)?;
+        if !revocations.contains_serial(serial) && !issuances.contains_serial(serial) {
+            return Ok(serial);
+        }
+    }
+    Err(ProtocolError::Certificate(
+        "failed to allocate unique certificate serial",
+    ))
 }
 
 /// CA-signed `CertEpochV2` (§6.3).

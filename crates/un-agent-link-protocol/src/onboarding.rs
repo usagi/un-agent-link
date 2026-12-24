@@ -14,6 +14,8 @@ use curve25519_dalek::constants::ED25519_BASEPOINT_TABLE;
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar;
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use zeroize::Zeroize;
 
 /// Maximum pre-authentication onboarding CBOR payload size (§7.0).
@@ -230,7 +232,7 @@ pub enum OnboardingFrame {
         invite_id: [u8; 16],
         admin_node: NodeName,
         expires_at: u64,
-        max_uses: u32,
+        max_uses: u64,
     },
     PakeHello {
         invite_id: [u8; 16],
@@ -341,7 +343,7 @@ impl OnboardingFrame {
                     (2, CborValue::Bytes(invite_id.to_vec())),
                     (3, CborValue::Text(admin_node.as_str().to_owned())),
                     (4, CborValue::Uint(*expires_at)),
-                    (5, CborValue::Uint(*max_uses as u64)),
+                    (5, CborValue::Uint(*max_uses)),
                 ])
             }
             Self::PakeHello {
@@ -490,8 +492,7 @@ impl OnboardingFrame {
                 Self::InviteInfoReq { invite_id }
             }
             2 => {
-                let max_uses = u32::try_from(b.require(5)?.as_uint()?)
-                    .map_err(|_| ProtocolError::Onboarding("max_uses overflow"))?;
+                let max_uses = b.require(5)?.as_uint()?;
                 if max_uses == 0 {
                     return Err(ProtocolError::Onboarding("max_uses must be >= 1"));
                 }
@@ -618,11 +619,14 @@ impl InviteMode {
     }
 }
 
-/// Check multi-use invite pinning rule (§7.1): `max_uses > 1` requires full 32-byte CA pin.
+/// Check multi-use invite pinning rule (§7.1): `max_uses >= 1`, and `max_uses > 1` requires full 32-byte CA pin.
 pub fn validate_invite_pin(
-    max_uses: u32,
+    max_uses: u64,
     pinned_ca_hash: Option<[u8; 32]>,
 ) -> Result<(), ProtocolError> {
+    if max_uses == 0 {
+        return Err(ProtocolError::Onboarding("max_uses must be >= 1"));
+    }
     if max_uses > 1 && pinned_ca_hash.is_none() {
         return Err(ProtocolError::Onboarding(
             "multi-use invite requires full ca_pubkey_hash pin",
@@ -646,17 +650,19 @@ pub struct Spake2Schedule {
 impl Drop for Spake2Schedule {
     fn drop(&mut self) {
         self.tt.zeroize();
+        self.hash_tt.zeroize();
         self.ke.zeroize();
         self.ka.zeroize();
         self.kc_a.zeroize();
         self.kc_b.zeroize();
+        self.c_a.zeroize();
+        self.c_b.zeroize();
     }
 }
 
 impl fmt::Debug for Spake2Schedule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Spake2Schedule")
-            .field("hash_tt", &self.hash_tt)
             .field("secrets", &"[REDACTED]")
             .finish()
     }
@@ -858,31 +864,54 @@ impl fmt::Debug for EnrollSessionKeys {
 pub struct InviteAttemptLimiter {
     invite_id: [u8; 16],
     remaining: u8,
-    active: u8,
+    active: Arc<AtomicU8>,
     max_concurrent: u8,
-    next_token_id: u64,
 }
 
-/// Linear reservation ticket for a single SPAKE2 handshake attempt.
+/// RAII reservation ticket for a single SPAKE2 handshake attempt.
+/// Dropping releases the concurrency slot automatically without refunding the failure slot.
 pub struct AttemptPermit {
     invite_id: [u8; 16],
-    refundable: bool,
-    _token_id: u64,
+    active: Arc<AtomicU8>,
+    released: bool,
+}
+
+impl Drop for AttemptPermit {
+    fn drop(&mut self) {
+        if !self.released {
+            self.active.fetch_sub(1, Ordering::AcqRel);
+            self.released = true;
+        }
+    }
+}
+
+/// Proof token returned solely after `Spake2Issuer::verify_confirm` succeeds.
+/// Allows refunding one reserved failure slot via `InviteAttemptLimiter::refund`.
+pub struct RefundablePermit {
+    invite_id: [u8; 16],
+    _permit: AttemptPermit,
 }
 
 impl InviteAttemptLimiter {
     pub fn new(invite_id: [u8; 16], max_attempts: u8) -> Self {
         Self::with_concurrency(invite_id, max_attempts, MAX_CONCURRENT_PAKE_HANDSHAKES)
+            .expect("default concurrency within bounds")
     }
 
-    pub fn with_concurrency(invite_id: [u8; 16], max_attempts: u8, max_concurrent: u8) -> Self {
-        Self {
+    pub fn with_concurrency(
+        invite_id: [u8; 16],
+        max_attempts: u8,
+        max_concurrent: u8,
+    ) -> Result<Self, ProtocolError> {
+        if max_concurrent == 0 || max_concurrent > MAX_CONCURRENT_PAKE_HANDSHAKES {
+            return Err(ProtocolError::Onboarding("max_concurrent must be in 1..=8"));
+        }
+        Ok(Self {
             invite_id,
             remaining: max_attempts,
-            active: 0,
+            active: Arc::new(AtomicU8::new(0)),
             max_concurrent,
-            next_token_id: 1,
-        }
+        })
     }
 
     pub fn remaining(&self) -> u8 {
@@ -890,7 +919,7 @@ impl InviteAttemptLimiter {
     }
 
     pub fn active(&self) -> u8 {
-        self.active
+        self.active.load(Ordering::Acquire)
     }
 
     /// Atomically reserve a failure slot and concurrency slot BEFORE generating `PakeReply`.
@@ -898,37 +927,41 @@ impl InviteAttemptLimiter {
         if self.remaining == 0 {
             return Err(ProtocolError::AttemptsExhausted);
         }
-        if self.active >= self.max_concurrent {
+        let cur = self.active.load(Ordering::Acquire);
+        if cur >= self.max_concurrent {
             return Err(ProtocolError::Onboarding("too many concurrent handshakes"));
         }
         self.remaining -= 1;
-        self.active += 1;
-        let id = self.next_token_id;
-        self.next_token_id = self.next_token_id.wrapping_add(1);
+        self.active.fetch_add(1, Ordering::AcqRel);
         Ok(AttemptPermit {
             invite_id: self.invite_id,
-            refundable: true,
-            _token_id: id,
+            active: Arc::clone(&self.active),
+            released: false,
         })
     }
 
-    /// Release concurrency slot and refund the failure slot once after `PakeConfirm` succeeds.
-    pub fn refund(&mut self, permit: AttemptPermit) {
-        if permit.invite_id != self.invite_id {
-            return;
-        }
-        self.active = self.active.saturating_sub(1);
-        if permit.refundable {
+    /// Refund one failure slot after `PakeConfirm` succeeded; drops the RAII concurrency guard.
+    pub fn refund(&mut self, refundable: RefundablePermit) {
+        if refundable.invite_id == self.invite_id {
             self.remaining = self.remaining.saturating_add(1);
         }
     }
+}
 
-    /// Release concurrency slot after failure/abort without refunding the failure slot.
-    pub fn consume(&mut self, permit: AttemptPermit) {
-        if permit.invite_id != self.invite_id {
-            return;
-        }
-        self.active = self.active.saturating_sub(1);
+/// Verified `InviteInfoResp` binding invite identity, admin, cluster, and pinning policy (§7.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedInviteInfo {
+    pub cluster_id: ClusterId,
+    pub invite_id: [u8; 16],
+    pub admin_node: NodeName,
+    pub expires_at: u64,
+    pub max_uses: u64,
+    mode: InviteMode,
+}
+
+impl ValidatedInviteInfo {
+    pub fn mode(&self) -> InviteMode {
+        self.mode
     }
 }
 
@@ -954,28 +987,43 @@ impl Drop for Spake2Joiner {
 }
 
 impl Spake2Joiner {
-    /// Enforce §7.1 pinning against an `InviteInfoResp`.
+    /// Enforce §7.1 pinning against an `InviteInfoResp` and produce a validated context for `start`.
     pub fn validate_invite_info(
         mode: InviteMode,
         info: &OnboardingFrame,
-    ) -> Result<(), ProtocolError> {
-        let OnboardingFrame::InviteInfoResp { max_uses, .. } = info else {
+    ) -> Result<ValidatedInviteInfo, ProtocolError> {
+        let OnboardingFrame::InviteInfoResp {
+            cluster_id,
+            invite_id,
+            admin_node,
+            expires_at,
+            max_uses,
+        } = info
+        else {
             return Err(ProtocolError::Onboarding("expected InviteInfoResp"));
         };
-        validate_invite_pin(*max_uses, mode.pinned_ca_hash())
+        validate_invite_pin(*max_uses, mode.pinned_ca_hash())?;
+        Ok(ValidatedInviteInfo {
+            cluster_id: *cluster_id,
+            invite_id: *invite_id,
+            admin_node: admin_node.clone(),
+            expires_at: *expires_at,
+            max_uses: *max_uses,
+            mode,
+        })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn start(
-        cluster_id: ClusterId,
-        invite_id: [u8; 16],
+        info: &ValidatedInviteInfo,
         joiner_node: NodeName,
-        admin_node: NodeName,
         joiner_ed_key: &Ed25519Keypair,
         joiner_enc_x25519_pub: [u8; 32],
         code: &str,
-        mode: InviteMode,
     ) -> Result<(Self, OnboardingFrame), ProtocolError> {
+        let cluster_id = info.cluster_id;
+        let invite_id = info.invite_id;
+        let admin_node = info.admin_node.clone();
+        let mode = info.mode;
         let norm = normalize_invite_code(code)?;
         let w = derive_spake2_w(cluster_id, &invite_id, &norm)?;
         let mut x_wide = random_bytes::<64>()?;
@@ -1108,8 +1156,48 @@ impl Spake2Joiner {
     }
 }
 
+/// Validate that `bundle` matches the authenticated joiner identity and keys before sealing.
+#[allow(clippy::too_many_arguments)]
+fn verify_bundle_for_peer(
+    bundle: &CertBundlePlaintextV2,
+    cluster_id: ClusterId,
+    admin_node: &NodeName,
+    ca_pubkey_hash: &[u8; 32],
+    joiner_node: &NodeName,
+    joiner_ed25519_pub: &[u8; 32],
+    joiner_enc_x25519_pub: &[u8; 32],
+    now_unix: u64,
+) -> Result<(), ProtocolError> {
+    bundle.validate()?;
+    if bundle.cluster_id != cluster_id {
+        return Err(ProtocolError::ClusterMismatch);
+    }
+    if &bundle.admin_node != admin_node {
+        return Err(ProtocolError::TargetMismatch);
+    }
+    let ca_cert_der = parse_single_cert_pem(&bundle.ca_pem)?;
+    let ca_pub = verify_ca_cert(&ca_cert_der, now_unix)?;
+    if !ct_eq_32(&pubkey_sha256(&ca_pub), ca_pubkey_hash) {
+        return Err(ProtocolError::Certificate("ca_pubkey_hash mismatch"));
+    }
+    let leaf = verify_leaf_cert(&ca_cert_der, &bundle.node_cert_der, joiner_node, now_unix)?;
+    if leaf.ed25519_pub != *joiner_ed25519_pub {
+        return Err(ProtocolError::Certificate("leaf ed25519 pubkey mismatch"));
+    }
+    if leaf.ext.enc_x25519_pub != *joiner_enc_x25519_pub {
+        return Err(ProtocolError::Certificate("leaf x25519 pubkey mismatch"));
+    }
+    Ok(())
+}
+
 /// Issuer-side RFC 9382 SPAKE2 invite state machine waiting for `PakeConfirm` (§7.1).
 pub struct Spake2Issuer {
+    cluster_id: ClusterId,
+    admin_node: NodeName,
+    ca_pubkey_hash: [u8; 32],
+    joiner_node: NodeName,
+    joiner_ed25519_pub: [u8; 32],
+    joiner_enc_x25519_pub: [u8; 32],
     expected_ca: [u8; 32],
     cb: [u8; 32],
     k_aead: [u8; 32],
@@ -1127,7 +1215,72 @@ impl Drop for Spake2Issuer {
     }
 }
 
-/// Issuer-side SPAKE2 session after `PakeConfirm` succeeded, ready to verify `EnrollCommit`.
+/// Authenticated SPAKE2 invite ready for issuer-side policy checks, certificate issuance, and bundle sealing.
+pub struct AuthenticatedInvite {
+    cluster_id: ClusterId,
+    admin_node: NodeName,
+    ca_pubkey_hash: [u8; 32],
+    joiner_node: NodeName,
+    joiner_ed25519_pub: [u8; 32],
+    joiner_enc_x25519_pub: [u8; 32],
+    cb: [u8; 32],
+    k_aead: [u8; 32],
+    k_commit: [u8; 32],
+    context_hash: [u8; 32],
+}
+
+impl Drop for AuthenticatedInvite {
+    fn drop(&mut self) {
+        self.cb.zeroize();
+        self.k_aead.zeroize();
+        self.k_commit.zeroize();
+    }
+}
+
+impl AuthenticatedInvite {
+    pub fn joiner_node(&self) -> &NodeName {
+        &self.joiner_node
+    }
+    pub fn joiner_ed25519_pub(&self) -> &[u8; 32] {
+        &self.joiner_ed25519_pub
+    }
+    pub fn joiner_enc_x25519_pub(&self) -> &[u8; 32] {
+        &self.joiner_enc_x25519_pub
+    }
+
+    /// Verify that `bundle` matches the authenticated joiner and seal `PakeCertResponse`.
+    pub fn seal_bundle(
+        self,
+        bundle: &CertBundlePlaintextV2,
+        now_unix: u64,
+    ) -> Result<(Spake2IssuerIssued, OnboardingFrame), ProtocolError> {
+        verify_bundle_for_peer(
+            bundle,
+            self.cluster_id,
+            &self.admin_node,
+            &self.ca_pubkey_hash,
+            &self.joiner_node,
+            &self.joiner_ed25519_pub,
+            &self.joiner_enc_x25519_pub,
+            now_unix,
+        )?;
+        let pt = bundle.encode()?;
+        let nonce = random_bytes::<12>()?;
+        let aad = [domains::INVITE_CERT, &self.context_hash].concat();
+        let (nonce, ciphertext) = aes_256_gcm_seal(&self.k_aead, nonce, &aad, &pt)?;
+        let issued = Spake2IssuerIssued {
+            k_commit: self.k_commit,
+            context_hash: self.context_hash,
+        };
+        let frame = OnboardingFrame::PakeCertResponse {
+            cb: self.cb,
+            blob: EncryptedBlobV2 { nonce, ciphertext },
+        };
+        Ok((issued, frame))
+    }
+}
+
+/// Issuer-side SPAKE2 session after bundle sealing, ready to verify `EnrollCommit`.
 pub struct Spake2IssuerIssued {
     k_commit: [u8; 32],
     context_hash: [u8; 32],
@@ -1232,6 +1385,12 @@ impl Spake2Issuer {
 
         Ok((
             Self {
+                cluster_id,
+                admin_node: admin_node.clone(),
+                ca_pubkey_hash,
+                joiner_node: joiner_node.clone(),
+                joiner_ed25519_pub: *joiner_ed25519_pub,
+                joiner_enc_x25519_pub: *joiner_enc_x25519_pub,
                 expected_ca: *sched.c_a(),
                 cb: *sched.c_b(),
                 k_aead,
@@ -1247,37 +1406,41 @@ impl Spake2Issuer {
         ))
     }
 
-    /// Consume `self`, verify `PakeConfirm`, seal the bundle, and return the refundable `AttemptPermit`.
-    pub fn verify_confirm_and_seal_bundle(
-        self,
+    /// Consume `self`, verify `PakeConfirm` BEFORE issuing any certificate, and return a `RefundablePermit`.
+    pub fn verify_confirm(
+        mut self,
         confirm: &OnboardingFrame,
-        bundle: &CertBundlePlaintextV2,
-    ) -> Result<(Spake2IssuerIssued, OnboardingFrame, AttemptPermit), ProtocolError> {
+    ) -> Result<(AuthenticatedInvite, RefundablePermit), ProtocolError> {
         let OnboardingFrame::PakeConfirm { ca } = confirm else {
             return Err(ProtocolError::Onboarding("expected PakeConfirm"));
         };
         if !ct_eq_32(&self.expected_ca, ca) {
             return Err(ProtocolError::InvalidSignature);
         }
-        let pt = bundle.encode()?;
-        let nonce = random_bytes::<12>()?;
-        let aad = [domains::INVITE_CERT, &self.context_hash].concat();
-        let (nonce, ciphertext) = aes_256_gcm_seal(&self.k_aead, nonce, &aad, &pt)?;
-        let issued = Spake2IssuerIssued {
+        let permit = AttemptPermit {
+            invite_id: self.permit.invite_id,
+            active: Arc::clone(&self.permit.active),
+            released: self.permit.released,
+        };
+        // Transfer ownership to RefundablePermit so Drop runs exactly once.
+        self.permit.released = true;
+        let refundable = RefundablePermit {
+            invite_id: permit.invite_id,
+            _permit: permit,
+        };
+        let auth = AuthenticatedInvite {
+            cluster_id: self.cluster_id,
+            admin_node: self.admin_node.clone(),
+            ca_pubkey_hash: self.ca_pubkey_hash,
+            joiner_node: self.joiner_node.clone(),
+            joiner_ed25519_pub: self.joiner_ed25519_pub,
+            joiner_enc_x25519_pub: self.joiner_enc_x25519_pub,
+            cb: self.cb,
+            k_aead: self.k_aead,
             k_commit: self.k_commit,
             context_hash: self.context_hash,
         };
-        let frame = OnboardingFrame::PakeCertResponse {
-            cb: self.cb,
-            blob: EncryptedBlobV2 { nonce, ciphertext },
-        };
-        // Move out the permit cleanly while `self` drops its secret key fields.
-        let permit = AttemptPermit {
-            invite_id: self.permit.invite_id,
-            refundable: self.permit.refundable,
-            _token_id: self.permit._token_id,
-        };
-        Ok((issued, frame, permit))
+        Ok((auth, refundable))
     }
 }
 
@@ -1497,6 +1660,7 @@ impl Drop for PendingApproveWaiter {
 }
 
 pub struct VerifiedApproveSas {
+    generation: u64,
     pub sas_code: String,
     pub admin_node: NodeName,
     pub ca_pubkey_hash: [u8; 32],
@@ -1579,12 +1743,7 @@ impl ApproveWaiterSession {
             return Err(ProtocolError::Onboarding("request_id mismatch"));
         }
 
-        // Consume slot BEFORE sending ApproveReply; never refunded on abort.
-        self.attempts_remaining -= 1;
-        let generation = self.next_generation;
-        self.next_generation = self.next_generation.wrapping_add(1);
-        self.active_generation = Some(generation);
-
+        // Perform all fallible key/PoP work before committing the attempt slot & active flag.
         let joiner_x_sk = X25519Secret::generate()?;
         let joiner_x_pub = joiner_x_sk.public_bytes();
         let joiner_ed = joiner_ed_key.public_bytes();
@@ -1598,6 +1757,12 @@ impl ApproveWaiterSession {
             &r_j,
         )?;
         let enroll_pop_sig = joiner_ed_key.sign(&pop_in);
+
+        // Consume slot BEFORE sending ApproveReply; never refunded on abort.
+        self.attempts_remaining -= 1;
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1);
+        self.active_generation = Some(generation);
 
         Ok((
             PendingApproveWaiter {
@@ -1698,6 +1863,7 @@ impl ApproveWaiterSession {
             k_commit.copy_from_slice(&k_commit_v);
             let sas_code = format_sas(&pending.request_id, &shared, &transcript)?;
             Ok(VerifiedApproveSas {
+                generation: pending.generation,
                 sas_code,
                 admin_node: pending.admin_node.clone(),
                 ca_pubkey_hash: pending.ca_pubkey_hash,
@@ -1713,12 +1879,28 @@ impl ApproveWaiterSession {
         result
     }
 
-    pub fn build_joiner_confirm(sas: &VerifiedApproveSas) -> OnboardingFrame {
+    /// Build `JoinerConfirm` only if `sas` still belongs to the active (unaborted) generation.
+    pub fn build_joiner_confirm(
+        &self,
+        sas: &VerifiedApproveSas,
+    ) -> Result<OnboardingFrame, ProtocolError> {
+        if self.active_generation != Some(sas.generation) {
+            return Err(ProtocolError::Onboarding("stale or aborted approval SAS"));
+        }
         let confirm_mac = hmac_sha256(
             &sas.k_confirm_j,
             &[domains::APPROVE_CONFIRM, &sas.transcript].concat(),
         );
-        OnboardingFrame::JoinerConfirm { confirm_mac }
+        Ok(OnboardingFrame::JoinerConfirm { confirm_mac })
+    }
+
+    /// Mark the active approval handshake completed and clear `active_generation`.
+    pub fn complete(&mut self, sas: &VerifiedApproveSas) -> Result<(), ProtocolError> {
+        if self.active_generation != Some(sas.generation) {
+            return Err(ProtocolError::Onboarding("stale or aborted approval SAS"));
+        }
+        self.active_generation = None;
+        Ok(())
     }
 
     pub fn open_cert_response(
@@ -1764,11 +1946,37 @@ impl Drop for ApproveAdminCommitted {
 
 /// Admin-side Stage 3 state: `ApproveOpen` sent, awaiting dual SAS confirmation and `JoinerConfirm`.
 pub struct ApproveAdminOpened {
+    cluster_id: ClusterId,
+    admin_node: NodeName,
+    ca_pubkey_hash: [u8; 32],
+    joiner_node: NodeName,
+    joiner_ed25519_pub: [u8; 32],
+    joiner_enc_x25519_pub: [u8; 32],
     sas: String,
     k_aead: [u8; 32],
     k_confirm_j: [u8; 32],
     k_commit: [u8; 32],
     transcript: [u8; 32],
+}
+
+/// Dual-confirmed LAN approval ready for certificate issuance and bundle sealing.
+pub struct ApprovedEnrollment {
+    cluster_id: ClusterId,
+    admin_node: NodeName,
+    ca_pubkey_hash: [u8; 32],
+    joiner_node: NodeName,
+    joiner_ed25519_pub: [u8; 32],
+    joiner_enc_x25519_pub: [u8; 32],
+    k_aead: [u8; 32],
+    k_commit: [u8; 32],
+    transcript: [u8; 32],
+}
+
+impl Drop for ApprovedEnrollment {
+    fn drop(&mut self) {
+        self.k_aead.zeroize();
+        self.k_commit.zeroize();
+    }
 }
 
 impl Drop for ApproveAdminOpened {
@@ -1924,6 +2132,12 @@ impl ApproveAdminCommitted {
         };
         Ok((
             ApproveAdminOpened {
+                cluster_id: self.cluster_id,
+                admin_node: self.admin_node.clone(),
+                ca_pubkey_hash: self.ca_pubkey_hash,
+                joiner_node: joiner_node.clone(),
+                joiner_ed25519_pub: *joiner_ed25519_pub,
+                joiner_enc_x25519_pub: *joiner_enc_x25519_pub,
                 sas: sas_code.clone(),
                 k_aead,
                 k_confirm_j,
@@ -1937,14 +2151,17 @@ impl ApproveAdminCommitted {
 }
 
 impl ApproveAdminOpened {
-    /// Consume `self`, verify operator SAS and `JoinerConfirm`, and seal `ApproveCertResponse`.
-    /// Any failure drops the handshake state so it cannot be retried with the same blinding values.
-    pub fn confirm_and_seal_bundle(
+    /// Consume `self`, verify `expected_joiner`, operator SAS, and `JoinerConfirm`
+    /// BEFORE issuing any certificate.
+    pub fn verify_dual_confirmation(
         self,
-        joiner_confirm: &OnboardingFrame,
+        expected_joiner: &NodeName,
         operator_entered_sas: &str,
-        bundle: &CertBundlePlaintextV2,
-    ) -> Result<(ApproveAdminIssued, OnboardingFrame), ProtocolError> {
+        joiner_confirm: &OnboardingFrame,
+    ) -> Result<ApprovedEnrollment, ProtocolError> {
+        if &self.joiner_node != expected_joiner {
+            return Err(ProtocolError::TargetMismatch);
+        }
         if operator_entered_sas != self.sas {
             return Err(ProtocolError::Onboarding("sas mismatch"));
         }
@@ -1955,6 +2172,47 @@ impl ApproveAdminOpened {
             &self.k_confirm_j,
             &[domains::APPROVE_CONFIRM, &self.transcript].concat(),
             confirm_mac,
+        )?;
+        Ok(ApprovedEnrollment {
+            cluster_id: self.cluster_id,
+            admin_node: self.admin_node.clone(),
+            ca_pubkey_hash: self.ca_pubkey_hash,
+            joiner_node: self.joiner_node.clone(),
+            joiner_ed25519_pub: self.joiner_ed25519_pub,
+            joiner_enc_x25519_pub: self.joiner_enc_x25519_pub,
+            k_aead: self.k_aead,
+            k_commit: self.k_commit,
+            transcript: self.transcript,
+        })
+    }
+}
+
+impl ApprovedEnrollment {
+    pub fn joiner_node(&self) -> &NodeName {
+        &self.joiner_node
+    }
+    pub fn joiner_ed25519_pub(&self) -> &[u8; 32] {
+        &self.joiner_ed25519_pub
+    }
+    pub fn joiner_enc_x25519_pub(&self) -> &[u8; 32] {
+        &self.joiner_enc_x25519_pub
+    }
+
+    /// Verify that `bundle` matches the approved joiner and seal `ApproveCertResponse`.
+    pub fn seal_bundle(
+        self,
+        bundle: &CertBundlePlaintextV2,
+        now_unix: u64,
+    ) -> Result<(ApproveAdminIssued, OnboardingFrame), ProtocolError> {
+        verify_bundle_for_peer(
+            bundle,
+            self.cluster_id,
+            &self.admin_node,
+            &self.ca_pubkey_hash,
+            &self.joiner_node,
+            &self.joiner_ed25519_pub,
+            &self.joiner_enc_x25519_pub,
+            now_unix,
         )?;
         let pt = bundle.encode()?;
         let nonce = random_bytes::<12>()?;

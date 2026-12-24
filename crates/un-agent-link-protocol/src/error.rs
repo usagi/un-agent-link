@@ -36,6 +36,8 @@ pub enum ProtocolError {
     ReplayInFlight,
     #[error("replay cache capacity exhausted")]
     ReplayCacheFull,
+    #[error("local configuration unavailable: {0}")]
+    LocalConfig(&'static str),
     #[error("stale or unknown recipient HPKE key id")]
     StaleRecipientKey,
     #[error("hpke operation failed: {0}")]
@@ -98,10 +100,10 @@ impl PostAuthError {
                     Some((AckStatus::Rejected, AckSubcode::StaleRecipientKey))
                 }
                 ProtocolError::ReplayMismatch => {
-                    Some((AckStatus::Rejected, AckSubcode::ReplayMismatch))
+                    Some((AckStatus::Invalid, AckSubcode::ReplayMismatch))
                 }
                 ProtocolError::ReplayCacheFull => Some((AckStatus::Overloaded, AckSubcode::None)),
-                ProtocolError::ReplayInFlight => None,
+                ProtocolError::ReplayInFlight | ProtocolError::LocalConfig(_) => None,
                 _ => Some((AckStatus::Invalid, AckSubcode::None)),
             }
         } else {
@@ -127,5 +129,10 @@ pub enum ReceiveDecision {
     /// Failed after authentication (Steps 8–10); emit `suggested_ack` when present.
     Reject(PostAuthError),
     /// Fully verified, decrypted, decompressed, and decoded payload.
-    Accepted(Box<OpenedEnvelope>),
+    /// Caller MUST call `replay_cache.finish(permit, actual_outcome)` after committing
+    /// business state, or `replay_cache.cancel(permit)` on transient failure.
+    Accepted {
+        opened: Box<OpenedEnvelope>,
+        permit: crate::envelope::ReplayPermit,
+    },
 }

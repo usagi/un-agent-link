@@ -2,7 +2,7 @@
 //! and bounded `ReplayCache` with permit ownership (§3.3, §5.3–§5.5).
 
 use crate::cbor::{CborValue, ClosedMap, decode, encode_map_entries};
-use crate::cert::{VerifiedLeafCert, VerifiedRecipient, verify_leaf_cert};
+use crate::cert::{VerifiedLeafCert, VerifiedRecipient, validate_cert_der_len, verify_leaf_cert};
 use crate::compression::{compress_single_frame_bounded, decompress_strict};
 use crate::crypto::{
     Ed25519Keypair, X25519Secret, ed25519_verify_strict, hpke_open_base, hpke_seal_base,
@@ -199,15 +199,34 @@ pub struct SealedEnvelope {
     pub request_context: Option<SentRequestContext>,
 }
 
+/// Outbound envelope target typed to distinguish broadcast, unencrypted unicast, and HPKE-encrypted recipients.
+#[derive(Debug, Clone, Copy)]
+pub enum EnvelopeTarget<'a> {
+    /// Wildcard `"*"` (permitted only for `Purpose::Info`).
+    Broadcast,
+    /// Unencrypted unicast node target (e.g., `Info`, `StateSync`, `CaRenew`, `CaRenewCommit`).
+    UnencryptedNode(&'a NodeName),
+    /// Verified recipient certificate required for HPKE-encrypted purposes (`Deliver`, `Progress`, `Artifact`).
+    Encrypted(&'a VerifiedRecipient),
+}
+
+impl<'a> EnvelopeTarget<'a> {
+    pub fn node_name(self) -> Option<&'a NodeName> {
+        match self {
+            Self::Broadcast => None,
+            Self::UnencryptedNode(n) => Some(n),
+            Self::Encrypted(r) => Some(r.node_name()),
+        }
+    }
+}
+
 /// Parameters for building and signing a `SignedEnvelopeV2`.
 pub struct SealEnvelopeParams<'a> {
     pub cluster_id: ClusterId,
     pub sender_node: &'a NodeName,
     pub sender_cert_der: &'a [u8],
     pub sender_key: &'a Ed25519Keypair,
-    /// Required for all unicast purposes (and mandatory for HPKE-encrypted purposes).
-    /// `None` broadcasts `"*"` (permitted only for `Purpose::Info`).
-    pub recipient: Option<&'a VerifiedRecipient>,
+    pub target: EnvelopeTarget<'a>,
     pub allow_artifact_compression: bool,
     pub issued_at: u64,
     pub ttl_secs: u64,
@@ -218,7 +237,7 @@ pub struct SealEnvelopeParams<'a> {
 /// Build, validate, optionally compress, HPKE-encrypt (when required), and sign a `SignedEnvelopeV2`.
 pub fn seal_envelope(p: SealEnvelopeParams<'_>) -> Result<SealedEnvelope, ProtocolError> {
     let purpose = p.payload.purpose();
-    let target_node = p.recipient.map(VerifiedRecipient::node_name);
+    let target_node = p.target.node_name();
     if target_node.is_none() && !purpose.broadcast_allowed() {
         return Err(ProtocolError::TargetMismatch);
     }
@@ -245,7 +264,16 @@ pub fn seal_envelope(p: SealEnvelopeParams<'_>) -> Result<SealedEnvelope, Protoc
 
     let (compression, uncompressed_len, encryption, hpke_enc, recipient_key_id, payload_bytes) =
         if purpose.hpke_required() {
-            let recipient = p.recipient.ok_or(ProtocolError::TargetMismatch)?;
+            let EnvelopeTarget::Encrypted(recipient) = p.target else {
+                return Err(ProtocolError::Hpke(
+                    "encrypted purpose requires EnvelopeTarget::Encrypted(VerifiedRecipient)",
+                ));
+            };
+            if p.issued_at > recipient.cert().not_after {
+                return Err(ProtocolError::Certificate(
+                    "recipient certificate expired at send time",
+                ));
+            }
             let rpk = recipient.enc_x25519_pub();
             let (inner_comp, inner_data) = if purpose == Purpose::Artifact
                 && p.allow_artifact_compression
@@ -408,6 +436,7 @@ impl SignedEnvelopeV2 {
             Some(NodeName::parse(&target_raw)?)
         };
         let sender_cert_der = map.require(8)?.into_bytes()?;
+        validate_cert_der_len(&sender_cert_der)?;
         let nonce: [u8; 16] = map
             .require(9)?
             .into_bytes()?
@@ -652,7 +681,7 @@ pub fn open_verified(
         let Some(keys) = hpke_keys else {
             return Err(Box::new(PostAuthError::new(
                 meta,
-                ProtocolError::Hpke("missing recipient hpke keys"),
+                ProtocolError::LocalConfig("missing recipient hpke keys"),
             )));
         };
         let key_id: [u8; 32] = match env.recipient_key_id.as_slice().try_into() {
@@ -798,17 +827,10 @@ pub fn receive_envelope(
         Err(e) => return ReceiveDecision::Reject(*e),
     };
     match open_verified(verified, &permit, hpke_keys, ctx.now_unix) {
-        Ok(opened) => {
-            replay_cache.finish(
-                permit,
-                CachedOutcome {
-                    status: AckStatus::Ok,
-                    subcode: AckSubcode::None,
-                    detail_cbor: Vec::new(),
-                },
-            );
-            ReceiveDecision::Accepted(Box::new(opened))
-        }
+        Ok(opened) => ReceiveDecision::Accepted {
+            opened: Box::new(opened),
+            permit,
+        },
         Err(e) => {
             if let Some((status, subcode)) = e.suggested_ack {
                 replay_cache.finish(
@@ -982,6 +1004,7 @@ impl SignedAckV2 {
         let responder_node = NodeName::parse(map.require(6)?.as_text()?)?;
         let requester_node = NodeName::parse(map.require(7)?.as_text()?)?;
         let responder_cert_der = map.require(8)?.into_bytes()?;
+        validate_cert_der_len(&responder_cert_der)?;
         let request_nonce: [u8; 16] = map
             .require(9)?
             .into_bytes()?
@@ -1092,6 +1115,7 @@ struct ReplayEntry {
 }
 
 /// Proof token issued by `ReplayCache::begin_verified` required to open a verified envelope.
+#[must_use = "call replay_cache.finish(permit, outcome) or replay_cache.cancel(permit)"]
 #[derive(Debug)]
 pub struct ReplayPermit {
     sender: NodeName,

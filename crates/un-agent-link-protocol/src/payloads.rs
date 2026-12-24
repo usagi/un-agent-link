@@ -1,7 +1,13 @@
 //! Protocol v2 inner payload codecs and semantic validators (§7.4–§7.5, §8.1–§8.5).
 
-use crate::cbor::{CborValue, ClosedMap, OpenMap, decode, encode, encode_map_entries};
-use crate::cert::{VerifiedLeafCert, parse_single_cert_pem, verify_ca_cert, verify_leaf_cert};
+use crate::cbor::{
+    CborValue, ClosedMap, OpenMap, count_cbor_elements, decode, decode_with_budget, encode,
+    encode_map_entries,
+};
+use crate::cert::{
+    VerifiedLeafCert, parse_single_cert_pem, validate_cert_der_len, verify_ca_cert,
+    verify_leaf_cert,
+};
 use crate::crypto::{
     Ed25519Keypair, aes_256_gcm_open, aes_256_gcm_seal, ed25519_verify_strict, pbkdf2_hmac_sha256,
     random_bytes,
@@ -15,11 +21,11 @@ use crate::state::{
     RevocationEntryV2,
 };
 use crate::{
-    DeliveryMode, MAX_ARTIFACT_RAW_BYTES, MAX_CA_BACKUP_BYTES, MAX_CONSULTATION_TTL_SECS,
-    ProtocolError, Purpose, domains,
+    DeliveryMode, MAX_ARTIFACT_RAW_BYTES, MAX_CA_BACKUP_BYTES, MAX_CA_BACKUP_ELEMENTS,
+    MAX_CONSULTATION_TTL_SECS, ProtocolError, Purpose, domains,
 };
 use std::fmt;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 /// `DeliverV2.kind` (§8.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,6 +446,11 @@ impl StateSyncBundleV2 {
                 "revocation page exceeded requested limit",
             ));
         }
+        if self.rev_has_more && self.rev_entries.is_empty() {
+            page_error.get_or_insert(ProtocolError::InvalidPayload(
+                "revocation page claimed has_more with zero entries",
+            ));
+        }
         let mut valid_rev_entries = Vec::new();
         let mut prev_rev = req.rev_after_digest;
         for entry in &self.rev_entries {
@@ -457,12 +468,17 @@ impl StateSyncBundleV2 {
                     "revocation digests not strictly ascending past cursor",
                 ));
             }
-            prev_rev = Some(d);
+            prev_rev = Some(prev_rev.map_or(d, |p| p.max(d)));
         }
 
         if self.iss_events.len() as u64 > req.iss_max_entries {
             page_error.get_or_insert(ProtocolError::SizeLimit(
                 "issuance page exceeded requested limit",
+            ));
+        }
+        if self.iss_has_more && self.iss_events.is_empty() {
+            page_error.get_or_insert(ProtocolError::InvalidPayload(
+                "issuance page claimed has_more with zero entries",
             ));
         }
         let mut valid_iss_events = Vec::new();
@@ -482,7 +498,7 @@ impl StateSyncBundleV2 {
                     "issuance digests not strictly ascending past cursor",
                 ));
             }
-            prev_iss = Some(d);
+            prev_iss = Some(prev_iss.map_or(d, |p| p.max(d)));
         }
 
         let valid_issuer_epoch = match &self.issuer_epoch {
@@ -1020,6 +1036,7 @@ impl RenewResponseV2 {
         cert_epoch: CertEpochV2,
         issuer_epoch: IssuerEpochV2,
     ) -> Result<Self, ProtocolError> {
+        validate_cert_der_len(&new_cert_der)?;
         let mut resp = Self {
             cluster_id,
             node_name,
@@ -1149,6 +1166,7 @@ impl RenewResponseV2 {
             .try_into()
             .map_err(|_| ProtocolError::InvalidPayload("bad issued pubkey"))?;
         let new_cert_der = map.require(5)?.into_bytes()?;
+        validate_cert_der_len(&new_cert_der)?;
         let cert_epoch = CertEpochV2::from_cbor_value(map.require(6)?)?;
         let issuer_epoch = IssuerEpochV2::from_cbor_value(map.require(7)?)?;
         let sig: [u8; 64] = map
@@ -1341,7 +1359,7 @@ impl CaBackupV2 {
         for e in &plain.revocation_entries {
             rev_vals.push(e.to_cbor_value()?);
         }
-        let mut pt_bytes = encode_map_entries(vec![
+        let tree = CborValue::Map(vec![
             (1, CborValue::Bytes(plain.cluster_id.0.to_vec())),
             (2, CborValue::Bytes(plain.ca_pem.clone())),
             (3, CborValue::Bytes(plain.ca_key_pkcs8.clone())),
@@ -1358,21 +1376,23 @@ impl CaBackupV2 {
                 ),
             ),
             (7, CborValue::Array(rev_vals)),
-        ])?;
+        ]);
+        if count_cbor_elements(&tree) > MAX_CA_BACKUP_ELEMENTS {
+            return Err(ProtocolError::SizeLimit(
+                "backup plaintext exceeds element budget",
+            ));
+        }
+        let pt_bytes = Zeroizing::new(encode(&tree)?);
         if pt_bytes.len().saturating_add(16) > MAX_CA_BACKUP_BYTES {
-            pt_bytes.zeroize();
             return Err(ProtocolError::SizeLimit(
                 "backup ciphertext exceeds 16 MiB limit",
             ));
         }
         let salt = random_bytes::<16>()?;
         let nonce = random_bytes::<12>()?;
-        let mut key = pbkdf2_hmac_sha256(passphrase, &salt, iterations)?;
+        let key = Zeroizing::new(pbkdf2_hmac_sha256(passphrase, &salt, iterations)?);
         let aad = ca_backup_aad(iterations, &salt)?;
-        let sealed = aes_256_gcm_seal(&key, nonce, &aad, &pt_bytes);
-        pt_bytes.zeroize();
-        key.zeroize();
-        let (nonce, ct) = sealed?;
+        let (nonce, ct) = aes_256_gcm_seal(&key, nonce, &aad, &pt_bytes)?;
         encode_map_entries(vec![
             (1, CborValue::Uint(2)),
             (2, CborValue::Uint(iterations as u64)),
@@ -1420,54 +1440,54 @@ impl CaBackupV2 {
             ));
         }
 
-        let mut key = pbkdf2_hmac_sha256(passphrase, &salt, iterations)?;
+        let key = Zeroizing::new(pbkdf2_hmac_sha256(passphrase, &salt, iterations)?);
         let aad = ca_backup_aad(iterations, &salt)?;
-        let pt = aes_256_gcm_open(&key, &nonce, &aad, &ct);
-        key.zeroize();
-        let mut pt = pt?;
-        let parsed = (|| -> Result<CaBackupPlaintextV2, ProtocolError> {
-            let mut m = ClosedMap::from_value(decode(&pt, MAX_CA_BACKUP_BYTES)?)?;
-            let cid: [u8; 16] = m
-                .require(1)?
-                .into_bytes()?
-                .try_into()
-                .map_err(|_| ProtocolError::InvalidPayload("bad cluster_id"))?;
-            let ca_pem = m.require(2)?.into_bytes()?;
-            let ca_key_pkcs8 = m.require(3)?.into_bytes()?;
-            if ca_pem.is_empty() || ca_pem.len() > 2048 {
-                return Err(ProtocolError::SizeLimit(
-                    "backup ca_pem must be 1..=2048 bytes",
-                ));
-            }
-            if ca_key_pkcs8.is_empty() || ca_key_pkcs8.len() > 2048 {
-                return Err(ProtocolError::SizeLimit(
-                    "backup ca_key_pkcs8 must be 1..=2048 bytes",
-                ));
-            }
-            let issuer_epoch = IssuerEpochV2::from_cbor_value(m.require(4)?)?;
-            let cert_epoch = CertEpochV2::from_cbor_value(m.require(5)?)?;
-            let iss_arr = m.require(6)?.into_array()?;
-            let mut issuance_events = Vec::with_capacity(iss_arr.len());
-            for v in iss_arr {
-                issuance_events.push(IssuanceEventV2::from_cbor_value(v)?);
-            }
-            let rev_arr = m.require(7)?.into_array()?;
-            let mut revocation_entries = Vec::with_capacity(rev_arr.len());
-            for v in rev_arr {
-                revocation_entries.push(RevocationEntryV2::from_cbor_value(v)?);
-            }
-            m.finish()?;
-            Ok(CaBackupPlaintextV2 {
+        let pt = Zeroizing::new(aes_256_gcm_open(&key, &nonce, &aad, &ct)?);
+        let mut m = ClosedMap::from_value(decode_with_budget(
+            &pt,
+            MAX_CA_BACKUP_BYTES,
+            MAX_CA_BACKUP_ELEMENTS,
+        )?)?;
+        let cid: [u8; 16] = m
+            .require(1)?
+            .into_bytes()?
+            .try_into()
+            .map_err(|_| ProtocolError::InvalidPayload("bad cluster_id"))?;
+        let ca_pem = m.require(2)?.into_bytes()?;
+        let ca_key_pkcs8 = Zeroizing::new(m.require(3)?.into_bytes()?);
+        if ca_pem.is_empty() || ca_pem.len() > 2048 {
+            return Err(ProtocolError::SizeLimit(
+                "backup ca_pem must be 1..=2048 bytes",
+            ));
+        }
+        if ca_key_pkcs8.is_empty() || ca_key_pkcs8.len() > 2048 {
+            return Err(ProtocolError::SizeLimit(
+                "backup ca_key_pkcs8 must be 1..=2048 bytes",
+            ));
+        }
+        let issuer_epoch = IssuerEpochV2::from_cbor_value(m.require(4)?)?;
+        let cert_epoch = CertEpochV2::from_cbor_value(m.require(5)?)?;
+        let iss_arr = m.require(6)?.into_array()?;
+        let mut issuance_events = Vec::with_capacity(iss_arr.len());
+        for v in iss_arr {
+            issuance_events.push(IssuanceEventV2::from_cbor_value(v)?);
+        }
+        let rev_arr = m.require(7)?.into_array()?;
+        let mut revocation_entries = Vec::with_capacity(rev_arr.len());
+        for v in rev_arr {
+            revocation_entries.push(RevocationEntryV2::from_cbor_value(v)?);
+        }
+        m.finish()?;
+        Ok(UnverifiedCaBackup {
+            plain: CaBackupPlaintextV2 {
                 cluster_id: ClusterId(cid),
                 ca_pem,
-                ca_key_pkcs8,
+                ca_key_pkcs8: ca_key_pkcs8.to_vec(),
                 issuer_epoch,
                 cert_epoch,
                 issuance_events,
                 revocation_entries,
-            })
-        })();
-        pt.zeroize();
-        Ok(UnverifiedCaBackup { plain: parsed? })
+            },
+        })
     }
 }

@@ -76,6 +76,7 @@ pub struct VerifiedLeafCert {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedRecipient {
     cert: VerifiedLeafCert,
+    verified_at: u64,
 }
 
 impl VerifiedRecipient {
@@ -104,7 +105,14 @@ impl VerifiedRecipient {
                 "recipient certificate is superseded by a newer active cert_seq",
             ));
         }
-        Ok(Self { cert })
+        Ok(Self {
+            cert,
+            verified_at: now_unix,
+        })
+    }
+
+    pub fn verified_at(&self) -> u64 {
+        self.verified_at
     }
 
     pub fn cert(&self) -> &VerifiedLeafCert {
@@ -118,6 +126,14 @@ impl VerifiedRecipient {
     pub fn enc_x25519_pub(&self) -> &[u8; 32] {
         &self.cert.ext.enc_x25519_pub
     }
+}
+
+/// Validate `CertDerV2` byte length bounds (`1..=2048`).
+pub fn validate_cert_der_len(cert_der: &[u8]) -> Result<(), ProtocolError> {
+    if cert_der.is_empty() || cert_der.len() > MAX_CERT_DER_BYTES {
+        return Err(ProtocolError::Certificate("certificate size out of bounds"));
+    }
+    Ok(())
 }
 
 /// Parameters for issuing a Protocol v2 leaf certificate.
@@ -337,6 +353,11 @@ pub fn verify_ca_cert(ca_cert_der: &[u8], now_unix: u64) -> Result<[u8; 32], Pro
     if ca.version() != X509Version::V3 {
         return Err(ProtocolError::Certificate("ca cert must be x509 v3"));
     }
+    if ca.issuer() != ca.subject() {
+        return Err(ProtocolError::Certificate(
+            "ca certificate must be self-issued (issuer == subject)",
+        ));
+    }
     let ed_oid = Oid::from(OID_ED25519)
         .map_err(|_| ProtocolError::Certificate("oid construction failed"))?;
     if ca.signature_algorithm.algorithm != ed_oid || ca.public_key().algorithm.algorithm != ed_oid {
@@ -370,6 +391,29 @@ pub fn verify_ca_cert(ca_cert_der: &[u8], now_unix: u64) -> Result<[u8; 32], Pro
         _ => {
             return Err(ProtocolError::Certificate(
                 "ca KeyUsage must include keyCertSign",
+            ));
+        }
+    }
+    let bc_oid = Oid::from(OID_BASIC_CONSTRAINTS)
+        .map_err(|_| ProtocolError::Certificate("oid construction failed"))?;
+    let ku_oid = Oid::from(OID_KEY_USAGE)
+        .map_err(|_| ProtocolError::Certificate("oid construction failed"))?;
+    let eku_oid = Oid::from(OID_EXT_KEY_USAGE)
+        .map_err(|_| ProtocolError::Certificate("oid construction failed"))?;
+    let ski_oid =
+        Oid::from(OID_SKI).map_err(|_| ProtocolError::Certificate("oid construction failed"))?;
+    let aki_oid =
+        Oid::from(OID_AKI).map_err(|_| ProtocolError::Certificate("oid construction failed"))?;
+    for ext in ca.extensions() {
+        if ext.critical
+            && ext.oid != bc_oid
+            && ext.oid != ku_oid
+            && ext.oid != eku_oid
+            && ext.oid != ski_oid
+            && ext.oid != aki_oid
+        {
+            return Err(ProtocolError::Certificate(
+                "unknown critical x509 extension forbidden on CA cert",
             ));
         }
     }
@@ -436,9 +480,8 @@ pub fn verify_leaf_cert(
         }
     }
 
-    // KeyUsage: strictly digitalSignature only.
+    // KeyUsage: strictly digitalSignature only (semantic accessors only).
     match leaf.key_usage() {
-        Ok(Some(ku)) if ku.value.flags == 0x0080 => {}
         Ok(Some(ku))
             if ku.value.digital_signature()
                 && !ku.value.non_repudiation()

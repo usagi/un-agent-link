@@ -149,6 +149,20 @@ impl OpenMap {
     }
 }
 
+/// Count cumulative CBOR elements matching `Decoder`'s element budget accounting
+/// (each value consumes 1 element; each map entry additionally consumes 1 for its key).
+pub fn count_cbor_elements(value: &CborValue) -> usize {
+    match value {
+        CborValue::Uint(_) | CborValue::Bytes(_) | CborValue::Text(_) | CborValue::Bool(_) => 1,
+        CborValue::Array(items) => items
+            .iter()
+            .fold(1usize, |acc, v| acc.saturating_add(count_cbor_elements(v))),
+        CborValue::Map(entries) => entries.iter().fold(1usize, |acc, (_, v)| {
+            acc.saturating_add(1).saturating_add(count_cbor_elements(v))
+        }),
+    }
+}
+
 /// Encode a `CborValue` into strict Deterministic CBOR bytes.
 pub fn encode(value: &CborValue) -> Result<Vec<u8>, ProtocolError> {
     let mut out = Vec::new();
