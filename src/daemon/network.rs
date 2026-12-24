@@ -558,9 +558,9 @@ pub async fn open(
             for (peer, config) in transport {
                 session.insert(
                     peer,
-                    zenoh::open(config)
-                        .await
-                        .map_err(|_| "cannot initialize Zenoh TLS listener or credentials")?,
+                    zenoh::open(config).await.map_err(|e| {
+                        format!("cannot initialize Zenoh TLS listener or credentials: {e}")
+                    })?,
                 );
             }
             Ok(Some(Network::Legacy {
