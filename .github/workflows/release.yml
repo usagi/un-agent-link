@@ -20,10 +20,6 @@ jobs:
             target: x86_64-pc-windows-msvc
             mode: windows
             bin: un-agent-link.exe
-          - os: macos-15
-            target: aarch64-apple-darwin
-            mode: macos
-            bin: un-agent-link
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -48,15 +44,7 @@ jobs:
             python3 scripts/test_release.py
           fi
       - name: Build release binary
-        env:
-          MODE: ${{ matrix.mode }}
-          TARGET: ${{ matrix.target }}
-        run: |
-          if [[ "$MODE" == "macos" ]]; then
-            cargo build --locked --release -p un-agent-link --bin un-agent-link --target "$TARGET" --no-default-features --features zenoh
-          else
-            cargo build --locked --release -p un-agent-link --bin un-agent-link --target "$TARGET"
-          fi
+        run: cargo build --locked --release -p un-agent-link --bin un-agent-link --target ${{ matrix.target }}
       - name: Verify binary version matches tag
         env:
           TARGET: ${{ matrix.target }}
@@ -85,11 +73,6 @@ jobs:
             curl -fsSL --retry 3 "https://github.com/usagi/un-packagemanager/releases/download/1.2.0/un-packagemanager-1.2.0-linux-x86_64.tar.gz" -o "kit/un-packagemanager-1.2.0-linux-x86_64.tar.gz"
             python3 scripts/package.py "target/${TARGET}/release" dist --linux-kit kit
             python3 scripts/package.py "target/${TARGET}/release" dist
-          else
-            STAGE="un-agent-link-${VER}"
-            mkdir -p "$STAGE"
-            cp "target/${TARGET}/release/${BIN}" LICENSE README.md README.ja.md THIRD_PARTY_NOTICES.md "$STAGE/"
-            tar -czf "dist/un-agent-link-${VER}-${TARGET}.tar.gz" "$STAGE"
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

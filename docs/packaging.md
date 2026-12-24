@@ -24,9 +24,10 @@ GitHub Releases (`.github/workflows/release.yml`) builds and attaches `SHA256SUM
 - `un-agent-link-<VER>-windows-x86_64.zip` — UNPM managed package (`x86_64-pc-windows-msvc`, includes `un-package.json`, `un-packagemanager.exe`, and notices)
 - `un-agent-link-<VER>-linux-x86_64.tar.gz` — UNPM managed package (`x86_64-unknown-linux-gnu`)
 - `un-agent-link-<VER>-linux-x86_64-portable.tar.gz` — portable Linux archive (`x86_64-unknown-linux-gnu`)
-- `un-agent-link-<VER>-aarch64-apple-darwin.tar.gz` — portable macOS archive (`aarch64-apple-darwin`, headless `--no-default-features --features zenoh` build with CLI, MCP, daemon, `launchd`, and TUI `top`; native desktop GUI targets Windows and Linux)
 
-Each portable archive contains the binary, `LICENSE`, `README.md`, `README.ja.md` (macOS), and `THIRD_PARTY_NOTICES.md`.
+Official prebuilt binaries target Windows x64 and Linux x64. macOS is source-build only (headless `--no-default-features --features zenoh`, not hardware-verified).
+
+Each portable archive contains the binary, `LICENSE`, `README.md`, and `THIRD_PARTY_NOTICES.md`.
 
 ## Managed Packaging (UNPM)
 

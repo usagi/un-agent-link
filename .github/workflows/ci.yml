@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2025, macos-15]
+        os: [ubuntu-24.04, windows-2025]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -22,14 +22,6 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo fmt --check
       - name: Clippy
-        if: runner.os != 'macOS'
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - name: Clippy (macOS headless)
-        if: runner.os == 'macOS'
-        run: cargo clippy --locked -p un-agent-link --all-targets --no-default-features --features zenoh -- -D warnings
       - name: Test
-        if: runner.os != 'macOS'
         run: cargo test --locked --workspace
-      - name: Test (macOS headless)
-        if: runner.os == 'macOS'
-        run: cargo test --locked -p un-agent-link --no-default-features --features zenoh
