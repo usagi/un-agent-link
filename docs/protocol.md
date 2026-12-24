@@ -331,7 +331,7 @@ SignedAckV2 = {
 - **`pubkey_sha256`**: `SHA-256(raw 32-byte Ed25519 public key)` (never DER SPKI).
 - **`ca_pubkey_hash`**: `SHA-256(raw 32-byte CA Ed25519 public key)`.
 - **`cert_serial`**: Positive 128-bit random integer with MSB cleared (`0x00..=0x7F` in byte 0, non-zero overall). When converting from ASN.1 DER INTEGER, strip any leading `0x00` sign byte and left-zero-pad to exactly `16` bytes big-endian. Reject all-zero serials and verify uniqueness against all known `IssuanceEventV2` and `RevocationEntryV2` records.
-- **Certificate profile (both TLS & envelope layers)**: X.509 v3 Ed25519, `BasicConstraints CA:FALSE`, `KeyUsage: digitalSignature`, `EKU: id-kp-clientAuth, id-kp-serverAuth`, exactly one `CN = node_name`, and non-critical extension OID `2.25.27418391042159843120956147283910485621` containing closed Deterministic CBOR:
+- **Certificate profile (both TLS & envelope layers)**: X.509 v3 Ed25519, `BasicConstraints CA:FALSE`, `KeyUsage: digitalSignature`, `EKU: id-kp-clientAuth, id-kp-serverAuth`, exactly one `CN = node_name`, and non-critical extension OID `1.3.6.1.4.1.59999.2.1` (placeholder arc, fixed in `un-agent-link-protocol::LEAF_EXT_OID`) containing closed Deterministic CBOR:
 
 ```cddl
 LeafExtV2 = {
@@ -527,10 +527,10 @@ Because `CertBundlePlaintextV2` carries set counts and hashes rather than bulk e
 - RFC 9382 SPAKE2 (`edwards25519`, standard `M`/`N` points, 8-byte little-endian `len()` in `TT`):
   1. Validate `pA`/`pB` as non-identity prime-order points.
   2. Derive 64-byte scalar seed via HKDF-SHA256(`salt = invite_id`, `ikm = SHA-256(b"UAL-v2-pake-pw\x00" || cluster_id || invite_id || normalized_code)`, `info = b"UAL-v2-pake-pw\x00"`), reduce modulo group order to `w`.
-  3. `idA = joiner_node`, `idB = admin_node`. Compute `K` and RFC 9382 §3.3 transcript `TT`.
+  3. `idA = joiner_node`, `idB = admin_node`. Compute `K` and RFC 9382 §3.3 transcript `TT` (with `w` encoded as a 32-byte big-endian scalar).
   4. `Ke || Ka = SHA-256(TT)` (16B each).
   5. `context = canonical_cbor([2, cluster_id, invite_id, joiner_node, admin_node, joiner_ed25519_pub, joiner_enc_x25519_pub, ca_pubkey_hash, server_nonce])`, `context_hash = SHA-256(context)`.
-  6. `KcA || KcB = HKDF-SHA256(ikm=Ka, salt="", info="ConfirmationKeys" || context, L=64)`. `cA = HMAC-SHA256(KcA, TT)`, `cB = HMAC-SHA256(KcB, TT)`.
+  6. `KcA || KcB = HKDF-SHA256(ikm=Ka, salt="", info="ConfirmationKeys" || context, L=32)` (16B each, per RFC 9382 §4). `cA = HMAC-SHA256(KcA, TT)`, `cB = HMAC-SHA256(KcB, TT)`.
   7. `k_aead = HKDF-SHA256(ikm=Ke, salt=invite_id, info=b"UAL-v2-pake-aead\x00" || context_hash, L=32)`.
   8. `k_commit = HKDF-SHA256(ikm=Ke, salt=invite_id, info=b"UAL-v2-enroll-commit\x00" || context_hash, L=32)`.
   9. `enroll_pop_sig` signs `b"UAL-v2-invite-pop\x00" || CBOR([cluster_id, invite_id, joiner_node, joiner_ed25519_pub, joiner_enc_x25519_pub, pA])`.

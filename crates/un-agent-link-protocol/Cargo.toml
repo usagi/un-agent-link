@@ -1,0 +1,26 @@
+[package]
+name = "un-agent-link-protocol"
+version = "2.0.0-alpha.1"
+edition = "2024"
+license = "MIT"
+description = "Transport-agnostic Protocol v2 reference implementation for UN-AgentLink"
+repository = "https://github.com/usagi/un-agent-link"
+readme = "../../docs/protocol.md"
+keywords = ["ai", "agent", "protocol", "cbor", "hpke"]
+categories = ["cryptography", "network-programming", "encoding"]
+
+[dependencies]
+curve25519-dalek = { version = "5.1", default-features = false, features = ["alloc", "precomputed-tables", "zeroize"] }
+ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
+rcgen = { version = "0.14", features = ["x509-parser", "zeroize"] }
+ring = "0.17"
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
+thiserror = "2"
+time = "0.3"
+unicode-normalization = "0.1"
+x25519-dalek = { version = "3.0", default-features = false, features = ["precomputed-tables", "static_secrets", "zeroize"] }
+x509-parser = "0.18"
+zeroize = { version = "1", features = ["derive"] }
+
+[lints.rust]
+unsafe_code = "forbid"
