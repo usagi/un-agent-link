@@ -48,7 +48,15 @@ jobs:
             python3 scripts/test_release.py
           fi
       - name: Build release binary
-        run: cargo build --locked --release -p un-agent-link --bin un-agent-link --target ${{ matrix.target }}
+        env:
+          MODE: ${{ matrix.mode }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          if [[ "$MODE" == "macos" ]]; then
+            cargo build --locked --release -p un-agent-link --bin un-agent-link --target "$TARGET" --no-default-features --features zenoh
+          else
+            cargo build --locked --release -p un-agent-link --bin un-agent-link --target "$TARGET"
+          fi
       - name: Verify binary version matches tag
         env:
           TARGET: ${{ matrix.target }}

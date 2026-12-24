@@ -1181,6 +1181,7 @@ pub fn resolve_client_config_path(dir: &Path, agent: Option<&str>) -> Result<Pat
     Ok(cfg_path)
 }
 
+#[cfg(feature = "gui")]
 pub fn read_ui_theme(dir: &Path) -> Option<String> {
     let raw = fs::read_to_string(dir.join("config.toml")).ok()?;
     let doc = raw.parse::<toml_edit::DocumentMut>().ok()?;
@@ -1191,6 +1192,7 @@ pub fn read_ui_theme(dir: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+#[cfg(feature = "gui")]
 pub fn write_ui_theme(dir: &Path, theme: &str) -> Result<()> {
     let path = dir.join("config.toml");
     let raw = fs::read_to_string(&path).unwrap_or_default();

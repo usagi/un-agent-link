@@ -1478,8 +1478,16 @@ fn interface_language_is_local_and_does_not_translate_json() {
             .unwrap()
     };
     let help = |lang| String::from_utf8(run(lang, "--help").stdout).unwrap();
-    assert!(help("ja").contains("管理画面を開く"));
-    assert!(help("en").contains("Open the desktop window"));
+    #[cfg(feature = "gui")]
+    {
+        assert!(help("ja").contains("管理画面を開く"));
+        assert!(help("en").contains("Open the desktop window"));
+    }
+    #[cfg(not(feature = "gui"))]
+    {
+        assert!(help("ja").contains("合成データでオフライン試験"));
+        assert!(help("en").contains("Offline test with synthetic mailboxes"));
+    }
     #[cfg(unix)]
     assert_eq!(help("system"), help("ja"));
     assert!(!run("invalid", "--help").status.success());

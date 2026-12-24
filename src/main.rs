@@ -344,7 +344,7 @@ un-agent-link artifact send NODE REQUEST_ID FILE [--dir DIR] | artifact list [RE
     }
     let path = Path::new(file);
     let config = load(path)?;
-    #[cfg(any(unix, windows))]
+    #[cfg(any(target_os = "linux", windows))]
     if let Some(app) = &config.app {
         let (pipe, args) = match command.get(1..) {
             Some(["--passphrase-stdin", args @ ..]) => (true, args),
@@ -381,6 +381,10 @@ un-agent-link artifact send NODE REQUEST_ID FILE [--dir DIR] | artifact list [RE
             config.client,
             config.reply_language,
         );
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    if config.app.is_some() {
+        return Err("app key management is supported on Linux and Windows".into());
     }
     #[cfg(all(windows, feature = "zenoh"))]
     if command == ["node-key-protect"] {
