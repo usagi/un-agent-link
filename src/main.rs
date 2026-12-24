@@ -250,6 +250,20 @@ fn message(error: StoreError) -> &'static str {
     }
 }
 
+#[cfg(feature = "gui")]
+fn has_desktop_session() -> bool {
+    #[cfg(windows)]
+    {
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        ["DISPLAY", "WAYLAND_DISPLAY"]
+            .into_iter()
+            .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+    }
+}
+
 fn run(args: &[&str]) -> Result<(), String> {
     let args = if let ["--lang", tag, rest @ ..] = args {
         i18n::select(tag)?;
@@ -290,6 +304,10 @@ fn run(args: &[&str]) -> Result<(), String> {
         }
         let dir = rest.first().copied();
         return gui::run(dir).map_err(|e| e.to_string());
+    }
+    #[cfg(feature = "gui")]
+    if args.is_empty() && has_desktop_session() {
+        return gui::run(None).map_err(|e| e.to_string());
     }
     #[cfg(all(feature = "gui", target_os = "linux"))]
     if let ["--export-desktop", dir] = args {

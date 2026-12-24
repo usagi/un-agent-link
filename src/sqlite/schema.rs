@@ -14,7 +14,11 @@ const UPGRADE: &str = include_str!("v1.sql");
 fn objects(db: &Connection) -> Result<BTreeMap<String, String>> {
     Ok(db
         .prepare("SELECT name,sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map([], |r| {
+            let name: String = r.get(0)?;
+            let sql: String = r.get(1)?;
+            Ok((name, sql.replace("\r\n", "\n")))
+        })?
         .collect::<rusqlite::Result<_>>()?)
 }
 
@@ -88,4 +92,35 @@ pub(super) fn initialize(db: &Connection) -> Result<()> {
         inspect(db)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_schema(eol: &str) -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        for batch in [BASE, UPGRADE, ROUTES, SETTINGS, GATE] {
+            let sql = batch.replace("\r\n", "\n").replace('\n', eol);
+            db.execute_batch(&sql).unwrap();
+        }
+        db.pragma_update(None, "application_id", APPLICATION)
+            .unwrap();
+        db.pragma_update(None, "user_version", VERSION).unwrap();
+        db
+    }
+
+    #[test]
+    fn inspect_accepts_lf_and_crlf_schemas_and_rejects_real_mismatch() {
+        let lf = build_schema("\n");
+        assert_eq!(inspect(&lf).unwrap(), VERSION);
+
+        let crlf = build_schema("\r\n");
+        assert_eq!(inspect(&crlf).unwrap(), VERSION);
+
+        let bad = build_schema("\n");
+        bad.execute_batch("CREATE TABLE unexpected_extra (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        assert!(matches!(inspect(&bad), Err(StoreError::Incompatible)));
+    }
 }
