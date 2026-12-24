@@ -2,7 +2,7 @@ name: Release
 on:
   push:
     tags:
-      - "v*"
+      - "[0-9]*.[0-9]*.[0-9]*"
 
 permissions:
   contents: write
@@ -62,7 +62,7 @@ jobs:
           TARGET: ${{ matrix.target }}
           BIN: ${{ matrix.bin }}
         run: |
-          VER="${GITHUB_REF_NAME#v}"
+          VER="${GITHUB_REF_NAME}"
           ACTUAL="$("target/${TARGET}/release/${BIN}" --version | tr -d '\r')"
           if [[ "$ACTUAL" != "un-agent-link ${VER}" ]]; then
             echo "Version mismatch: expected 'un-agent-link ${VER}', got '${ACTUAL}'" >&2
@@ -75,7 +75,7 @@ jobs:
           BIN: ${{ matrix.bin }}
         run: |
           mkdir -p dist
-          VER="${GITHUB_REF_NAME#v}"
+          VER="${GITHUB_REF_NAME}"
           if [[ "$MODE" == "windows" ]]; then
             mkdir -p kit
             curl -fsSL --retry 3 "https://github.com/usagi/un-packagemanager/releases/download/v1.0.0/un-packagemanager-1.0.0-windows-x86_64.zip" -o "kit/un-packagemanager-1.0.0-windows-x86_64.zip"
