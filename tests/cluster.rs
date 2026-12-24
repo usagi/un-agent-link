@@ -7,6 +7,8 @@ use std::{
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_un-agent-link");
+static CLUSTER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const LOOPBACK_IFACE: &str = "127.0.0.1";
 
 struct Guard(Child);
 impl Drop for Guard {
@@ -86,6 +88,7 @@ fn wait_for_participants(cfg: &Path, expected: &[&str], timeout: Duration) -> Va
 
 #[test]
 fn cluster_invite_auto_discovery_mesh_and_revocation() {
+    let _lock = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = tempfile::tempdir().unwrap();
     let alpha_dir = root.path().join("alpha");
     let beta_dir = root.path().join("beta");
@@ -107,7 +110,7 @@ fn cluster_invite_auto_discovery_mesh_and_revocation() {
         "--listen",
         "tls/127.0.0.1:0",
         "--multicast-interface",
-        "lo",
+        LOOPBACK_IFACE,
         "--multicast-address",
         "224.0.0.224:17455",
     ]);
@@ -185,7 +188,7 @@ fn cluster_invite_auto_discovery_mesh_and_revocation() {
         "--listen",
         "tls/127.0.0.1:0",
         "--multicast-interface",
-        "lo",
+        LOOPBACK_IFACE,
         "--multicast-address",
         "224.0.0.224:17455",
     ]);
@@ -205,7 +208,7 @@ fn cluster_invite_auto_discovery_mesh_and_revocation() {
         "--listen",
         "tls/127.0.0.1:0",
         "--multicast-interface",
-        "lo",
+        LOOPBACK_IFACE,
         "--multicast-address",
         "224.0.0.224:17455",
     ]);
@@ -453,6 +456,7 @@ fn cluster_invite_auto_discovery_mesh_and_revocation() {
 
 #[test]
 fn cluster_one_click_approve_without_typing_code() {
+    let _lock = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = tempfile::tempdir().unwrap();
     let admin_dir = root.path().join("admin");
     let delta_dir = root.path().join("delta");
@@ -466,7 +470,7 @@ fn cluster_one_click_approve_without_typing_code() {
         "--listen",
         "tls/127.0.0.1:0",
         "--multicast-interface",
-        "lo",
+        LOOPBACK_IFACE,
     ]);
     let cluster_id = init["cluster_id"].as_str().unwrap().to_owned();
 
@@ -485,7 +489,7 @@ fn cluster_one_click_approve_without_typing_code() {
             "--listen",
             "tls/127.0.0.1:0",
             "--multicast-interface",
-            "lo",
+            LOOPBACK_IFACE,
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -552,6 +556,7 @@ fn cluster_one_click_approve_without_typing_code() {
 
 #[test]
 fn cluster_one_click_renew_propagates_to_all_nodes() {
+    let _lock = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = tempfile::tempdir().unwrap();
     let admin_dir = root.path().join("admin");
     let beta_dir = root.path().join("beta");
@@ -565,7 +570,7 @@ fn cluster_one_click_renew_propagates_to_all_nodes() {
         "--listen",
         "tls/127.0.0.1:0",
         "--multicast-interface",
-        "lo",
+        LOOPBACK_IFACE,
         "--multicast-address",
         "224.0.0.224:17457",
     ]);
@@ -584,7 +589,7 @@ fn cluster_one_click_renew_propagates_to_all_nodes() {
             "--listen",
             "tls/127.0.0.1:0",
             "--multicast-interface",
-            "lo",
+            LOOPBACK_IFACE,
             "--multicast-address",
             "224.0.0.224:17457",
         ])
@@ -714,6 +719,7 @@ fn cluster_one_click_renew_propagates_to_all_nodes() {
 
 #[test]
 fn unified_cli_custom_agents_mcp_print_and_ca_backup() {
+    let _lock = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = tempfile::tempdir().unwrap();
     let admin_dir = root.path().join("admin");
     let backup = root.path().join("ca.enc");
@@ -727,7 +733,7 @@ fn unified_cli_custom_agents_mcp_print_and_ca_backup() {
         "--listen",
         "tls/127.0.0.1:0",
         "--multicast-interface",
-        "lo",
+        LOOPBACK_IFACE,
         "--multicast-address",
         "224.0.0.224:17459",
     ]);
@@ -997,6 +1003,7 @@ impl McpClient {
 
 #[test]
 fn cluster_mcp_sessions_are_isolated_auto_maintained_and_discoverable() {
+    let _lock = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = tempfile::tempdir().unwrap();
     let alpha_dir = root.path().join("alpha");
     let beta_dir = root.path().join("beta");
@@ -1010,7 +1017,7 @@ fn cluster_mcp_sessions_are_isolated_auto_maintained_and_discoverable() {
         "--listen",
         "tls/127.0.0.1:0",
         "--multicast-interface",
-        "lo",
+        LOOPBACK_IFACE,
         "--multicast-address",
         "224.0.0.224:17461",
     ]);
@@ -1029,7 +1036,7 @@ fn cluster_mcp_sessions_are_isolated_auto_maintained_and_discoverable() {
             "--listen",
             "tls/127.0.0.1:0",
             "--multicast-interface",
-            "lo",
+            LOOPBACK_IFACE,
             "--multicast-address",
             "224.0.0.224:17461",
         ])
@@ -1266,6 +1273,7 @@ fn cluster_mcp_sessions_are_isolated_auto_maintained_and_discoverable() {
 #[cfg(unix)]
 #[test]
 fn cluster_dynamic_auto_wake_compact_result_local_hook_and_cli_errors() {
+    let _lock = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use std::os::unix::fs::PermissionsExt;
 
     let root = tempfile::tempdir().unwrap();
@@ -1311,7 +1319,7 @@ fn cluster_dynamic_auto_wake_compact_result_local_hook_and_cli_errors() {
         "--listen",
         "tls/127.0.0.1:0",
         "--multicast-interface",
-        "lo",
+        LOOPBACK_IFACE,
         "--multicast-address",
         "224.0.0.224:17463",
     ]);
@@ -1569,6 +1577,7 @@ fn cluster_dynamic_auto_wake_compact_result_local_hook_and_cli_errors() {
 #[cfg(unix)]
 #[test]
 fn cluster_shared_mcp_multiplexes_conversations_without_collision() {
+    let _lock = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use std::os::unix::fs::PermissionsExt;
 
     let root = tempfile::tempdir().unwrap();
@@ -1597,7 +1606,7 @@ fn cluster_shared_mcp_multiplexes_conversations_without_collision() {
         "--listen",
         "tls/127.0.0.1:0",
         "--multicast-interface",
-        "lo",
+        LOOPBACK_IFACE,
         "--multicast-address",
         "224.0.0.224:17464",
     ]);
