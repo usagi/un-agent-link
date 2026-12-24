@@ -3624,9 +3624,9 @@ checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 
 [[package]]
 name = "unpm-build"
-version = "1.0.1"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c2b0f8836e0279edee93b983c0175b3d624e3bb048c7300c87444516fef7bb4a"
+checksum = "1c49f4c6e318db5fed6df15ef33fc73f9bf25235cc92e61a702b6cd469a35570"
 dependencies = [
  "anyhow",
  "flate2",

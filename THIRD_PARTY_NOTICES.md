@@ -307,7 +307,7 @@ text is supplied for a dual-licensed crate, Apache-2.0 is used.
 | unicode-normalization | 0.1.26 | Linux, Windows GNU, Windows MSVC | (MIT OR Apache-2.0) AND Unicode-3.0 | COPYRIGHT (198), LICENSE-APACHE (7), LICENSE-MIT (199), LICENSE-UNICODE (197) |
 | unicode-segmentation | 1.14.0 | Linux, Windows GNU, Windows MSVC | MIT OR Apache-2.0 | COPYRIGHT (198), LICENSE-APACHE (7), LICENSE-MIT (199) |
 | unicode-xid | 0.2.6 | Linux, Windows GNU, Windows MSVC | MIT OR Apache-2.0 | COPYRIGHT (198), LICENSE-APACHE (7), LICENSE-MIT (199) |
-| unpm-build | 1.0.1 | Linux, Windows GNU, Windows MSVC | MIT | LICENSE (200) |
+| unpm-build | 2.0.0 | Linux, Windows GNU, Windows MSVC | MIT | LICENSE (200) |
 | unsafe-libyaml | 0.2.11 | Linux, Windows GNU, Windows MSVC | MIT | LICENSE-MIT (4) |
 | untrusted | 0.9.0 | Linux, Windows GNU, Windows MSVC | ISC | LICENSE.txt (201) |
 | unuit | 1.0.0 | Linux, Windows GNU, Windows MSVC | MIT | LICENSE (200) |

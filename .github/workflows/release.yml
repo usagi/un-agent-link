@@ -66,11 +66,11 @@ jobs:
           VER="${GITHUB_REF_NAME}"
           if [[ "$MODE" == "windows" ]]; then
             mkdir -p kit
-            curl -fsSL --retry 3 "https://github.com/usagi/un-packagemanager/releases/download/1.2.0/un-packagemanager-1.2.0-windows-x86_64.zip" -o "kit/un-packagemanager-1.2.0-windows-x86_64.zip"
+            curl -fsSL --retry 3 "https://github.com/usagi/un-packagemanager/releases/download/2.0.0/un-packagemanager-2.0.0-windows-x86_64.zip" -o "kit/un-packagemanager-2.0.0-windows-x86_64.zip"
             python scripts/package.py "target/${TARGET}/release" dist --msvc-kit kit
           elif [[ "$MODE" == "linux" ]]; then
             mkdir -p kit
-            curl -fsSL --retry 3 "https://github.com/usagi/un-packagemanager/releases/download/1.2.0/un-packagemanager-1.2.0-linux-x86_64.tar.gz" -o "kit/un-packagemanager-1.2.0-linux-x86_64.tar.gz"
+            curl -fsSL --retry 3 "https://github.com/usagi/un-packagemanager/releases/download/2.0.0/un-packagemanager-2.0.0-linux-x86_64.tar.gz" -o "kit/un-packagemanager-2.0.0-linux-x86_64.tar.gz"
             python3 scripts/package.py "target/${TARGET}/release" dist --linux-kit kit
             python3 scripts/package.py "target/${TARGET}/release" dist
           fi
@@ -92,7 +92,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          ARGS=(--verify-tag --generate-notes)
+          ARGS=(--verify-tag --draft --generate-notes)
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             ARGS+=(--prerelease)
           fi

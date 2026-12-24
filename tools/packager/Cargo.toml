@@ -6,4 +6,4 @@ license = "MIT"
 publish = false
 
 [dependencies]
-unpm-build = { version = "=1.0.1", features = ["linux"] }
+unpm-build = { version = "=2.0.0", features = ["linux"] }
