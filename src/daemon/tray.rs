@@ -281,14 +281,14 @@ pub fn start(
             let cy = GetSystemMetrics(SM_CYSMICON);
             let mut hicon = LoadImageW(
                 hinst,
-                2usize as *const u16,
+                std::ptr::without_provenance::<u16>(2),
                 IMAGE_ICON,
                 cx,
                 cy,
                 LR_DEFAULTCOLOR | LR_SHARED,
             ) as HICON;
             if hicon.is_null() {
-                hicon = LoadIconW(hinst, 1usize as *const u16);
+                hicon = LoadIconW(hinst, std::ptr::without_provenance::<u16>(1));
             }
             if hicon.is_null() {
                 hicon = LoadIconW(null_mut(), IDI_APPLICATION);
