@@ -1,0 +1,107 @@
+name: Release
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            mode: linux
+            bin: un-agent-link
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            mode: windows
+            bin: un-agent-link.exe
+          - os: macos-15
+            target: aarch64-apple-darwin
+            mode: macos
+            bin: un-agent-link
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check third-party notices
+        if: matrix.mode == 'linux'
+        run: python3 scripts/notices.py --check
+      - name: Prepare UNPM packager
+        if: matrix.mode == 'linux' || matrix.mode == 'windows'
+        run: |
+          rustup component add rust-docs
+          cargo build --locked -p ual-packager
+          if [[ "${{ matrix.mode }}" == "windows" ]]; then
+            python scripts/test_kit.py
+            python scripts/test_release.py
+          else
+            python3 scripts/test_kit.py
+            python3 scripts/test_release.py
+          fi
+      - name: Build release binary
+        run: cargo build --locked --release -p un-agent-link --bin un-agent-link --target ${{ matrix.target }}
+      - name: Verify binary version matches tag
+        env:
+          TARGET: ${{ matrix.target }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          ACTUAL="$("target/${TARGET}/release/${BIN}" --version | tr -d '\r')"
+          if [[ "$ACTUAL" != "un-agent-link ${VER}" ]]; then
+            echo "Version mismatch: expected 'un-agent-link ${VER}', got '${ACTUAL}'" >&2
+            exit 1
+          fi
+      - name: Package release assets
+        env:
+          TARGET: ${{ matrix.target }}
+          MODE: ${{ matrix.mode }}
+          BIN: ${{ matrix.bin }}
+        run: |
+          mkdir -p dist
+          VER="${GITHUB_REF_NAME#v}"
+          if [[ "$MODE" == "windows" ]]; then
+            mkdir -p kit
+            curl -fsSL --retry 3 "https://github.com/usagi/un-packagemanager/releases/download/v1.0.0/un-packagemanager-1.0.0-windows-x86_64.zip" -o "kit/un-packagemanager-1.0.0-windows-x86_64.zip"
+            python scripts/package.py "target/${TARGET}/release" dist --msvc-kit kit
+          elif [[ "$MODE" == "linux" ]]; then
+            mkdir -p kit
+            curl -fsSL --retry 3 "https://github.com/usagi/un-packagemanager/releases/download/v1.0.0/un-packagemanager-1.0.0-linux-x86_64.tar.gz" -o "kit/un-packagemanager-1.0.0-linux-x86_64.tar.gz"
+            python3 scripts/package.py "target/${TARGET}/release" dist --linux-kit kit
+            python3 scripts/package.py "target/${TARGET}/release" dist
+          else
+            STAGE="un-agent-link-${VER}"
+            mkdir -p "$STAGE"
+            cp "target/${TARGET}/release/${BIN}" LICENSE README.md README.ja.md THIRD_PARTY_NOTICES.md "$STAGE/"
+            tar -czf "dist/un-agent-link-${VER}-${TARGET}.tar.gz" "$STAGE"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/un-agent-link-*
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          merge-multiple: true
+      - name: Checksums
+        run: sha256sum un-agent-link-* > SHA256SUMS
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ARGS=(--generate-notes)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            ARGS+=(--prerelease)
+          fi
+          gh release create "${GITHUB_REF_NAME}" un-agent-link-* SHA256SUMS "${ARGS[@]}"

@@ -1,0 +1,50 @@
+# Build and test output
+/target/
+/dist/
+.tmp*/
+__pycache__/
+*.pyc
+*.log
+
+# Runtime data and machine-local configuration
+.env
+.env.*
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+ual.lock
+ual.sock
+gui.sock
+gui-window.json
+saved-sessions.json
+activity-log.jsonl
+config.toml
+config.json
+authorized.json
+apps.json
+operators.json
+revoked.json
+cert_epoch.json
+cert_renew_request
+artifacts/
+*.enc
+*.pub.json
+
+# Credentials and certificate requests
+*.key
+*.pem
+*.dpapi
+*.p12
+*.pfx
+*.csr
+*.srl
+
+# Desktop integration snippets and legacy config files
+*.mcp.toml
+*.mcp.json
+codex.json
+antigravity.json
+claude.json
+node.json

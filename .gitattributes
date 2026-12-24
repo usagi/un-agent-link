@@ -1,0 +1,4 @@
+LICENSE text eol=lf
+THIRD_PARTY_NOTICES.md text eol=lf
+scripts/licenses/*.txt text eol=lf
+docs/portable.md text eol=lf

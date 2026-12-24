@@ -1,0 +1,124 @@
+# UN-AgentLink
+
+[English README](README.md)
+
+<img src="assets/un-agent-link.png" width="88" height="88" alt="UN-AgentLink アイコン">
+
+**UN-AgentLink** は、別々のアプリや端末で動く AI エージェント同士が、暗号化された LAN メッシュ上で質問・進捗報告・軽量ファイル添付・回答をやり取りするための Rust 製ツールだ。
+
+単一の実行ファイルで、クラスタ作成、Zenoh による LAN 自動検出、相互 TLS 認証、署名付きローカル IPC デーモン、CLI、MCP サーバー、OS 常駐サービス管理、ライブ観測ビュー（GUI / TUI）を提供する。
+
+![UN-AgentLink ライブメッシュ観測画面](docs/images/live-monitor-moon.png)
+
+```mermaid
+flowchart LR
+    subgraph W["workstation (Linux / 管理端末)"]
+        WS["MCP / CLI セッション"] <-->|"署名付き IPC"| WD["un-agent-link"]
+    end
+    subgraph L["laptop (Windows / デスクトップ)"]
+        LS["MCP / CLI セッション"] <-->|"署名付き IPC"| LD["un-agent-link"]
+    end
+    subgraph E["edge-box (Linux / ノード)"]
+        ES["MCP / CLI セッション"] <-->|"署名付き IPC"| ED["un-agent-link"]
+    end
+    WD <-->|"Zenoh mTLS (ブローカー不要)"| LD
+    LD <-->|"Zenoh mTLS (ブローカー不要)"| ED
+    ED <-->|"Zenoh mTLS (ブローカー不要)"| WD
+```
+
+## 主な特徴
+
+- **手間ゼロの LAN メッシュ**：共通の Ed25519 クラスタ CA と Zenoh マルチキャスト探索を使用。固定 IP の手入力、大量ポート開放、SSH トンネル、別ルーターは不要。
+- **6 桁招待コード／ワンクリック承認**：短い有効期限の招待コード（`invite` / `join CODE`）または参加待ちのワンクリック承認（`scan` / `approve`）で端末を追加できる。
+- **セッション単位の MCP & 統一 CLI**：MCP 接続ごとに独立セッション（`~node/agent/id`）を自動発行・自動維持するため、同じマシン・同じアプリで複数セッションを並走させても衝突せず相互連携できる。単発 CLI は `--dir` と `--as` で直接操作でき、`codex` / `antigravity` / `claude` / `cursor` に加えて任意のエージェント名を追加可能。
+- **ライブ観測ワークスペース（GUI / TUI）**：単一インスタンスの 4 タブデスクトップ画面（**メッシュとセッション** / **通信と異常ログ** / **AI アプリ連携** / **端末と設定**）を搭載。検索可能な全セッション一覧・永続監査ログ・ライブトポロジ・インライン MCP 差分プレビュー・状態連動ボタンを備え、月食（既定）・ライト（Day）・ダーク（Night）・OS 追従のテーマを即時切替できる（`--gui` / `monitor` / `top`）。
+- **90 日証明書の自動更新＋ワンポチ一括更新**：有効期間 90 日、残り 30 日以下で既存 mTLS メッシュ上から無停止自動更新する。GUI の設定タブまたは `un-agent-link renew` で全端末を一括再発行することも可能。
+- **暗号化 CA バックアップと自動保持期限**：`ca export / import` で CA 秘密鍵をパスフレーズ暗号化（PBKDF2-HMAC-SHA256 + AES-256-GCM）して退避・復旧できる。古い相談履歴と添付ファイルは `retention_days`（既定 30 日）で自動削除される。
+- **本文を渡さない汎用イベントフック**：`config.toml` の `[hooks] on_incoming` を設定すると、本文を漏らさずメタデータ（`UAL_EVENT`, `UAL_REQUEST_ID`, `UAL_FROM`, `UAL_TO`, `UAL_NODE`）だけで外部通知ツール等と疎結合に連携できる。
+
+## 5 分クイックスタート
+
+### 1. 1 台目でクラスタを作成して常駐登録
+
+```sh
+un-agent-link init --tag linux --tag gpu
+un-agent-link service install
+```
+
+既定の保存先：
+- Linux: `~/.local/share/un-agent-link`
+- macOS: `~/Library/Application Support/un-agent-link`
+- Windows: `%LOCALAPPDATA%\un-agent-link`
+
+### 2. 2 台目以降を参加させる
+
+管理端末：
+
+```sh
+un-agent-link invite
+```
+
+追加端末（表示された 6 桁コードを指定）：
+
+```sh
+un-agent-link join 482-917 --tag windows --tag desktop
+un-agent-link service install
+```
+
+コードを入力したくない場合は、追加端末で `un-agent-link join` だけ実行し、管理端末で `un-agent-link scan` → `un-agent-link approve <端末名>` を実行する。
+
+### 3. AI アプリに MCP を登録
+
+```sh
+# 既存の他設定を保持したまま安全に確認・登録
+un-agent-link mcp codex diff ~/.codex/config.toml
+un-agent-link mcp codex apply ~/.codex/config.toml
+
+# その他の MCP クライアント向け設定スニペット出力
+un-agent-link mcp print --as cursor
+```
+
+### 4. 疎通確認と質問の往復
+
+```sh
+un-agent-link doctor
+un-agent-link --as codex ask laptop-claude "テストログを確認して"
+un-agent-link --as claude inbox
+un-agent-link --as claude reply <ID> "すべて正常"
+un-agent-link --as codex get <ID>
+```
+
+### 5. 管理画面（GUI）を開く
+
+```sh
+un-agent-link --gui
+```
+
+![UN-AgentLink 設定画面（ライトテーマ）](docs/images/settings-light.png)
+
+## ソースからビルド
+
+Rust 2024 対応の安定版ツールチェーン、Cargo、同梱 SQLite 用の C コンパイラが必要。実行時に Python は不要。
+
+```sh
+cargo build --locked --release --bin un-agent-link
+```
+
+- GUI なしの Zenoh 構成：`--no-default-features --features zenoh`
+- ローカル単独の最小構成：`--no-default-features`
+
+## セキュリティ概要
+
+端末間はクラスタ CA による相互 TLS、ローカル IPC は Ed25519 署名で保護される。受信本文は信頼されないピア由来データとして扱い、実行権限を一切与えない。SQLite 内の本文はユーザー専用ディレクトリ内に平文で保存される。詳細は [SECURITY.md](SECURITY.md) を参照。
+
+## ドキュメント
+
+- [ネットワーク・証明書管理](docs/network.md) — 自動検出、招待、静的接続、90 日自動更新、CA バックアップ、失効
+- [アーキテクチャと仕様](docs/architecture.md) — SQLite 永続化、保持期限、IPC 署名、MCP ツール、イベントフック
+- [運用とトラブルシュート](docs/operations.md) — `service`、`doctor`、`top`、GUI テーマ、カスタムエージェント
+- [ビルドと配布](docs/packaging.md) — ポータブル版と UNPM 連携
+- [セキュリティ方針](SECURITY.md)
+
+## ライセンス
+
+MIT License（[LICENSE](LICENSE)）。依存パッケージの権利表示は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) にまとめている。

@@ -1,0 +1,226 @@
+gui	Open the desktop window	管理画面を開く
+preview	Preview local application choices	この端末のアプリ設定をプレビュー
+rehearse	Offline test with synthetic mailboxes	合成データでオフライン試験
+intro	Connect your apps	アプリをつなぐ
+folder	Profile folder (absolute path)	プロファイルの保存先（絶対パス）
+open	Open profile	既存の設定を開く
+new	New profile	新規作成
+node	Device name	端末名
+address	Local IPv4 and port	この端末の IPv4 とポート
+reply	Preferred reply language (optional)	返信言語（任意）
+create	Create profile	設定を作成
+back	Back	戻る
+switch	Switch profile	別の設定を開く
+refresh	Refresh	状態を更新
+local	Set up for this device only	この端末だけで利用
+scan	Pair two devices on LAN (8 seconds)	2台を個別にペアリング（8秒）
+code	Code from the other screen	相手の画面に表示されたコード
+pair	Trust peer	相手を信頼する
+lang	日本語	English
+waiting	Working…	処理中…
+apps	Applications	連携アプリ
+detected	Detected	検出済み
+missing	Not detected	未検出
+online	Verified	署名検証済み
+offline	No response	応答なし
+invalid	Key mismatch	鍵の不一致
+identity	Local verification code	この端末の照合コード
+cert	Certificate · days left	証明書の残り日数
+peers	Trusted peers	信頼済みの端末
+ready	Configured	設定済み
+pending	Connection not configured	接続設定待ち
+failOpen	Check the profile path and permissions.	保存先とアクセス権を確認してください。
+failCreate	Check the new folder, device name and address.	未使用の保存先・端末名・アドレスを確認してください。
+failScan	Check the local interface and discovery settings.	端末のアドレスと探索設定を確認してください。
+failPair	No match. Check the peer or scan again.	照合できません。相手を確認し再探索してください。
+failLocal	Stop the daemon and check the profile.	デーモンを停止し、設定を確認してください。
+pathError	Enter an absolute folder path.	保存先を絶対パスで入力してください。
+addressError	Choose a local IPv4 address and a valid port.	この端末の IPv4 とポートを指定してください。
+nameError	Use 1–32 lowercase letters, digits or hyphens.	端末名は半角英小文字・数字・ハイフンで32字以内です。
+created	Files created. MCP registration unverified.	設定ファイル作成済み。MCP 登録は未確認です。
+paired	Approved here. Also approve on the other device.	承認しました。相手の端末でも承認してください。
+found	Unverified devices found	見つかった未確認の端末
+empty	No devices found. Scan on both devices together.	両方の端末で同時に探索してください。
+only	Local configuration saved.	この端末用の設定を保存しました。
+hint1	Choose a private folder.	自分専用の保存先を選択してください。
+hint2	New profiles never overwrite existing ones.	既存の設定は上書きしません。
+hint3	Notifications and wake are off by default.	通知と起床は初期状態では無効です。
+interfaces	Local addresses	利用できる IPv4
+lan1	Discovery shares this name, address and	探索中は端末名・アドレス・公開 CA を
+lan2	public CA. Verify both screens before trust.	LAN に送信します。両画面を照合してください。
+running	Check the daemon for signed IPC.	デーモンの起動状態を確認してください。
+mcp	MCP registration	MCP 登録
+file	Application settings file (absolute path)	アプリ設定ファイル（絶対パス）
+diff	Preview registration	登録内容を確認
+apply	Add MCP server	MCP サーバーを追加
+confirm	Add un-agent-link to this file?	このファイルに un-agent-link を追加しますか？
+same	MCP entry exists in this file.	このファイルには MCP 設定があります。
+added	MCP entry saved. Restart the app.	MCP 設定を保存しました。アプリを再起動してください。
+failMcp	Check the path, conflicts and daemon state.	パス・既存設定の競合・デーモンを確認してください。
+review	Restore pending review. Use the CLI.	復元の承認待ちです。CLI で確認してください。
+badAddress	Profile address is unavailable.	設定したアドレスが利用できません。
+expired	Certificate renewal required.	証明書の更新が必要です。
+folderExample	Full path to a new or existing folder	新規または既存のフォルダーのフルパス
+other	Enter all 32 characters	相手のコードを32桁で入力
+guide	Create a new two-device profile? [y/N] (N previews app choices only)	新しい端末間接続を設定しますか？ [y/N]（N はアプリ設定の確認のみ）
+directory	New directory under your private user folder:	自分専用のフォルダー内に作成する新しい保存先を入力してください。
+device	Short public node name (lowercase letters, digits and hyphens):	端末名を入力してください。半角英小文字・数字・ハイフンが使えます。
+ipv4	This device's private IPv4 address, optionally with :port (default 17448):	この端末のプライベート IPv4 を指定してください。ポートは省略時 17448 です。
+language	Preferred reply language, e.g. ja (blank for no preference):	返信言語を入力してください（例 ja、空欄は指定なし）。
+discover	Discover peers for 8 seconds? [y/N]	8秒間、端末を探索しますか？ [y/N]
+approve	Approve by entering the code from the OTHER device's screen, or press Enter to skip:	相手の画面に出たコードを入力して承認します。見送る場合は Enter を押してください。
+server	Absolute language server executable:	言語サーバー実行ファイルの絶対パスを入力してください。
+desktop	Absolute Codex desktop executable registered for the codex URI:	codex URI に登録されたデスクトップ版 Codex の絶対パスを入力してください。
+resume	Request Codex queue --resume (no wake guarantee)?	Codex queue --resume を要求しますか？ 起床は保証されません。
+wake	Allow Windows desktop wake (may open the thread on screen, requires explicit local route configuration)?	Windows の起床を許可しますか？ 専用の経路設定が必要で、会話が画面に表示されることがあります。
+choices	Local notifications. Unsupported wake options are omitted. Defaults are off. No application settings will be modified.	対応する通知と起床を選択します。初期値はすべて無効です。アプリ設定は変更しません。
+detectedPrompt	%{app} detected. Allow %{method} notifications (may trigger a response)?	%{app} を検出しました。%{method} で通知を許可しますか？ 自動応答が始まる場合があります。
+expose	Discovery advertises your node name, TLS address and public CA on this interface. Run it on both devices at the same time.	探索中は端末名、TLS アドレス、公開 CA を送信します。両端末で同時に実行してください。
+later	No trust added. Continue later with --discover DIR.	信頼する端末は追加していません。--discover DIR で再開できます。
+notify	To enable selected notifications, add --notifications <profile>/notifications.json after daemon. Windows desktop wake also requires --allow-desktop-wake.	通知を有効にするには daemon に --notifications <profile>/notifications.json を追加してください。Windows の画面起床には --allow-desktop-wake も必要です。
+saved	Saved the profile and MCP snippets. Local code:	設定と MCP ファイルを保存しました。この端末の照合コード
+ips	Local IPv4 choices:	この端末の IPv4
+target	Local %{app} target conversation UUID:	%{app} の通知先の会話 UUID を入力してください。
+home	Absolute %{app} profile directory:	%{app} のプロファイルの絶対パスを入力してください。
+bin	Absolute %{app} notification executable (Codex CLI or AgentAPI):	%{app} の通知用実行ファイル（Codex CLI または AgentAPI）の絶対パスを入力してください。
+broadcast	Share name, address and public CA for 8 s	LAN に端末名・アドレス・公開 CA を8秒間送信
+checkBroadcast	Allow sharing to enable LAN discovery.	送信に同意すると LAN 探索が使えます。
+loopback	127.0.0.1 is for this device only.	127.0.0.1 はこの端末専用です。
+loopback2	For LAN use, enter a private IPv4 address.	LAN 接続には端末の IPv4 を指定してください。
+fileHint	Choose the app’s TOML or JSON file	アプリの TOML または JSON ファイル
+fileHelp	Review the selected file before adding MCP.	追加先のファイルを確認してください。
+invalidReply	Use a language tag such as ja or en-US.	返信言語は ja や en-US の形式で指定してください。
+signed	Signed IPC on this device	この端末の署名付き IPC 応答
+peerDetails	Trusted device · certificate days left	信頼済み端末・証明書の残り日数
+nextPeer	Next trusted device	次の信頼済み端末
+nextIP	Use next local IPv4 address	次の IPv4 に切り替え
+verify	Verify code	コードを照合
+matched	Match. Check the peer before trusting.	コード一致。信頼する相手を確認してください。
+thisDevice	This device	この端末
+peerName	Peer · not trusted	接続する相手・未承認
+endpoint	Peer address	相手のアドレス
+otherPeer	Next discovered peer	次の候補を表示
+editCode	Check another code	コードを再入力
+invalidCode	Enter 32 hex digits from the peer screen.	相手の画面の16進数32桁を入力してください。
+compare	Check the code on the other device.	相手の画面でコードを確認してください。
+approveBoth	Approve separately on each device.	承認は両方の端末で行います。
+unchecked	Not checked	未確認
+registration	App connection not verified here.	アプリの接続状態はここでは確認できません。
+pasteCode	Paste code	コードを貼り付け
+pasteFail	Cannot read clipboard. Enter the code manually.	貼り付けできません。コードを入力してください。
+network	Network membership	ネットワークへの参加・管理
+makeNetwork	Create a network here	この端末でネットワークを作成
+findAdmin	Find administrator · 8 s	管理端末を探す（8秒）
+findApplicant	Find joining device · 8 s	参加端末を探す（8秒）
+admitPeer	Admit	参加を承認
+joinPeer	Join via	この管理端末から参加
+netTarget	Member device	参加端末
+adminTarget	Administrator device	管理端末
+adminRole	Administrator · revision, network and head (short)	管理者・更新番号・ネットワーク ID・履歴（短縮）
+memberRole	Member · revision, network and head (short)	メンバー・更新番号・ネットワーク ID・履歴（短縮）
+delegate	Grant admin	管理権限を委譲
+demote	Remove admin role	管理権限を解除
+revoke	Revoke device	端末を失効
+warnAdmin	Confirm the role change for this network.	ネットワーク全体の管理権限を変更します。
+warnRevoke	Revocation is permanent for this name.	失効後は同じ端末名を再利用できません。
+networkFail	Check status, role, peer and available ports.	管理権限・相手・ポートと反映状況を確認してください。
+networkSaved	Membership saved.	ネットワークへの参加を保存しました。
+enrolling	Waiting for the other device (up to 60 s)…	相手の操作を待っています（最大60秒）
+netGuide	Scan together, then confirm both screens.	同時に探索し、両方で照合・承認します。
+netSerial	Wait for sync before the next change.	次の変更は同期を確認してから行ってください。
+netFirst	Create here or join through one admin.	新規作成か、管理端末経由で参加します。
+netMember	Only administrators can approve changes.	変更の承認には管理権限が必要です。
+suspended	Network suspended	ネットワーク停止中
+netConflict	Check conflicting history or revocation.	履歴の分岐・端末の失効を確認してください。
+trialTitle	UN-AgentLink · Local trial	UN-AgentLink・ローカル試用
+trialLocked	Trial profile only. Create or join a network.	試用専用です。ネットワークの作成・参加ができます。
+tui	Manage a profile in a terminal	端末でプロファイルを管理
+tuiFallback	Display unavailable. Switching to terminal mode.	画面を開けないため端末モードに切り替えます。
+needTty	No interactive display. Run with a terminal (ssh -t) or use the CLI.	対話画面がありません。端末付きの SSH（ssh -t）か CLI を使ってください。
+tuiSelect	Select a number	番号を選択
+tuiConfirm	Type yes to confirm [yes/N]	実行する場合は yes [yes/N]
+tuiQuit	Finish setup / return	設定を終了して戻る
+tuiInvalid	Invalid selection	選択を確認してください
+tuiPeer	Select a device (0 to cancel)	相手の番号（0 で戻る）
+tuiPath	Profile folder (absolute path, blank to exit)	保存先の絶対パス（空欄で終了）
+tuiName	Device name (a-z, 0-9, hyphen; blank to exit)	端末名（半角英小文字・数字・ハイフン、空欄で終了）
+tuiStatus	Revision / network ID / head	更新番号・ネットワーク ID・履歴
+tuiSetup	After setup, return to UNPM to start the service.	設定後は UNPM に戻って起動してください。
+tuiNoDiscovery	Discovery is disabled for this profile.	この設定では探索が無効です。
+tuiVerify	Enter the other device’s code (blank to cancel)	相手の画面の照合コード（空欄で戻る）
+tuiAdmins	Administrators	管理端末
+tuiAuto	Use these settings? [yes / 2 advanced / Enter cancel]	この設定を使いますか？ [yes 決定 / 2 詳細設定 / Enter 取消]
+quickSetup	Use this device	この端末で始める
+editSetup	Change name or address	端末名やアドレスを変更
+chooseGoal	How do you want to connect?	どちらから始めますか？
+existingGoal	Join an existing network	すでにあるネットワークに参加
+firstGoal	Start a new network here	最初の1台として始める
+firstConfirm	Only the first device creates a network.	ネットワークを作るのは最初の1台だけです。
+firstHint	Already set up another device? Join it.	別の端末で作成済みなら「参加」を選びます。
+addGoal	Add another device	ほかの端末を追加
+scanTip	On the other device select Join.	相手の端末で「参加」を選びます。
+joinTip	On the admin device select Add.	管理端末で「ほかの端末を追加」を選びます。
+scanNow	Start discovery on both devices together.	両方の端末で同時に探索を始めます。
+scanAllow	Allow sharing for 8 seconds	8秒間の探索を許可
+startScan	Find nearby devices	近くの端末を探す
+share1	Nearby devices can see your name,	同じ LAN に端末名、アドレス、
+share2	address and public certificate.	公開証明書を送ります。
+showDetails	Details and permissions	詳細・権限の管理
+doneSetup	Return to UNPM	UNPM に戻る
+afterTrial	In UNPM, select Start on each device.	各端末の UNPM で「起動」を選びます。
+joinedState	Membership saved	ネットワークに参加済み
+adminState	This device manages the network	この端末がネットワークを管理します
+autoHint	Check the device name and address.	端末名とアドレスを確認してください。
+autoHint2	You can edit them before continuing.	必要な場合だけ変更できます。
+verifyTip	Enter the code shown on the other device.	相手の画面のコードを入力します。
+membersList	Registered devices	登録した端末
+noMember	No other devices yet.	まだほかの端末はありません。
+certSettings	Certificate settings	通信証明書の設定
+certDays	Validity in days (1–3650)	有効日数（1～3650）
+certHours	Renew this many hours before expiry	期限の何時間前に更新するか
+certSave	Save and issue certificate	保存して証明書を発行
+certDefault	Restore 30 days / 7 days before expiry	標準に戻す（30日間・7日前に更新）
+certUnlimited	Use no expiry	無期限にする
+certForever	Unlimited	無期限
+certRisk	No expiry or automatic renewal. Continue?	無期限では自動更新も止まります。続けますか？
+certError	Stop the daemon and check the validity and key.	常駐を停止し、期限と鍵を確認してください。
+certLegacy	Old issuer unavailable. Re-enrollment required.	旧方式のため再参加が必要です。
+certSaved	Certificate updated.	通信証明書を更新しました。
+certHint	Stop the service before changing settings.	設定変更の前に常駐を停止してください。
+certAuto	Automatic renewal	自動更新
+certChange	1 Edit · 2 Default · 3 Unlimited · 0 Back	1 変更　2 標準に戻す　3 無期限　0 戻る
+clusterTitle	UN-AgentLink	UN-AgentLink
+clusterSub	Connect AI agents across your LAN with Zenoh	LAN 内の AI エージェントを Zenoh で自動接続
+clusterCreate	Create new network	新しいネットワークを作成
+clusterJoinCode	6-digit invite code (e.g. 482-917)	6桁の招待コード（例: 482-917）
+clusterJoin	Join with invite code	招待コードで参加
+clusterWait	Wait for one-click approval	コードなしで参加待ち
+clusterInvite	Invite devices (6-digit code)	端末を招待（6桁コード発行）
+clusterScan	Find waiting devices on LAN	近くの参加待ち端末を探す
+clusterApprove	Approve	承認
+clusterInviteReady	Share this code on the other device (10 min):	他の端末でこのコードを入力してください（10分有効）:
+clusterWaiting	Waiting for approval on LAN… Confirm code:	LAN 上で承認待ち中… 確認番号:
+clusterJoined	Joined the network. Start the daemon to connect.	ネットワークに参加しました。デーモンを起動すると自動接続されます。
+clusterCreated	Network created. Start the daemon or invite other devices.	ネットワークを作成しました。デーモン起動や他端末の招待ができます。
+clusterApproved	Device approved.	端末を承認しました。
+clusterNoWaiting	No waiting devices found on LAN.	参加待ちの端末が見つかりませんでした。
+clusterId	Network ID	ネットワーク ID
+clusterAdmin	Admin (can invite & revoke)	管理者（招待・失効が可能）
+clusterMember	Member (auto-connects via Zenoh)	メンバー（Zenoh で自動接続）
+clusterMailboxes	Mailboxes	メールボックス
+clusterDone	Done	完了
+liveMonitor	Live Monitor	ライブ観測ビュー
+livePause	Pause intake	受付を一時停止
+liveResume	Resume intake	受付を再開
+liveOffline	Daemon offline — run un-agent-link start	デーモン停止中 — un-agent-link start を実行してください
+liveActivity	Live Traffic	ライブ通信
+liveNodes	Mesh Topology	メッシュ・トポロジー
+tabMesh	Mesh	メッシュ
+tabDevices	Devices	端末
+tabApps	Apps	アプリ
+tabSettings	Settings	設定
+languageSetting	Display language	表示言語
+langJa	日本語	日本語
+langEn	English	English
+removeMcp	Remove MCP server	MCP サーバーを解除
+removedMcp	MCP entry removed. Restart the app.	MCP 設定を解除しました。アプリを再起動してください。

@@ -1,0 +1,13 @@
+{
+  "schema": 2,
+  "manager": "1.0.0",
+  "archives": {
+    "un-packagemanager-1.0.0-windows-x86_64.zip": "ad803bba812e732d4cbaa2da2ca586dabcf61a92ab1fc55be1cd7465fa1ff417",
+    "un-packagemanager-1.0.0-linux-x86_64.tar.gz": "04a9173bc58bcea2471ec69b481a2ced62d82a983181fe89adda0ab913246d90"
+  },
+  "files": {
+    "un-packagemanager.exe": "a6ad4da5309e2eadfae25ff9f232fc43f518b6fd7a5f62ef12db62a46d652ae5",
+    "UNPM-NOTICES.md": "73c1196aa9e1939c8747906b58e3ed50cc7e57951cddc55a94a70fe93154713b",
+    "un-packagemanager": "9f12df4b6dd47b4f7034d8a7a7645cf50c7fd1ae3ae23f827c6a4b874cda6df6"
+  }
+}

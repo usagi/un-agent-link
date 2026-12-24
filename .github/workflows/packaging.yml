@@ -1,0 +1,61 @@
+name: Check managed packages
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            asset: un-packagemanager-1.0.0-linux-x86_64.tar.gz
+            option: --linux-kit
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            asset: un-packagemanager-1.0.0-windows-x86_64.zip
+            option: --msvc-kit
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check packaging dependencies
+        run: |
+          rustup component add rust-docs
+          cargo fetch --locked
+          cargo build --frozen -p ual-packager
+          PY=python3
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            PY=python
+          fi
+          "$PY" scripts/test_kit.py
+          "$PY" scripts/test_release.py
+      - name: Check notices
+        if: runner.os == 'Linux'
+        run: python3 scripts/notices.py --check
+      - name: Build twice and compare
+        env:
+          ASSET: ${{ matrix.asset }}
+          TARGET: ${{ matrix.target }}
+          OPTION: ${{ matrix.option }}
+        run: |
+          mkdir kit
+          curl -fsSL --retry 3 "https://github.com/usagi/un-packagemanager/releases/download/v1.0.0/$ASSET" -o "kit/$ASSET"
+          cargo build --frozen --release -p un-agent-link --bin un-agent-link --target "$TARGET"
+          PY=python3
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            PY=python
+            UAL_TEST_EXE="target/$TARGET/release/un-agent-link.exe" "$PY" scripts/test_kit.py
+          fi
+          for output in first second; do
+            "$PY" scripts/package.py "target/$TARGET/release" "$output" "$OPTION" kit
+          done
+          diff -qr first second

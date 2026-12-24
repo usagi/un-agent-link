@@ -1,0 +1,417 @@
+#[cfg(any(target_os = "linux", windows))]
+pub mod app;
+pub mod auth;
+mod notifications;
+#[cfg(windows)]
+mod tray;
+#[cfg(windows)]
+pub(crate) mod windows;
+#[cfg(unix)]
+use std::{
+    fs,
+    io::{Read, Write},
+    os::unix::{
+        fs::{FileTypeExt, PermissionsExt},
+        net::UnixStream,
+    },
+};
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::NamedPipeServer as Stream;
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream as Stream};
+#[cfg(windows)]
+pub use windows::request;
+#[cfg(feature = "zenoh")]
+pub mod network;
+
+use crate::{Config, Database, database, message};
+use serde_json::Value;
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+type Shared = Arc<Mutex<Database>>;
+type Response = Result<(Value, Duration), String>;
+const LIMIT: u64 = 128 * 1024;
+const TIMEOUT: Duration = Duration::from_secs(8);
+
+pub fn socket(path: &Path) -> PathBuf {
+    path.with_file_name("ual.sock")
+}
+
+#[cfg(unix)]
+pub fn request(
+    path: &Path,
+    key: &ring::signature::Ed25519KeyPair,
+    actor: &str,
+    call: &impl serde::Serialize,
+    elapsed: Duration,
+) -> Response {
+    let mut stream = UnixStream::connect(path).map_err(|_| "daemon unavailable")?;
+    let mut exchange = || -> std::io::Result<Response> {
+        stream.set_read_timeout(Some(TIMEOUT))?;
+        stream.set_write_timeout(Some(TIMEOUT))?;
+        let data = serde_json::to_vec(&(actor, call, elapsed))?;
+        let mut nonce = [0; 32];
+        stream.read_exact(&mut nonce)?;
+        let sig = key.sign(&auth::signed(&nonce, &data));
+        stream.write_all(sig.as_ref())?;
+        stream.write_all(&data)?;
+        stream.shutdown(std::net::Shutdown::Write)?;
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf)?;
+        Ok(serde_json::from_slice(&buf)?)
+    };
+    exchange().map_err(|_| "IPC failure")?
+}
+
+#[cfg(feature = "zenoh")]
+pub(crate) fn spawn_incoming_hook(
+    dir: &Path,
+    node: &str,
+    event: &str,
+    request_id: &str,
+    from: &str,
+    to: &str,
+) {
+    let hook = crate::cluster::read_hook_prefs(dir);
+    if let Some((prog, args)) = hook.on_incoming.split_first()
+        && !prog.is_empty()
+    {
+        let prog = prog.clone();
+        let args = args.to_vec();
+        let ev = event.to_owned();
+        let id = request_id.to_owned();
+        let f = from.to_owned();
+        let t = to.to_owned();
+        let n = node.to_owned();
+        tokio::spawn(async move {
+            let _ = tokio::process::Command::new(prog)
+                .args(args)
+                .env("UAL_EVENT", ev)
+                .env("UAL_REQUEST_ID", id)
+                .env("UAL_FROM", f)
+                .env("UAL_TO", t)
+                .env("UAL_NODE", n)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await;
+        });
+    }
+}
+
+async fn handle(
+    mut stream: Stream,
+    db: Shared,
+    registry: Arc<Mutex<auth::Registry>>,
+    profile_dir: Option<PathBuf>,
+) -> std::io::Result<()> {
+    let nonce = auth::challenge()?;
+    stream.write_all(&nonce).await?;
+    let mut sig = [0; 64];
+    stream.read_exact(&mut sig).await?;
+    #[cfg(windows)]
+    let data = windows::read_frame(&mut stream, LIMIT as u32).await?;
+    #[cfg(unix)]
+    let data = {
+        let mut data = Vec::new();
+        (&mut stream).take(LIMIT + 1).read_to_end(&mut data).await?;
+        if data.len() as u64 > LIMIT {
+            return Ok(());
+        }
+        data
+    };
+    let (who, op, elapsed): (String, auth::Operation, Duration) = serde_json::from_slice(&data)?;
+    #[cfg_attr(not(feature = "zenoh"), allow(dead_code))]
+    struct HookEvent {
+        node: String,
+        event: String,
+        id: String,
+        from: String,
+        to: String,
+    }
+    let (result, hook_event): (Response, Option<HookEvent>) =
+        tokio::task::spawn_blocking(move || {
+            let mut store = match db.lock() {
+                Ok(s) => s,
+                Err(_) => return (Err("storage error".to_owned()), None),
+            };
+            let mut registry = match registry.lock() {
+                Ok(r) => r,
+                Err(_) => return (Err("authentication unavailable".to_owned()), None),
+            };
+            if let Err(e) = registry.authorize(&mut store, &who, &op, &nonce, &data, &sig) {
+                return (Err(e), None);
+            }
+            match op {
+                auth::Operation::Admin(op) => (
+                    store
+                        .operate(op)
+                        .map(|v| (v, Duration::ZERO))
+                        .map_err(|e| message(e).to_owned()),
+                    None,
+                ),
+                auth::Operation::Mail(call) => {
+                    let start = Instant::now()
+                        .checked_sub(elapsed)
+                        .ok_or_else(|| "invalid elapsed time".to_owned());
+                    let res = match start {
+                        Ok(s) => call
+                            .poll(&mut store, &who, s)
+                            .map_err(|e| message(e).to_string()),
+                        Err(e) => Err(e),
+                    };
+                    let hook = if let Ok((ref val, _)) = res {
+                        match &call {
+                            crate::Call::Announce { banner, .. } => {
+                                registry.record_announce(&who, banner, store.local_target(&who));
+                                None
+                            }
+                            crate::Call::Participants {
+                                role: Some(banner), ..
+                            } => {
+                                registry.record_announce(&who, banner, store.local_target(&who));
+                                None
+                            }
+                            crate::Call::Ask { to, .. } if store.local_sessions().contains(to) => {
+                                val["id"].as_str().map(|id| HookEvent {
+                                    node: store.node_name().to_owned(),
+                                    event: "ask".to_owned(),
+                                    id: id.to_owned(),
+                                    from: who.clone(),
+                                    to: to.clone(),
+                                })
+                            }
+                            crate::Call::Reply { request_id, .. } => store
+                                .recent_activity()
+                                .into_iter()
+                                .rev()
+                                .find(|ev| ev.id == *request_id && ev.kind == "reply")
+                                .filter(|ev| store.local_sessions().contains(&ev.to))
+                                .map(|ev| HookEvent {
+                                    node: store.node_name().to_owned(),
+                                    event: "reply".to_owned(),
+                                    id: request_id.clone(),
+                                    from: who.clone(),
+                                    to: ev.to,
+                                }),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    (res, hook)
+                }
+                auth::Operation::Channel(op) => (notifications::channel(&mut store, who, op), None),
+                auth::Operation::Manage(control) => (
+                    registry
+                        .manage(&mut store, &who, control)
+                        .map(|v| (v, Duration::ZERO)),
+                    None,
+                ),
+            }
+        })
+        .await
+        .unwrap_or_else(|_| (Err("worker failed".to_owned()), None));
+    #[cfg(feature = "zenoh")]
+    if let (Some(dir), Some(ev)) = (profile_dir.as_deref(), hook_event) {
+        spawn_incoming_hook(dir, &ev.node, &ev.event, &ev.id, &ev.from, &ev.to);
+    }
+    #[cfg(not(feature = "zenoh"))]
+    let _ = (profile_dir, hook_event);
+    let bytes = serde_json::to_vec(&result)?;
+    #[cfg(windows)]
+    {
+        windows::write_frame(&mut stream, &bytes, windows::MAX_RESPONSE).await?;
+        // Keep the instance alive until the client has consumed the response.
+        stream.read_u8().await?;
+        Ok(())
+    }
+    #[cfg(unix)]
+    stream.write_all(&bytes).await
+}
+
+#[cfg(unix)]
+struct SocketGuard(PathBuf);
+#[cfg(unix)]
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 1)]
+pub async fn serve(
+    path: &Path,
+    config: Config,
+    routes: Option<&Path>,
+    allow_wake: bool,
+) -> Result<(), String> {
+    let sock = socket(path);
+    let lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_file_name("ual.lock"))
+        .map_err(|_| "cannot open daemon lock")?;
+    lock.try_lock().map_err(|_| "daemon already running")?;
+    for name in [
+        ".restoring",
+        ".rotation",
+        ".review",
+        ".ual-backup",
+        ".network-conflict",
+    ] {
+        if !matches!(path.with_file_name(name).try_exists(), Ok(false)) {
+            return Err("incomplete profile operation".into());
+        }
+    }
+    if !config.digest.is_empty() && crate::load(path)?.digest != config.digest {
+        return Err("configuration changed; retry".into());
+    }
+    #[cfg(unix)]
+    if let Ok(meta) = fs::symlink_metadata(&sock) {
+        if !meta.file_type().is_socket() {
+            return Err("socket path occupied".into());
+        }
+        if !matches!(UnixStream::connect(&sock),Err(e) if e.kind()==std::io::ErrorKind::ConnectionRefused)
+        {
+            return Err("IPC socket already active".into());
+        }
+        fs::remove_file(&sock).map_err(|_| "cannot remove stale socket")?;
+    }
+    let db = Arc::new(Mutex::new(database(path, &config)?));
+    #[cfg(feature = "zenoh")]
+    let pair = network::prepare(path, &config, &mut db.lock().unwrap())?;
+    // Validate the local allowlist after ownership binding and before opening the network.
+    let mut registry = auth::Registry::load(path, db.lock().unwrap().local_sessions())?;
+    let workers = notifications::prepare(
+        path,
+        routes,
+        &mut registry,
+        config.paired(),
+        allow_wake,
+        &mut db.lock().unwrap(),
+    )?;
+    let cluster_dir = path.parent().filter(|_d| {
+        #[cfg(feature = "zenoh")]
+        {
+            crate::cluster::is_cluster_dir(_d) && crate::cluster::read_cluster_meta(_d).is_ok()
+        }
+        #[cfg(not(feature = "zenoh"))]
+        {
+            false
+        }
+    });
+    if let Some(dir) = cluster_dir {
+        let mut store = db.lock().unwrap();
+        store.set_audit_log_path(dir.join("activity-log.jsonl"));
+        let node = store.node_name().to_owned();
+        store.record_audit(
+            "info",
+            "daemon",
+            format!("daemon started on {node}"),
+            None,
+            None,
+        );
+        registry.enable_saved_sessions(dir, &mut store);
+    }
+    let has_saved = cluster_dir.is_some();
+    let dynamic_adapters = match cluster_dir {
+        Some(dir) => notifications::prepare_cluster(
+            dir,
+            config.reply_language.as_ref(),
+            &mut db.lock().unwrap(),
+        ),
+        None => Vec::new(),
+    };
+    #[cfg(windows)]
+    let (tray_shutdown_tx, tray_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    #[cfg(windows)]
+    let _tray = path.parent().and_then(|dir| {
+        #[cfg(feature = "zenoh")]
+        let node = match &config.zenoh {
+            Some(network::Endpoint::Cluster(c)) => Some(c.node.clone()),
+            _ => None,
+        };
+        #[cfg(not(feature = "zenoh"))]
+        let node: Option<String> = None;
+        node.and_then(|n| tray::start(dir.to_path_buf(), n, db.clone(), tray_shutdown_tx))
+    });
+    #[cfg(not(windows))]
+    let tray_shutdown_rx = std::future::pending::<Result<(), ()>>();
+
+    #[cfg(feature = "zenoh")]
+    let network = network::run(path, config, network::open(pair).await?, db.clone());
+    #[cfg(not(feature = "zenoh"))]
+    let network = std::future::pending::<Result<(), String>>();
+    let notifications = notifications::run(workers, dynamic_adapters, db.clone());
+    let registry = Arc::new(Mutex::new(registry));
+    let keepalive_db = db.clone();
+    let keepalive_reg = registry.clone();
+    let keepalive = async move {
+        if !has_saved {
+            return std::future::pending::<()>().await;
+        }
+        let mut ticker = tokio::time::interval(Duration::from_secs(30));
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let kdb = keepalive_db.clone();
+            let kreg = keepalive_reg.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                // Keep lock order identical to handle(): db then registry.
+                if let (Ok(mut store), Ok(reg)) = (kdb.lock(), kreg.lock()) {
+                    reg.refresh_saved_fixed(&mut store);
+                }
+            })
+            .await;
+        }
+    };
+    let hook_dir = cluster_dir.map(Path::to_path_buf);
+    #[cfg(windows)]
+    let local = windows::listen(&sock, db, registry, hook_dir);
+
+    #[cfg(unix)]
+    let local = listen(sock, db, registry, hook_dir);
+    tokio::select! {
+        res=network=>res,
+        res=notifications=>res,
+        res=local=>res,
+        _=keepalive=>Ok(()),
+        _=tray_shutdown_rx=>Ok(()),
+        _=tokio::signal::ctrl_c()=>Ok(()),
+    }
+}
+
+#[cfg(unix)]
+async fn listen(
+    sock: PathBuf,
+    db: Shared,
+    registry: Arc<Mutex<auth::Registry>>,
+    hook_dir: Option<PathBuf>,
+) -> Result<(), String> {
+    let listener = UnixListener::bind(&sock).map_err(|_| "cannot bind IPC socket")?;
+    let _guard = SocketGuard(sock.clone());
+    fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))
+        .map_err(|_| "socket permissions")?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|_| "signal handler")?;
+    let accept = async {
+        loop {
+            let (stream, _) = listener.accept().await.map_err(|_| "IPC accept failed")?;
+            tokio::spawn(tokio::time::timeout(
+                TIMEOUT,
+                handle(stream, db.clone(), registry.clone(), hook_dir.clone()),
+            ));
+        }
+    };
+
+    tokio::select! { _=terminate.recv()=>Ok(()), result=accept=>result }
+}

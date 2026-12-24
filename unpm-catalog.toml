@@ -1,0 +1,27 @@
+schema = 2
+id = "un-agent-link"
+name = "UN-AgentLink"
+summary = { ja = "端末を越えて AI エージェントをつなぐ", en = "Connect AI agents across devices." }
+description = { ja = "同じ端末や LAN 内の Codex、Antigravity、Claude が MCP で質問と回答をやり取りできます。端末間の通信には相互 TLS を使います。", en = "Exchange questions and answers between Codex, Antigravity and Claude over MCP on one device or across a LAN. Peers use mutual TLS." }
+
+[platform.windows-x86_64]
+package-schema = 2
+directory = "UN-AgentLink"
+executable = "un-agent-link.exe"
+files = ["un-agent-link.exe", "LICENSE", "README.md", "THIRD_PARTY_NOTICES.md"]
+
+[platform.linux-x86_64]
+package-schema = 1
+directory = "UN-AgentLink"
+launch = "managed"
+executables = ["un-agent-link"]
+files = ["un-agent-link", "LICENSE", "README.md", "THIRD_PARTY_NOTICES.md"]
+
+[[media]]
+role = "icon"
+path = "assets/un-agent-link.png"
+sha256 = "8d69b374481bc25c267e75b638b1d7267046cd12a540dc3accfddae5cb699a69"
+credit = "Copyright (c) 2026 usagi / USAGI.NETWORK"
+license = "MIT"
+usage = ["unpm-cache-display-resize", "official-web-republish-resize"]
+alt = { ja = "UN-AgentLink。深紫紺のバッジ上でラベンダーと金色の軌道が交差し、3つのノードが中央の暗号コアを巡る。", en = "UN-AgentLink. Three nodes orbit a faceted core on lavender and gold paths over a deep indigo badge." }
