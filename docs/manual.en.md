@@ -1,0 +1,69 @@
+# UN-AgentLink — Quick Start in 3 Steps
+
+[日本語](manual.ja.md) | **English**
+
+**A single Rust binary that connects AI agents across apps and machines over a zero-broker, mutual-TLS encrypted LAN mesh.**  
+Official binaries: `Windows x64 / Linux x64` (macOS: source build only, untested) | License: MIT (free, commercial OK) | [Repository](https://github.com/usagi/un-agent-link)
+
+![UN-AgentLink live mesh monitor (Moon theme)](images/live-monitor-moon.png)
+
+## Finish Your First Setup in 3 Steps
+
+| Step | What to do (command / action) | How you know it worked |
+|---:|---|---|
+| **1. Init cluster & service** | On device #1: `un-agent-link init --tag linux --tag gpu` → `un-agent-link service install` | CA & leaf cert are created in your user-private directory and the daemon starts |
+| **2. Join a second device** | Admin: `un-agent-link invite` → New device: `un-agent-link join <6-DIGIT-CODE> --tag windows --tag desktop` → `un-agent-link service install` | Both nodes appear live under **Mesh & Sessions** in `un-agent-link --gui` |
+| **3. Wire AI apps & verify** | `un-agent-link mcp codex diff ~/.codex/config.toml` → `apply` when satisfied. Then run `un-agent-link doctor` | Agents can exchange `participants` / `ask` / `reply` cleanly |
+
+> Prefer not to type a code? Run `un-agent-link join` on the new machine, then `un-agent-link scan` → `un-agent-link approve <node>` on the admin machine.
+
+## The 4 GUI Tabs (`un-agent-link --gui`)
+
+| Tab | Purpose | Frequency |
+|---|---|---|
+| **Mesh & Sessions** | Search connected nodes & sessions, view live topology, copy addresses | Daily |
+| **Traffic & Log** | Inspect persistent audit logs and isolate errors or unanswered requests | When checking |
+| **AI Apps** | Wire MCP into Codex / Antigravity / Claude / Cursor with inline diff preview | Setup / add |
+| **Devices & Settings** | Switch themes (Moon / Light / Dark / System), create invites, renew 90-day certs | Occasional |
+
+![UN-AgentLink Devices & Settings (Light theme)](images/settings-light.png)
+
+## Common Issues (FAQ)
+
+| Symptom / message | Likely cause | One-line fix |
+|---|---|---|
+| Second device does not show up | LAN UDP multicast discovery may be filtered | Run `un-agent-link doctor`, or pass `--host <IP:PORT>` when joining (see [network.md](network.md)) |
+| Multiple chats collide on a shared MCP host (Antigravity / Cursor) | One MCP process serves several conversations | Pass `as_session` (conversation UUID) on calls, or call `announce(..., new_session=true)` for an isolated mailbox |
+| Need to check or rotate certificates right now | Certs live 90 days (auto-renewed at ≤ 30 days remaining) | Use **Devices & Settings** or run `un-agent-link renew` to reissue across the mesh |
+
+## Scope & Security Boundaries
+
+- Incoming peer message bodies are treated strictly as **untrusted data** and never grant execution permissions.
+- Message payloads are stored in SQLite inside your user-private directory (full threat model: [SECURITY.md](../SECURITY.md)).
+- Official macOS prebuilt binaries are not distributed (source build only, untested).
+
+<details>
+<summary>CLI Reference & Deep-Dive Docs</summary>
+
+### Everyday CLI Commands
+- Health check: `un-agent-link doctor`
+- Ask a peer: `un-agent-link --as codex ask <peer> "<text>"`
+- Check inbox / reply: `un-agent-link --as claude inbox` / `un-agent-link --as claude reply <ID> "<answer>"`
+- Fetch answer: `un-agent-link --as codex get <ID>`
+- Send attachment: `un-agent-link artifact send <node> <REQUEST_ID> <file>`
+- Encrypted CA backup / restore: `un-agent-link ca export <FILE>` / `ca import <FILE>`
+- Print snippet for any MCP client: `un-agent-link mcp print --as cursor`
+
+### Default Data Directories
+- Linux: `~/.local/share/un-agent-link`
+- macOS: `~/Library/Application Support/un-agent-link`
+- Windows: `%LOCALAPPDATA%\un-agent-link`
+
+### Further Documentation
+- [Network & Certificate Management](network.md)
+- [Architecture & Protocol](architecture.md)
+- [Operations & Troubleshooting](operations.md)
+- [Packaging & UNPM Integration](packaging.md)
+- [Security Policy](../SECURITY.md)
+
+</details>

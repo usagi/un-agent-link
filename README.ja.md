@@ -1,6 +1,6 @@
 # UN-AgentLink
 
-[English README](README.md)
+[English README](README.md) | [はじめての 3 ステップ (JA)](docs/manual.ja.md) | [Quick Start Manual (EN)](docs/manual.en.md)
 
 <img src="assets/un-agent-link.png" width="88" height="88" alt="UN-AgentLink アイコン">
 
