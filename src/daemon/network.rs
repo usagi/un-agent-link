@@ -319,7 +319,9 @@ fn configure(
             return Err("invalid cluster configuration".into());
         }
         let cfg = build_cluster_config(path, cluster)?;
-        bind(db, &cluster.node, &cluster.owners, &BTreeSet::new()).map_err(message)?;
+        let retired =
+            crate::cluster::read_retired_mailboxes(path.parent().unwrap_or_else(|| Path::new(".")));
+        bind(db, &cluster.node, &cluster.owners, &retired).map_err(message)?;
         return Ok(Some(Network::Cluster {
             id: cluster.id.clone(),
             node: cluster.node.clone(),
@@ -603,8 +605,20 @@ pub async fn run(
             Some(Endpoint::Cluster(c)) => c.clone(),
             _ => return Err("missing cluster endpoint configuration".into()),
         };
+        let mut last_auto_check: Option<std::time::Instant> = None;
+        let mut last_renew_attempt: Option<std::time::Instant> = None;
         loop {
-            match run_cluster_epoch(path, &id, &node, &session, db.clone()).await? {
+            match run_cluster_epoch(
+                path,
+                &id,
+                &node,
+                &session,
+                db.clone(),
+                &mut last_auto_check,
+                &mut last_renew_attempt,
+            )
+            .await?
+            {
                 ClusterLoop::ReloadTls => {
                     let _ = session.close().await;
                     let cfg = build_cluster_config(path, &cluster_ep)?;
@@ -915,6 +929,8 @@ async fn run_cluster_epoch(
     my_node: &str,
     session: &zenoh::Session,
     db: Shared,
+    last_auto_check: &mut Option<std::time::Instant>,
+    last_renew_attempt: &mut Option<std::time::Instant>,
 ) -> Result<ClusterLoop, String> {
     let dir = path
         .parent()
@@ -1141,13 +1157,18 @@ async fn run_cluster_epoch(
                 let ev_id = t.id.clone();
                 let ev_from = t.from.clone();
                 let ev_to = t.to.clone();
-                if transaction(&db, move |s| s.receive(&t)).await.is_ok() {
-                    let _ = query.reply(key, ack).await;
-                    crate::daemon::spawn_incoming_hook(
-                        &dir, &my_node, &ev_kind, &ev_id, &ev_from, &ev_to,
-                    );
-                } else {
-                    let _ = query.reply_err("rejected").await;
+                match transaction(&db, move |s| s.receive_tracked(&t)).await {
+                    Ok(is_new) => {
+                        let _ = query.reply(key, ack).await;
+                        if is_new {
+                            crate::daemon::spawn_incoming_hook(
+                                &dir, &my_node, &ev_kind, &ev_id, &ev_from, &ev_to,
+                            );
+                        }
+                    }
+                    Err(_) => {
+                        let _ = query.reply_err("rejected").await;
+                    }
                 }
             }
         }
@@ -1169,28 +1190,33 @@ async fn run_cluster_epoch(
         let renew_check_every = Duration::from_secs(2);
         async move {
             let mut interval = tokio::time::interval(Duration::from_secs(1));
-            let mut last_auto_check: Option<std::time::Instant> = None;
-            let mut last_renew_attempt: Option<std::time::Instant> = None;
             let mut last_purge: Option<std::time::Instant> = None;
             let purge_every = Duration::from_secs(6 * 3600);
             loop {
                 interval.tick().await;
                 if last_purge.is_none_or(|t| t.elapsed() >= purge_every) {
                     last_purge = Some(std::time::Instant::now());
-                    let retention = crate::cluster::read_storage_prefs(&dir).retention_days;
-                    if retention > 0 {
-                        let cutoff =
-                            crate::now().saturating_sub(retention.saturating_mul(86_400) as i64);
-                        let _ = transaction(&db, move |s| {
-                            let _ = s.purge_older_than(cutoff);
-                            Ok(())
-                        })
-                        .await;
-                        let d = dir.clone();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            crate::cluster::purge_old_artifacts(&d, retention)
-                        })
-                        .await;
+                    match crate::cluster::try_read_storage_prefs(&dir) {
+                        Ok(prefs) => {
+                            let retention = prefs.retention_days;
+                            if retention > 0 {
+                                let cutoff = crate::now()
+                                    .saturating_sub(retention.saturating_mul(86_400) as i64);
+                                let _ = transaction(&db, move |s| {
+                                    let _ = s.purge_older_than(cutoff);
+                                    Ok(())
+                                })
+                                .await;
+                                let d = dir.clone();
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    crate::cluster::purge_old_artifacts(&d, retention)
+                                })
+                                .await;
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("un-agent-link: skipping retention purge: {e}");
+                        }
                     }
                 }
                 // Detect local node.pem replacement (admin CLI/GUI or completed renewal).
@@ -1238,13 +1264,11 @@ async fn run_cluster_epoch(
                 {
                     return Ok(ClusterLoop::ReloadTls);
                 }
-                // Periodic auto-renewal when remaining validity <= AUTO_RENEW_THRESHOLD_DAYS.
+                // Periodic auto-renewal using proportional threshold (min(30, cert_days / 3)).
                 let due = last_auto_check.is_none_or(|t| t.elapsed() >= renew_check_every);
                 if due {
-                    last_auto_check = Some(std::time::Instant::now());
-                    if let Ok(days) = crate::cluster::cert_days_left(&dir)
-                        && days <= crate::cluster::AUTO_RENEW_THRESHOLD_DAYS
-                    {
+                    *last_auto_check = Some(std::time::Instant::now());
+                    if crate::cluster::cert_renew_due(&dir).unwrap_or(false) {
                         if is_admin {
                             let d = dir.clone();
                             let ok = tokio::task::spawn_blocking(move || {
@@ -1260,7 +1284,7 @@ async fn run_cluster_epoch(
                         } else if last_renew_attempt
                             .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
                         {
-                            last_renew_attempt = Some(std::time::Instant::now());
+                            *last_renew_attempt = Some(std::time::Instant::now());
                             if member_fetch_renewed_cert(&session, &dir, &cluster_id, &my_node)
                                 .await
                                 .is_ok()
@@ -1333,7 +1357,7 @@ async fn run_cluster_epoch(
                             } else if last_renew_attempt
                                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
                             {
-                                last_renew_attempt = Some(std::time::Instant::now());
+                                *last_renew_attempt = Some(std::time::Instant::now());
                                 if member_fetch_renewed_cert(&session, &dir, &cluster_id, &my_node)
                                     .await
                                     .is_ok()

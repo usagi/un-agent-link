@@ -70,6 +70,9 @@ pub fn request(
 }
 
 #[cfg(feature = "zenoh")]
+static HOOK_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+
+#[cfg(feature = "zenoh")]
 pub(crate) fn spawn_incoming_hook(
     dir: &Path,
     node: &str,
@@ -78,6 +81,9 @@ pub(crate) fn spawn_incoming_hook(
     from: &str,
     to: &str,
 ) {
+    if !matches!(event, "ask" | "reply") {
+        return;
+    }
     let hook = crate::cluster::read_hook_prefs(dir);
     if let Some((prog, args)) = hook.on_incoming.split_first()
         && !prog.is_empty()
@@ -90,18 +96,41 @@ pub(crate) fn spawn_incoming_hook(
         let t = to.to_owned();
         let n = node.to_owned();
         tokio::spawn(async move {
-            let _ = tokio::process::Command::new(prog)
-                .args(args)
-                .env("UAL_EVENT", ev)
-                .env("UAL_REQUEST_ID", id)
-                .env("UAL_FROM", f)
-                .env("UAL_TO", t)
-                .env("UAL_NODE", n)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .await;
+            let Ok(_permit) = HOOK_SEMAPHORE.try_acquire() else {
+                return;
+            };
+            let mut cmd = tokio::process::Command::new(prog);
+            cmd.args(args).env_clear();
+            for key in [
+                "PATH",
+                "HOME",
+                "USERPROFILE",
+                "SYSTEMROOT",
+                "COMSPEC",
+                "TEMP",
+                "TMP",
+                "TMPDIR",
+                "LANG",
+                "LC_ALL",
+            ] {
+                if let Some(val) = std::env::var_os(key) {
+                    cmd.env(key, val);
+                }
+            }
+            let _ = tokio::time::timeout(
+                Duration::from_secs(10),
+                cmd.env("UAL_EVENT", ev)
+                    .env("UAL_REQUEST_ID", id)
+                    .env("UAL_FROM", f)
+                    .env("UAL_TO", t)
+                    .env("UAL_NODE", n)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .status(),
+            )
+            .await;
         });
     }
 }
@@ -161,6 +190,13 @@ async fn handle(
                     let start = Instant::now()
                         .checked_sub(elapsed)
                         .ok_or_else(|| "invalid elapsed time".to_owned());
+                    let prior_retry = match &call {
+                        crate::Call::Ask {
+                            retry_key: Some(key),
+                            ..
+                        } => store.has_retry_key(&who, key),
+                        _ => false,
+                    };
                     let res = match start {
                         Ok(s) => call
                             .poll(&mut store, &who, s)
@@ -179,7 +215,9 @@ async fn handle(
                                 registry.record_announce(&who, banner, store.local_target(&who));
                                 None
                             }
-                            crate::Call::Ask { to, .. } if store.local_sessions().contains(to) => {
+                            crate::Call::Ask { to, .. }
+                                if !prior_retry && store.local_sessions().contains(to) =>
+                            {
                                 val["id"].as_str().map(|id| HookEvent {
                                     node: store.node_name().to_owned(),
                                     event: "ask".to_owned(),

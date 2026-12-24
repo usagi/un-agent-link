@@ -43,7 +43,26 @@ const CERT_EPOCH_FILE: &str = "cert_epoch.json";
 const MEMBER_RENEW_MARKER: &str = "cert_renew_request";
 const RENEW_MAX_SKEW: i64 = 300;
 const CA_BACKUP_MAGIC: &str = "ual-ca-backup-v1";
-const CA_BACKUP_ITERS: u32 = 200_000;
+const CA_BACKUP_ITERS: u32 = 600_000;
+const CA_BACKUP_MIN_ITERS: u32 = 100_000;
+const CA_BACKUP_MAX_ITERS: u32 = 5_000_000;
+const RETIRED_FILE: &str = "retired.json";
+const RESERVED_AGENT_NAMES: &[&str] = &[
+    "authorized",
+    "operators",
+    "revoked",
+    "retired",
+    "cert_epoch",
+    "saved-sessions",
+    "gui-window",
+    "config",
+    "ca",
+    "node",
+    "ops",
+    "artifacts",
+    "ual",
+    "start-hidden",
+];
 const BEACON_GROUP: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(239, 255, 74, 19), 17449);
 const MAX_FRAME: usize = 64 * 1024;
 const MAX_FAILED_ATTEMPTS: u32 = 5;
@@ -577,6 +596,26 @@ pub fn handle_renew_request(
     Ok(RenewResponse { cert_pem })
 }
 
+/// Compute the proportional auto-renewal threshold for a leaf certificate lifetime.
+pub fn auto_renew_threshold_days(cert_days: i64) -> i64 {
+    (cert_days / 3).clamp(1, AUTO_RENEW_THRESHOLD_DAYS)
+}
+
+/// Return true when `node.pem` is within its proportional renewal window.
+pub fn cert_renew_due(dir: &Path) -> Result<bool> {
+    let cert_bytes = fs::read(dir.join("node.pem"))?;
+    let (_, pem) = x509_parser::pem::parse_x509_pem(&cert_bytes)
+        .map_err(|_| anyhow::anyhow!("invalid node.pem"))?;
+    let cert = pem
+        .parse_x509()
+        .map_err(|_| anyhow::anyhow!("invalid X.509 node.pem"))?;
+    let start = cert.validity().not_before.timestamp();
+    let end = cert.validity().not_after.timestamp();
+    let total_days = ((end - start).max(DAY) + DAY - 1).div_euclid(DAY);
+    let threshold_days = auto_renew_threshold_days(total_days);
+    Ok(end - crate::now() <= threshold_days * DAY)
+}
+
 /// Return whole days remaining (rounded up when positive) until `node.pem` expires.
 pub fn cert_days_left(dir: &Path) -> Result<i64> {
     let cert_bytes = fs::read(dir.join("node.pem"))?;
@@ -720,6 +759,10 @@ pub fn import_ca(dir: &Path, in_file: &Path, passphrase: &str) -> Result<Value> 
         .and_then(|v| u32::try_from(v).ok())
         .and_then(std::num::NonZeroU32::new)
         .context("invalid iteration count")?;
+    ensure!(
+        (CA_BACKUP_MIN_ITERS..=CA_BACKUP_MAX_ITERS).contains(&iters.get()),
+        "iteration count out of supported range ({CA_BACKUP_MIN_ITERS}..={CA_BACKUP_MAX_ITERS})"
+    );
     let salt = B64.decode(env["salt"].as_str().context("missing salt")?)?;
     let nonce_vec = B64.decode(env["nonce"].as_str().context("missing nonce")?)?;
     let nonce_arr: [u8; 12] = nonce_vec
@@ -971,13 +1014,23 @@ pub fn read_security_prefs(dir: &Path) -> SecurityPrefs {
     prefs
 }
 
-pub fn read_storage_prefs(dir: &Path) -> StoragePrefs {
-    let mut prefs = StoragePrefs::default();
-    let Ok(raw) = fs::read_to_string(dir.join("config.toml")) else {
-        return prefs;
+fn load_config_doc(dir: &Path) -> Result<Option<toml_edit::DocumentMut>> {
+    let path = dir.join("config.toml");
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
     };
-    let Ok(doc) = raw.parse::<toml_edit::DocumentMut>() else {
-        return prefs;
+    let doc = raw
+        .parse::<toml_edit::DocumentMut>()
+        .with_context(|| format!("invalid TOML in {}", path.display()))?;
+    Ok(Some(doc))
+}
+
+pub fn try_read_storage_prefs(dir: &Path) -> Result<StoragePrefs> {
+    let mut prefs = StoragePrefs::default();
+    let Some(doc) = load_config_doc(dir)? else {
+        return Ok(prefs);
     };
     if let Some(d) = doc
         .get("storage")
@@ -988,7 +1041,7 @@ pub fn read_storage_prefs(dir: &Path) -> StoragePrefs {
     {
         prefs.retention_days = d as u64;
     }
-    prefs
+    Ok(prefs)
 }
 
 pub fn read_hook_prefs(dir: &Path) -> HookPrefs {
@@ -1079,8 +1132,37 @@ pub fn list_agents(dir: &Path) -> Result<Vec<String>> {
         .collect())
 }
 
-pub fn add_agent(dir: &Path, agent: &str) -> Result<Value> {
+fn validate_agent_name(agent: &str) -> Result<()> {
     ensure!(valid_node_name(agent), "invalid agent name: {agent}");
+    ensure!(
+        !RESERVED_AGENT_NAMES.contains(&agent),
+        "reserved agent name: {agent}"
+    );
+    Ok(())
+}
+
+pub fn read_retired_mailboxes(dir: &Path) -> BTreeSet<String> {
+    let Ok(bytes) = fs::read(dir.join(RETIRED_FILE)) else {
+        return BTreeSet::new();
+    };
+    serde_json::from_slice::<Vec<String>>(&bytes)
+        .map(|v| v.into_iter().collect())
+        .unwrap_or_default()
+}
+
+fn write_retired_mailboxes(dir: &Path, retired: &BTreeSet<String>) -> Result<()> {
+    let list: Vec<&str> = retired.iter().map(String::as_str).collect();
+    write_private(
+        &dir.join(RETIRED_FILE),
+        &serde_json::to_vec_pretty(&list)?,
+        true,
+    )
+}
+
+pub fn add_agent(dir: &Path, agent: &str) -> Result<Value> {
+    validate_agent_name(agent)?;
+    let cfg_path = dir.join("config.toml");
+    let mut doc = load_config_doc(dir)?.unwrap_or_default();
     let (_, node, _) = read_cluster_meta(dir)?;
     let actor = format!("{node}-{agent}");
     let auth_path = dir.join("authorized.json");
@@ -1091,11 +1173,10 @@ pub fn add_agent(dir: &Path, agent: &str) -> Result<Value> {
         auth_map.insert(actor.clone(), json!(pubkey));
         write_private(&auth_path, &serde_json::to_vec_pretty(&auth_map)?, true)?;
     }
-    let cfg_path = dir.join("config.toml");
-    let raw = fs::read_to_string(&cfg_path).unwrap_or_default();
-    let mut doc = raw
-        .parse::<toml_edit::DocumentMut>()
-        .unwrap_or_else(|_| toml_edit::DocumentMut::new());
+    let mut retired = read_retired_mailboxes(dir);
+    if retired.remove(&actor) {
+        write_retired_mailboxes(dir, &retired)?;
+    }
     if !doc.contains_key("node") || !doc["node"].is_table() {
         doc["node"] = toml_edit::Item::Table(toml_edit::Table::new());
     }
@@ -1117,7 +1198,9 @@ pub fn add_agent(dir: &Path, agent: &str) -> Result<Value> {
 }
 
 pub fn remove_agent(dir: &Path, agent: &str) -> Result<Value> {
-    ensure!(valid_node_name(agent), "invalid agent name: {agent}");
+    validate_agent_name(agent)?;
+    let cfg_path = dir.join("config.toml");
+    let mut doc = load_config_doc(dir)?.unwrap_or_default();
     let (_, node, _) = read_cluster_meta(dir)?;
     let actor = format!("{node}-{agent}");
     let auth_path = dir.join("authorized.json");
@@ -1125,25 +1208,25 @@ pub fn remove_agent(dir: &Path, agent: &str) -> Result<Value> {
     let removed = auth_map.remove(&actor).is_some();
     if removed {
         write_private(&auth_path, &serde_json::to_vec_pretty(&auth_map)?, true)?;
+        let mut retired = read_retired_mailboxes(dir);
+        if retired.insert(actor.clone()) {
+            write_retired_mailboxes(dir, &retired)?;
+        }
     }
     let _ = fs::remove_file(dir.join(format!("{agent}.json")));
+    let _ = fs::remove_file(dir.join(format!("{agent}.json.session.key")));
     let _ = fs::remove_file(dir.join(format!("{agent}.session.key")));
-    let cfg_path = dir.join("config.toml");
     let mut agents = read_node_prefs(dir).effective_agents();
     agents.retain(|a| a != agent);
-    if let Ok(raw) = fs::read_to_string(&cfg_path)
-        && let Ok(mut doc) = raw.parse::<toml_edit::DocumentMut>()
-    {
-        if !doc.contains_key("node") || !doc["node"].is_table() {
-            doc["node"] = toml_edit::Item::Table(toml_edit::Table::new());
-        }
-        let mut arr = toml_edit::Array::new();
-        for a in &agents {
-            arr.push(a.as_str());
-        }
-        doc["node"]["agents"] = toml_edit::value(arr);
-        write_private(&cfg_path, doc.to_string().as_bytes(), true)?;
+    if !doc.contains_key("node") || !doc["node"].is_table() {
+        doc["node"] = toml_edit::Item::Table(toml_edit::Table::new());
     }
+    let mut arr = toml_edit::Array::new();
+    for a in &agents {
+        arr.push(a.as_str());
+    }
+    doc["node"]["agents"] = toml_edit::value(arr);
+    write_private(&cfg_path, doc.to_string().as_bytes(), true)?;
     Ok(json!({
         "agent": agent,
         "mailbox": actor,
@@ -1195,10 +1278,7 @@ pub fn read_ui_theme(dir: &Path) -> Option<String> {
 #[cfg(feature = "gui")]
 pub fn write_ui_theme(dir: &Path, theme: &str) -> Result<()> {
     let path = dir.join("config.toml");
-    let raw = fs::read_to_string(&path).unwrap_or_default();
-    let mut doc = raw
-        .parse::<toml_edit::DocumentMut>()
-        .unwrap_or_else(|_| toml_edit::DocumentMut::new());
+    let mut doc = load_config_doc(dir)?.unwrap_or_default();
     if !doc.contains_key("ui") || !doc["ui"].is_table() {
         doc["ui"] = toml_edit::Item::Table(toml_edit::Table::new());
     }
@@ -2949,5 +3029,226 @@ mod tests {
         let removed = remove_agent(&admin_dir, "cursor").unwrap();
         assert_eq!(removed["removed"], true);
         assert!(!list_agents(&admin_dir).unwrap().contains(&"cursor".into()));
+    }
+
+    #[test]
+    fn proportional_renewal_threshold_avoids_short_cert_loop() {
+        assert_eq!(auto_renew_threshold_days(7), 2);
+        assert_eq!(auto_renew_threshold_days(30), 10);
+        assert_eq!(auto_renew_threshold_days(31), 10);
+        assert_eq!(auto_renew_threshold_days(90), 30);
+
+        let root = tempfile::tempdir().unwrap();
+        let admin_dir = root.path().join("admin");
+        let init = init_cluster(InitOptions {
+            dir: Some(admin_dir.clone()),
+            node: Some("admin".into()),
+            multicast: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let cluster_id = init["cluster_id"].as_str().unwrap().to_owned();
+        let ca_key = load_keypair(&admin_dir, CA_KEY_FILE, "ca", &cluster_id).unwrap();
+        let node_key = load_keypair(&admin_dir, NODE_KEY_FILE, "node", "admin").unwrap();
+        let now = crate::now();
+
+        for days in [7_i64, 30, 31, 90] {
+            let fresh = leaf_params("admin", now, days)
+                .unwrap()
+                .signed_by(
+                    &PeerEd25519Key(node_key.public_key_raw().to_vec()),
+                    &Issuer::new(ca_params(&cluster_id, now).unwrap(), &ca_key),
+                )
+                .unwrap()
+                .pem();
+            write_private(&admin_dir.join("node.pem"), fresh.as_bytes(), true).unwrap();
+            assert!(
+                !cert_renew_due(&admin_dir).unwrap(),
+                "fresh {days}-day cert must not trigger immediate renewal"
+            );
+
+            let thr = auto_renew_threshold_days(days);
+            let aged = leaf_params("admin", now - (days - thr) * DAY - 60, days)
+                .unwrap()
+                .signed_by(
+                    &PeerEd25519Key(node_key.public_key_raw().to_vec()),
+                    &Issuer::new(
+                        ca_params(&cluster_id, now - (days - thr) * DAY - 60).unwrap(),
+                        &ca_key,
+                    ),
+                )
+                .unwrap()
+                .pem();
+            write_private(&admin_dir.join("node.pem"), aged.as_bytes(), true).unwrap();
+            assert!(
+                cert_renew_due(&admin_dir).unwrap(),
+                "aged {days}-day cert at threshold {thr} should trigger renewal"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_config_toml_blocks_purge_and_refuses_overwrite() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("admin");
+        init_cluster(InitOptions {
+            dir: Some(dir.clone()),
+            node: Some("admin".into()),
+            multicast: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let bad = "[storage\nretention_days = 0\n";
+        fs::write(dir.join("config.toml"), bad).unwrap();
+        assert!(try_read_storage_prefs(&dir).is_err());
+        assert!(add_agent(&dir, "cursor").is_err());
+        assert_eq!(fs::read_to_string(dir.join("config.toml")).unwrap(), bad);
+    }
+
+    #[test]
+    fn agent_remove_retires_mailbox_cleans_key_and_rejects_reserved() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("admin");
+        init_cluster(InitOptions {
+            dir: Some(dir.clone()),
+            node: Some("admin".into()),
+            multicast: true,
+            ..Default::default()
+        })
+        .unwrap();
+        for bad in ["revoked", "authorized", "operators", "config"] {
+            assert!(add_agent(&dir, bad).is_err(), "expected {bad} rejected");
+            assert!(remove_agent(&dir, bad).is_err(), "expected {bad} rejected");
+        }
+        add_agent(&dir, "cursor").unwrap();
+        let cfg_path = resolve_client_config_path(&dir, Some("cursor")).unwrap();
+        let key_path = dir.join("cursor.json.session.key");
+        assert!(cfg_path.is_file());
+        #[cfg(unix)]
+        assert!(key_path.is_file());
+
+        // Bind DB with cursor present.
+        let db_path = dir.join("un-agent-link-node.sqlite3");
+        {
+            let cfg = load_daemon_config(&dir, None, Vec::new(), false, None, None).unwrap();
+            let mut db = crate::database(&dir.join("node.pem"), &cfg).unwrap();
+            let Some(crate::daemon::network::Endpoint::Cluster(ep)) = &cfg.zenoh else {
+                panic!("expected cluster endpoint");
+            };
+            db.bind_profile(&ep.node, &ep.owners, &read_retired_mailboxes(&dir))
+                .unwrap();
+        }
+        assert!(db_path.is_file());
+
+        // Remove cursor: key removed and retired.json recorded; DB rebind succeeds.
+        remove_agent(&dir, "cursor").unwrap();
+        assert!(!key_path.exists());
+        assert!(read_retired_mailboxes(&dir).contains("admin-cursor"));
+        {
+            let cfg = load_daemon_config(&dir, None, Vec::new(), false, None, None).unwrap();
+            let mut db = crate::database(&dir.join("node.pem"), &cfg).unwrap();
+            let Some(crate::daemon::network::Endpoint::Cluster(ep)) = &cfg.zenoh else {
+                panic!("expected cluster endpoint");
+            };
+            db.bind_profile(&ep.node, &ep.owners, &read_retired_mailboxes(&dir))
+                .unwrap();
+        }
+
+        // Re-adding cursor clears retired entry and rebinds cleanly.
+        add_agent(&dir, "cursor").unwrap();
+        assert!(!read_retired_mailboxes(&dir).contains("admin-cursor"));
+        {
+            let cfg = load_daemon_config(&dir, None, Vec::new(), false, None, None).unwrap();
+            let mut db = crate::database(&dir.join("node.pem"), &cfg).unwrap();
+            let Some(crate::daemon::network::Endpoint::Cluster(ep)) = &cfg.zenoh else {
+                panic!("expected cluster endpoint");
+            };
+            db.bind_profile(&ep.node, &ep.owners, &read_retired_mailboxes(&dir))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn ca_backup_accepts_legacy_200k_and_rejects_extreme_iterations() {
+        let root = tempfile::tempdir().unwrap();
+        let admin_dir = root.path().join("admin");
+        let member_dir = root.path().join("member");
+        let backup = root.path().join("ca.enc");
+        let init = init_cluster(InitOptions {
+            dir: Some(admin_dir.clone()),
+            node: Some("admin".into()),
+            multicast: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let cluster_id = init["cluster_id"].as_str().unwrap().to_owned();
+        export_ca(&admin_dir, &backup, "test-passphrase-123").unwrap();
+        let env: Value = serde_json::from_slice(&fs::read(&backup).unwrap()).unwrap();
+        assert_eq!(env["iterations"], CA_BACKUP_ITERS);
+
+        // Prepare valid member dir.
+        let ca_pem = fs::read(admin_dir.join("ca.pem")).unwrap();
+        let ca_key = load_keypair(&admin_dir, CA_KEY_FILE, "ca", &cluster_id).unwrap();
+        let member_key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+        store_keypair(&member_dir, NODE_KEY_FILE, "node", "beta", &member_key).unwrap();
+        write_private(&member_dir.join("ca.pem"), &ca_pem, true).unwrap();
+        let cert = sign_public_key_with_ca(
+            &ca_key,
+            &cluster_id,
+            "beta",
+            &B64.encode(member_key.public_key_raw()),
+            crate::now(),
+        )
+        .unwrap();
+        write_private(&member_dir.join("node.pem"), cert.as_bytes(), true).unwrap();
+
+        // Reject extreme iteration count without spinning.
+        let mut extreme = env.clone();
+        extreme["iterations"] = json!(u32::MAX);
+        let extreme_path = root.path().join("extreme.enc");
+        fs::write(&extreme_path, serde_json::to_vec(&extreme).unwrap()).unwrap();
+        assert!(import_ca(&member_dir, &extreme_path, "test-passphrase-123").is_err());
+
+        // Accept legacy 200,000-iteration backup format.
+        let legacy_path = root.path().join("legacy.enc");
+        let plaintext = serde_json::to_vec(&json!({
+            "cluster_id": cluster_id,
+            "ca_pem": String::from_utf8(ca_pem).unwrap(),
+            "ca_key_pem": ca_key.serialize_pem(),
+        }))
+        .unwrap();
+        let salt = [7u8; 16];
+        let nonce_bytes = [9u8; 12];
+        let mut key_bytes = Zeroizing::new([0u8; 32]);
+        ring::pbkdf2::derive(
+            ring::pbkdf2::PBKDF2_HMAC_SHA256,
+            std::num::NonZeroU32::new(200_000).unwrap(),
+            &salt,
+            b"legacy-pass",
+            &mut *key_bytes,
+        );
+        let key = ring::aead::LessSafeKey::new(
+            ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, &*key_bytes).unwrap(),
+        );
+        let mut ct = plaintext;
+        key.seal_in_place_append_tag(
+            ring::aead::Nonce::assume_unique_for_key(nonce_bytes),
+            ring::aead::Aad::from(CA_BACKUP_MAGIC),
+            &mut ct,
+        )
+        .unwrap();
+        let legacy_env = json!({
+            "format": CA_BACKUP_MAGIC,
+            "cluster_id": cluster_id,
+            "iterations": 200_000,
+            "salt": B64.encode(salt),
+            "nonce": B64.encode(nonce_bytes),
+            "ciphertext": B64.encode(&ct),
+        });
+        fs::write(&legacy_path, serde_json::to_vec(&legacy_env).unwrap()).unwrap();
+        assert_eq!(
+            import_ca(&member_dir, &legacy_path, "legacy-pass").unwrap()["admin"],
+            true
+        );
     }
 }

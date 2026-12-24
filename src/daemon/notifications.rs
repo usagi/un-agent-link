@@ -498,7 +498,7 @@ async fn run_dynamic(adapters: Vec<DynamicAdapter>, db: Shared) -> Result<(), St
                     Dispatch::Uncertain => store.record_adapter_issue(
                         &app_name,
                         "uncertain",
-                        "notification delivery uncertain; inspect recipient or run recover",
+                        "notification delivery uncertain; inspect recipient app or inbox",
                     ),
                     Dispatch::AlreadyFetched | Dispatch::Idle => {}
                 }

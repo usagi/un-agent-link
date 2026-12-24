@@ -27,6 +27,8 @@ un-agent-link agent add cursor
 un-agent-link agent remove cursor
 ```
 
+Restart the daemon after `agent add` or `agent remove` so the live IPC authorization registry reloads the updated agent list.
+
 Use `--as <agent>` on CLI commands or export `UAL_AGENT=<agent>`:
 
 ```sh
@@ -98,4 +100,4 @@ Useful environment overrides:
 
 - **Peers do not see each other on LAN**: Verify `un-agent-link doctor` shows `multicast: true` and check your firewall allows UDP multicast/beacon discovery and TLS TCP connections on the LAN interface. On multi-NIC Windows hosts, confirm `multicast_interface` in `config.toml` matches the LAN IPv4.
 - **Certificate expired after long offline period**: Re-join from an active admin device using `un-agent-link invite` / `un-agent-link join`.
-- **Lost admin machine**: Restore the CA key onto another member node with `un-agent-link ca import <backup-file>`.
+- **Lost admin machine**: Restore the CA key onto another member node with `un-agent-link ca import <backup-file>`, then restart the daemon so it reloads admin authority.

@@ -39,7 +39,7 @@ impl<F: Fn() -> i64> Store<F> {
         self.bind_profile(node, owners, &Default::default())
     }
 
-    // Retired remote ownership remains pinned even when the peer has no route.
+    /// Never silently move a persisted session or this database to another node.
     pub fn bind_profile(
         &mut self,
         node: &str,
@@ -75,7 +75,9 @@ impl<F: Fn() -> i64> Store<F> {
             for row in rows {
                 let (session, owner) = row?;
                 if owners.get(&session) != Some(&owner)
-                    && !(retired.contains(&owner) && !owners.contains_key(&session))
+                    && !((retired.contains(&owner)
+                        || (owner == node && retired.contains(&session)))
+                        && !owners.contains_key(&session))
                 {
                     return Err(StoreError::Conflict);
                 }
@@ -151,6 +153,11 @@ impl<F: Fn() -> i64> Store<F> {
 
     /// A matching replay succeeds without touching the answer or notice state.
     pub fn receive(&mut self, t: &Transfer) -> Result<()> {
+        self.receive_tracked(t).map(|_| ())
+    }
+
+    /// Receive a cluster transfer and return `true` only for a newly committed `ask`/`reply`.
+    pub fn receive_tracked(&mut self, t: &Transfer) -> Result<bool> {
         self.expire();
         if !self.local.contains(&t.to)
             || self.local.contains(&t.from)
@@ -161,7 +168,7 @@ impl<F: Fn() -> i64> Store<F> {
         {
             return Err(StoreError::Conflict);
         }
-        self.write(|db, now| {
+        let is_new = self.write(|db, now| {
             if super::control::mode(db)?=="frozen" {return Err(StoreError::IntakePaused);}
             if t.expires <= now || t.expires > now.saturating_add(LIFETIME.as_secs() as i64) {
                 return Err(Error::Unavailable.into());
@@ -171,7 +178,7 @@ impl<F: Fn() -> i64> Store<F> {
                     "UPDATE transfers SET fetched=1 WHERE kind='ask' AND request_id=?1
                      AND EXISTS(SELECT 1 FROM consultations WHERE id=?1 AND sender=?2 AND dest=?3 AND expires=?4)",
                      params![t.id,t.to,t.from,t.expires])?!=1 {return Err(StoreError::Conflict);}
-                return Ok(());
+                return Ok(false);
             }
             let inserted = match t.kind.as_str() {
                 "ask" => db.execute(
@@ -197,21 +204,73 @@ impl<F: Fn() -> i64> Store<F> {
                 if !same {
                     return Err(StoreError::Conflict);
                 }
+                Ok(false)
             } else {
                 db.execute(
                     "INSERT INTO outbox(request_id,kind) VALUES(?,?)",
                     params![t.id, t.kind],
                 )?;
+                Ok(true)
             }
-            Ok(())
         })?;
-        self.push_activity(
-            &t.id,
-            &t.from,
-            &t.to,
-            &t.kind,
-            (t.kind == "reply").then_some(100),
-        );
-        Ok(())
+        if is_new {
+            self.push_activity(
+                &t.id,
+                &t.from,
+                &t.to,
+                &t.kind,
+                (t.kind == "reply").then_some(100),
+            );
+        }
+        Ok(is_new)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receive_tracked_distinguishes_new_duplicate_and_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.sqlite3");
+        let mut store = Store::open(&path, ["alpha", "beta"], || 1000).unwrap();
+        store.bind_pair("beta", "alpha").unwrap();
+
+        let ask = Transfer {
+            id: "0123456789abcdef0123456789abcdef".into(),
+            from: "alpha".into(),
+            to: "beta".into(),
+            expires: 2000,
+            text: "hello".into(),
+            kind: "ask".into(),
+        };
+        assert!(store.receive_tracked(&ask).unwrap());
+        assert!(!store.receive_tracked(&ask).unwrap());
+
+        let mut sender =
+            Store::open(dir.path().join("s.sqlite3"), ["alpha", "beta"], || 1000).unwrap();
+        sender.bind_pair("alpha", "beta").unwrap();
+        let req_id = sender.ask("alpha", "beta", "ping", None).unwrap();
+        let receipt = Transfer {
+            id: req_id,
+            from: "beta".into(),
+            to: "alpha".into(),
+            expires: 1000 + LIFETIME.as_secs() as i64,
+            text: String::new(),
+            kind: "receipt".into(),
+        };
+        assert!(!sender.receive_tracked(&receipt).unwrap());
+
+        let reply = Transfer {
+            id: ask.id.clone(),
+            from: "alpha".into(),
+            to: "beta".into(),
+            expires: 2000,
+            text: "world".into(),
+            kind: "reply".into(),
+        };
+        let _ = store.ask("beta", "alpha", "q2", Some("k2")).unwrap();
+        assert!(!store.receive_tracked(&reply).unwrap_or(false));
     }
 }

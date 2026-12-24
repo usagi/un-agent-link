@@ -20,12 +20,13 @@ A single `un-agent-link` binary serves as:
   authorized.json     # Local mailbox Ed25519 public keys
   operators.json      # Local operator Ed25519 public key
   revoked.json        # CA-signed revocation list
+  retired.json        # Locally retired fixed mailboxes (prevents bind Conflict after agent remove)
   cert_epoch.json     # CA-signed renewal epoch
   saved-sessions.json # Local-only persisted banners and thread_id bindings (mode 0600, never synced)
   activity-log.jsonl  # Local-only bounded metadata audit log (mode 0600, never synced)
   gui-window.json     # Saved GUI window geometry and last active tab
   config.toml         # User-editable settings
-  un-agent-link.sqlite3
+  un-agent-link-node.sqlite3
   artifacts/          # Received file attachments (max 2 MiB each, SHA-256 verified)
 ```
 
@@ -74,14 +75,14 @@ theme = "moon" # moon | light | dark | system
 
 ## SQLite Persistence & Retention
 
-- Questions, answers, delivery outbox states, and receipts are stored atomically in SQLite.
+- Questions, answers, delivery outbox states, and receipts are stored atomically in SQLite (default rollback journal mode `DELETE`, `busy_timeout = 5s`).
 - Each question can be answered exactly once; concurrent replies commit only the winner.
 - Retry keys prevent duplicate question creation across network hiccups.
-- On startup and every 6 hours, rows and artifact directories older than `retention_days` (default 30) are purged automatically.
+- On startup and every 6 hours, consultations whose expiry (`created + 30m`) is older than `retention_days` (default 30) and artifact directories whose last modification time is older than `retention_days` are purged automatically. If `config.toml` cannot be read or parsed, automatic purging is skipped safely rather than falling back to defaults.
 
 ## Event Hooks (Payload-Free)
 
-When `[hooks] on_incoming` is configured, each accepted ask/reply (both over Zenoh and via local IPC) spawns the command asynchronously with **no message body** and these environment variables:
+When `[hooks] on_incoming` is configured, each **newly accepted** `ask` or `reply` (excluding duplicate retries and `receipt` acks) spawns the command asynchronously with **no message body**, at most 4 concurrent executions, a 10-second timeout, a cleared minimal runtime environment, and these environment variables:
 
 - `UAL_EVENT`: `ask` or `reply`
 - `UAL_REQUEST_ID`: consultation ID

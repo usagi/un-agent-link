@@ -125,6 +125,16 @@ impl<F: Fn() -> i64> Store<F> {
         Ok(result)
     }
 
+    pub fn has_retry_key(&self, sender: &str, key: &str) -> bool {
+        self.db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM consultations WHERE sender=?1 AND retry_key=?2)",
+                params![sender, key],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap_or(false)
+    }
+
     pub fn ask(
         &mut self,
         sender: &str,
