@@ -1,0 +1,1017 @@
+//! Shared transport types, connection modes, standalone policy, live-reload backoff,
+//! and the deterministic `InMemoryBackend` fault-injection harness (`docs/zenoh-transport.md` §3, §5.1).
+
+use crate::error::TransportError;
+use crate::keys::{KeyExprV2, max_reply_bytes};
+use crate::queue::{
+    Clock, InboundMetricsSnapshot, InboundQueueSet, InboundQueuesConfig, PreAuthPeerLimiter,
+    PreAuthRateLimitConfig, QueuedItem, SystemClock, TransportPeerId,
+};
+use crate::scheduler::{OutboundMetrics, OutboundScheduler, OutboundSchedulerConfig};
+use std::collections::{BTreeSet, HashMap};
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::oneshot;
+use un_agent_link_protocol::crypto::sha256;
+use un_agent_link_protocol::{ClusterId, NodeName, Purpose};
+use zeroize::Zeroizing;
+
+/// Strategy for reloading renewed TLS credentials (§3.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReloadStrategy {
+    /// Ephemeral listener: open new TLS session alongside old session, swap, drain, close old.
+    DualSessionSwap,
+    /// Fixed listener: stop/drain old session cleanly, re-bind with new TLS credentials.
+    StopThenRebind,
+}
+
+/// Zenoh link connection mode matrix (`docs/zenoh-transport.md` §3.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionMode {
+    /// Default zero-config LAN: ephemeral `tls/` listener + multicast scouting.
+    Auto {
+        multicast_address: Option<String>,
+        multicast_interface: Option<String>,
+    },
+    /// Explicit `tls/` listener(s) + optional multicast scouting.
+    ExplicitListen {
+        listen: Vec<String>,
+        multicast: bool,
+        multicast_address: Option<String>,
+        multicast_interface: Option<String>,
+    },
+    /// Outbound-only `tls/` client with zero listeners and zero queryables.
+    OutboundOnly { connect: Vec<String> },
+    /// Explicit `tls/` listener(s) + explicit `connect` peer(s).
+    ExplicitBoth {
+        listen: Vec<String>,
+        connect: Vec<String>,
+        multicast: bool,
+        multicast_address: Option<String>,
+        multicast_interface: Option<String>,
+    },
+}
+
+impl Default for ConnectionMode {
+    fn default() -> Self {
+        Self::Auto {
+            multicast_address: None,
+            multicast_interface: None,
+        }
+    }
+}
+
+impl ConnectionMode {
+    /// Validates that all endpoints use `tls/` with a valid non-empty authority.
+    pub fn validate(&self) -> Result<(), TransportError> {
+        match self {
+            Self::Auto { .. } => Ok(()),
+            Self::ExplicitListen { listen, .. } => {
+                if listen.is_empty() {
+                    return Err(TransportError::InvalidConfig(
+                        "ExplicitListen requires at least one listen endpoint",
+                    ));
+                }
+                for ep in listen {
+                    validate_tls_endpoint(ep)?;
+                }
+                Ok(())
+            }
+            Self::OutboundOnly { connect } => {
+                if connect.is_empty() {
+                    return Err(TransportError::InvalidConfig(
+                        "OutboundOnly requires at least one connect endpoint",
+                    ));
+                }
+                for ep in connect {
+                    validate_tls_endpoint(ep)?;
+                }
+                Ok(())
+            }
+            Self::ExplicitBoth {
+                listen, connect, ..
+            } => {
+                if listen.is_empty() || connect.is_empty() {
+                    return Err(TransportError::InvalidConfig(
+                        "ExplicitBoth requires non-empty listen and connect endpoints",
+                    ));
+                }
+                for ep in listen.iter().chain(connect.iter()) {
+                    validate_tls_endpoint(ep)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Returns `true` when this node must open zero listeners and zero queryables.
+    pub const fn is_outbound_only(&self) -> bool {
+        matches!(self, Self::OutboundOnly { .. })
+    }
+
+    /// Returns the recommended live certificate reload strategy (§3.4).
+    pub fn reload_strategy(&self) -> ReloadStrategy {
+        match self {
+            Self::Auto { .. } | Self::OutboundOnly { .. } => ReloadStrategy::DualSessionSwap,
+            Self::ExplicitListen { listen, .. } | Self::ExplicitBoth { listen, .. } => {
+                if listen.iter().all(|ep| ep.ends_with(":0")) {
+                    ReloadStrategy::DualSessionSwap
+                } else {
+                    ReloadStrategy::StopThenRebind
+                }
+            }
+        }
+    }
+}
+
+fn validate_tls_endpoint(ep: &str) -> Result<(), TransportError> {
+    let Some(authority) = ep.strip_prefix("tls/") else {
+        return Err(TransportError::InvalidConfig(
+            "all endpoints must start with tls/",
+        ));
+    };
+    if authority.is_empty()
+        || authority
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(TransportError::InvalidConfig(
+            "invalid tls/ endpoint authority",
+        ));
+    }
+    Ok(())
+}
+
+/// Mutual TLS PEM credentials for Protocol v2 links.
+/// `key_pem` is zeroized on drop and redacted in `Debug`.
+#[derive(Clone)]
+pub struct TlsCredentials {
+    pub ca_pem: Zeroizing<Vec<u8>>,
+    pub cert_pem: Zeroizing<Vec<u8>>,
+    pub key_pem: Zeroizing<Vec<u8>>,
+}
+
+impl fmt::Debug for TlsCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsCredentials")
+            .field("ca_pem_len", &self.ca_pem.len())
+            .field("cert_pem_len", &self.cert_pem.len())
+            .field("cert_sha256", &self.cert_fingerprint_sha256())
+            .field("key_pem", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl TlsCredentials {
+    pub fn new(ca_pem: Vec<u8>, cert_pem: Vec<u8>, key_pem: Vec<u8>) -> Self {
+        Self {
+            ca_pem: Zeroizing::new(ca_pem),
+            cert_pem: Zeroizing::new(cert_pem),
+            key_pem: Zeroizing::new(key_pem),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), TransportError> {
+        if self.ca_pem.is_empty() || self.cert_pem.is_empty() || self.key_pem.is_empty() {
+            return Err(TransportError::InvalidConfig(
+                "TLS CA, certificate, and private key PEMs must be non-empty",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Computes SHA-256 fingerprint of `cert_pem` for credential-mismatch detection (§3.4).
+    pub fn cert_fingerprint_sha256(&self) -> [u8; 32] {
+        sha256(&self.cert_pem)
+    }
+}
+
+/// Complete configuration for opening a Protocol v2 transport node.
+#[derive(Debug, Clone)]
+pub struct TransportConfig {
+    pub cluster_id: ClusterId,
+    pub local_node: NodeName,
+    pub mode: ConnectionMode,
+    pub tls: TlsCredentials,
+    pub queues: InboundQueuesConfig,
+    pub pre_auth_limiter: PreAuthRateLimitConfig,
+    pub outbound: OutboundSchedulerConfig,
+}
+
+impl TransportConfig {
+    pub fn validate(&self) -> Result<(), TransportError> {
+        self.mode.validate()?;
+        self.tls.validate()?;
+        self.queues.validate()?;
+        self.pre_auth_limiter.validate()?;
+        self.outbound.validate()?;
+        Ok(())
+    }
+}
+
+/// Result of probing the local daemon IPC endpoint (§3.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpcProbeResult {
+    DaemonAvailable,
+    DaemonAbsent,
+    IpcError(String),
+}
+
+/// Chosen route for `artifact send` (§3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactSendRoute {
+    DelegateIpc,
+    StandaloneOutboundOnly,
+}
+
+/// Enforces the `artifact send` non-listening rule (§3.3).
+///
+/// - Never silently bypasses a live daemon on `IpcError`.
+/// - Standalone mode requires `DaemonAbsent`, explicit opt-in, and an explicit target endpoint.
+pub fn decide_artifact_transport(
+    probe: &IpcProbeResult,
+    allow_standalone: bool,
+    explicit_target: Option<&str>,
+) -> Result<ArtifactSendRoute, TransportError> {
+    match probe {
+        IpcProbeResult::DaemonAvailable => Ok(ArtifactSendRoute::DelegateIpc),
+        IpcProbeResult::IpcError(_) => Err(TransportError::StandaloneNotPermitted(
+            "local daemon IPC returned an error; refusing standalone bypass",
+        )),
+        IpcProbeResult::DaemonAbsent => {
+            if !allow_standalone {
+                return Err(TransportError::StandaloneNotPermitted(
+                    "daemon is absent and standalone mode is disabled",
+                ));
+            }
+            let Some(target) = explicit_target else {
+                return Err(TransportError::StandaloneNotPermitted(
+                    "standalone mode requires an explicit tls/ target endpoint",
+                ));
+            };
+            validate_tls_endpoint(target)?;
+            Ok(ArtifactSendRoute::StandaloneOutboundOnly)
+        }
+    }
+}
+
+/// Persisted-outside-session backoff and mismatch state for live TLS reload (§3.4).
+#[derive(Debug, Clone)]
+pub struct ReloadBackoffState {
+    active_cert_sha256: [u8; 32],
+    persisted_cert_sha256: [u8; 32],
+    consecutive_failures: u32,
+    next_retry_at_ms: Option<u64>,
+    base_backoff_ms: u64,
+    max_backoff_ms: u64,
+}
+
+impl ReloadBackoffState {
+    pub fn new(initial_cert_sha256: [u8; 32], base_backoff_ms: u64, max_backoff_ms: u64) -> Self {
+        let base = base_backoff_ms.max(1);
+        let max = max_backoff_ms.max(base);
+        Self {
+            active_cert_sha256: initial_cert_sha256,
+            persisted_cert_sha256: initial_cert_sha256,
+            consecutive_failures: 0,
+            next_retry_at_ms: None,
+            base_backoff_ms: base,
+            max_backoff_ms: max,
+        }
+    }
+
+    pub fn set_persisted_cert_sha256(&mut self, sha: [u8; 32]) {
+        self.persisted_cert_sha256 = sha;
+    }
+
+    /// Returns `true` when persisted credentials differ from the active TLS session (`doctor`).
+    pub fn has_credential_mismatch(&self) -> bool {
+        self.active_cert_sha256 != self.persisted_cert_sha256
+    }
+
+    pub fn should_attempt_reload(&self, now_ms: u64) -> bool {
+        if !self.has_credential_mismatch() {
+            return false;
+        }
+        self.next_retry_at_ms.is_none_or(|t| now_ms >= t)
+    }
+
+    pub fn record_failure(&mut self, now_ms: u64) {
+        let shift = self.consecutive_failures.min(16);
+        let factor = 1u64 << shift;
+        let delay = self
+            .base_backoff_ms
+            .saturating_mul(factor)
+            .min(self.max_backoff_ms);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.next_retry_at_ms = Some(now_ms.saturating_add(delay));
+    }
+
+    pub fn record_success(&mut self, active_cert_sha256: [u8; 32]) {
+        self.active_cert_sha256 = active_cert_sha256;
+        self.persisted_cert_sha256 = active_cert_sha256;
+        self.consecutive_failures = 0;
+        self.next_retry_at_ms = None;
+    }
+
+    pub const fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
+    }
+}
+
+/// Reply handle for a single inbound query.
+///
+/// Dropping this handle without calling `send` performs a silent transport drop
+/// without signing `SignedAckV2` (§4.2).
+pub struct ReplyHandle {
+    tx: oneshot::Sender<Vec<u8>>,
+}
+
+impl fmt::Debug for ReplyHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReplyHandle").finish()
+    }
+}
+
+impl ReplyHandle {
+    pub fn new(tx: oneshot::Sender<Vec<u8>>) -> Self {
+        Self { tx }
+    }
+
+    /// Sends raw encoded reply bytes back to the requester.
+    /// Returns `Err(bytes)` if the requester already timed out or disconnected.
+    pub fn send(self, bytes: Vec<u8>) -> Result<(), Vec<u8>> {
+        self.tx.send(bytes)
+    }
+}
+
+/// Inbound request received via a queryable endpoint.
+#[derive(Debug)]
+pub struct InboundQuery {
+    pub key: KeyExprV2,
+    pub raw_key: String,
+    pub peer_id: TransportPeerId,
+    pub payload: Vec<u8>,
+    pub reply: ReplyHandle,
+}
+
+/// Inbound publication received via `node/*/info` subscription.
+#[derive(Debug)]
+pub struct InboundPublication {
+    pub key: KeyExprV2,
+    pub raw_key: String,
+    pub peer_id: TransportPeerId,
+    pub payload: Vec<u8>,
+}
+
+/// Unified item stored in the four bounded inbound queues.
+#[derive(Debug)]
+pub enum InboundItem {
+    Query(InboundQuery),
+    Publication(InboundPublication),
+}
+
+/// Single reply collected from a wildcard `node/*/info` discovery query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WildcardReply {
+    pub key: KeyExprV2,
+    pub raw_key: String,
+    pub payload: Vec<u8>,
+}
+
+/// Fault-injection actions supported by `InMemoryBus` (§5.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FaultAction {
+    Drop {
+        purpose: Option<Purpose>,
+    },
+    Duplicate {
+        purpose: Option<Purpose>,
+        copies: usize,
+    },
+    Delay {
+        purpose: Option<Purpose>,
+        delay: Duration,
+    },
+    Reorder {
+        purpose: Purpose,
+        batch_size: usize,
+    },
+    SpoofKey {
+        purpose: Option<Purpose>,
+        raw_key: String,
+    },
+    DropReply {
+        purpose: Option<Purpose>,
+    },
+}
+
+impl FaultAction {
+    fn matches(&self, purpose: Purpose) -> bool {
+        match self {
+            Self::Drop { purpose: p }
+            | Self::Duplicate { purpose: p, .. }
+            | Self::Delay { purpose: p, .. }
+            | Self::SpoofKey { purpose: p, .. }
+            | Self::DropReply { purpose: p } => p.is_none_or(|x| x == purpose),
+            Self::Reorder { purpose: p, .. } => *p == purpose,
+        }
+    }
+}
+
+/// Fault plan applied per delivery inside `InMemoryBus`.
+#[derive(Debug, Clone, Default)]
+pub struct FaultPlan {
+    actions: Vec<FaultAction>,
+}
+
+impl FaultPlan {
+    pub fn new(actions: Vec<FaultAction>) -> Self {
+        Self { actions }
+    }
+
+    pub fn push(&mut self, action: FaultAction) {
+        self.actions.push(action);
+    }
+
+    pub fn clear(&mut self) {
+        self.actions.clear();
+    }
+}
+
+struct PendingPacket {
+    target: NodeName,
+    raw_key: String,
+    sender_peer: TransportPeerId,
+    payload: Vec<u8>,
+    reply_tx: Option<oneshot::Sender<Vec<u8>>>,
+}
+
+struct NodeSlot {
+    is_outbound_only: bool,
+    active_issuer: AtomicBool,
+    queues: InboundQueueSet<InboundItem>,
+    pre_auth: PreAuthPeerLimiter,
+}
+
+struct BusState {
+    nodes: HashMap<NodeName, Arc<NodeSlot>>,
+    partitions: BTreeSet<(NodeName, NodeName)>,
+    faults: FaultPlan,
+    reorder_buffers: HashMap<(NodeName, Purpose), Vec<PendingPacket>>,
+}
+
+/// Deterministic in-process cluster bus with fault injection (no sockets, §5.1).
+pub struct InMemoryBus {
+    cluster_id: ClusterId,
+    clock: Arc<dyn Clock>,
+    state: Mutex<BusState>,
+}
+
+impl InMemoryBus {
+    pub fn new(cluster_id: ClusterId) -> Arc<Self> {
+        Self::with_clock(cluster_id, Arc::new(SystemClock::new()))
+    }
+
+    pub fn with_clock(cluster_id: ClusterId, clock: Arc<dyn Clock>) -> Arc<Self> {
+        Arc::new(Self {
+            cluster_id,
+            clock,
+            state: Mutex::new(BusState {
+                nodes: HashMap::new(),
+                partitions: BTreeSet::new(),
+                faults: FaultPlan::default(),
+                reorder_buffers: HashMap::new(),
+            }),
+        })
+    }
+
+    pub const fn cluster_id(&self) -> ClusterId {
+        self.cluster_id
+    }
+
+    pub fn register_node(
+        self: &Arc<Self>,
+        node_name: NodeName,
+        is_outbound_only: bool,
+        queues_cfg: &InboundQueuesConfig,
+        pre_auth_cfg: PreAuthRateLimitConfig,
+        outbound_cfg: OutboundSchedulerConfig,
+    ) -> Result<InMemoryNode, TransportError> {
+        let queues = InboundQueueSet::new(queues_cfg, Arc::clone(&self.clock))?;
+        let pre_auth = PreAuthPeerLimiter::new(pre_auth_cfg, Arc::clone(&self.clock))?;
+        let scheduler = OutboundScheduler::new(outbound_cfg)?;
+        let slot = Arc::new(NodeSlot {
+            is_outbound_only,
+            active_issuer: AtomicBool::new(false),
+            queues: queues.clone(),
+            pre_auth,
+        });
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.nodes.insert(node_name.clone(), Arc::clone(&slot));
+        }
+        Ok(InMemoryNode {
+            bus: Arc::clone(self),
+            name: node_name,
+            slot,
+            scheduler,
+        })
+    }
+
+    pub fn set_faults(&self, plan: FaultPlan) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).faults = plan;
+    }
+
+    pub fn partition(&self, a: &NodeName, b: &NodeName) {
+        let key = ordered_pair(a, b);
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .partitions
+            .insert(key);
+    }
+
+    pub fn heal(&self, a: &NodeName, b: &NodeName) {
+        let key = ordered_pair(a, b);
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .partitions
+            .remove(&key);
+    }
+
+    fn is_partitioned(&self, a: &NodeName, b: &NodeName) -> bool {
+        let key = ordered_pair(a, b);
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .partitions
+            .contains(&key)
+    }
+
+    /// Directly injects a raw frame into `target` (useful for spoofed-key tests).
+    pub fn inject_raw_publication(
+        &self,
+        target: &NodeName,
+        raw_key: &str,
+        peer_id: TransportPeerId,
+        payload: Vec<u8>,
+    ) -> Result<(), TransportError> {
+        let slot = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .nodes
+            .get(target)
+            .cloned()
+            .ok_or(TransportError::NoResponder)?;
+        deliver_publication(&slot, self.cluster_id, raw_key, peer_id, payload)
+    }
+}
+
+fn ordered_pair(a: &NodeName, b: &NodeName) -> (NodeName, NodeName) {
+    if a <= b {
+        (a.clone(), b.clone())
+    } else {
+        (b.clone(), a.clone())
+    }
+}
+
+fn deliver_publication(
+    slot: &NodeSlot,
+    cluster_id: ClusterId,
+    raw_key: &str,
+    peer_id: TransportPeerId,
+    payload: Vec<u8>,
+) -> Result<(), TransportError> {
+    if slot.is_outbound_only {
+        return Err(TransportError::NoResponder);
+    }
+    let key = KeyExprV2::parse(raw_key)?;
+    if key.cluster_id != cluster_id {
+        return Err(TransportError::InvalidKey("cluster_id mismatch"));
+    }
+    let purpose = key.purpose();
+    let max_bytes = purpose.max_encoded_envelope_bytes();
+    if payload.len() > max_bytes {
+        return slot.queues.try_enqueue(
+            purpose,
+            payload.len(),
+            InboundItem::Publication(InboundPublication {
+                key,
+                raw_key: raw_key.to_owned(),
+                peer_id,
+                payload,
+            }),
+        );
+    }
+    if !slot.pre_auth.allow(&peer_id) {
+        slot.queues.queue_for(purpose).record_rate_limited();
+        return Err(TransportError::RateLimited);
+    }
+    let raw_len = payload.len();
+    slot.queues.try_enqueue(
+        purpose,
+        raw_len,
+        InboundItem::Publication(InboundPublication {
+            key,
+            raw_key: raw_key.to_owned(),
+            peer_id,
+            payload,
+        }),
+    )
+}
+
+fn deliver_query(
+    slot: &NodeSlot,
+    cluster_id: ClusterId,
+    raw_key: &str,
+    peer_id: TransportPeerId,
+    payload: Vec<u8>,
+    reply_tx: oneshot::Sender<Vec<u8>>,
+) -> Result<(), TransportError> {
+    if slot.is_outbound_only {
+        return Err(TransportError::NoResponder);
+    }
+    let key = KeyExprV2::parse(raw_key)?;
+    if key.cluster_id != cluster_id {
+        return Err(TransportError::InvalidKey("cluster_id mismatch"));
+    }
+    let purpose = key.purpose();
+    if matches!(purpose, Purpose::CaRenew | Purpose::CaRenewCommit)
+        && !slot.active_issuer.load(Ordering::Acquire)
+    {
+        return Err(TransportError::NoResponder);
+    }
+    let raw_len = payload.len();
+    if raw_len <= purpose.max_encoded_envelope_bytes() && !slot.pre_auth.allow(&peer_id) {
+        slot.queues.queue_for(purpose).record_rate_limited();
+        return Err(TransportError::RateLimited);
+    }
+    slot.queues.try_enqueue(
+        purpose,
+        raw_len,
+        InboundItem::Query(InboundQuery {
+            key,
+            raw_key: raw_key.to_owned(),
+            peer_id,
+            payload,
+            reply: ReplyHandle::new(reply_tx),
+        }),
+    )
+}
+
+/// Handle to a simulated node connected to an `InMemoryBus`.
+pub struct InMemoryNode {
+    bus: Arc<InMemoryBus>,
+    name: NodeName,
+    slot: Arc<NodeSlot>,
+    scheduler: OutboundScheduler,
+}
+
+impl InMemoryNode {
+    pub fn name(&self) -> &NodeName {
+        &self.name
+    }
+
+    pub fn is_outbound_only(&self) -> bool {
+        self.slot.is_outbound_only
+    }
+
+    pub fn set_active_issuer(&self, active: bool) -> Result<(), TransportError> {
+        if active && self.slot.is_outbound_only {
+            return Err(TransportError::InvalidConfig(
+                "outbound-only node cannot register active-issuer queryables",
+            ));
+        }
+        self.slot.active_issuer.store(active, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn is_active_issuer(&self) -> bool {
+        self.slot.active_issuer.load(Ordering::Acquire)
+    }
+
+    pub fn queue_metrics(&self) -> InboundMetricsSnapshot {
+        self.slot.queues.metrics_snapshot()
+    }
+
+    pub fn outbound_metrics(&self) -> OutboundMetrics {
+        self.scheduler.metrics()
+    }
+
+    pub fn close(&self) {
+        self.slot.queues.close_all();
+    }
+
+    pub async fn recv_deliver(&self) -> Option<QueuedItem<InboundItem>> {
+        self.slot.queues.deliver.recv().await
+    }
+
+    pub async fn recv_control(&self) -> Option<QueuedItem<InboundItem>> {
+        self.slot.queues.control.recv().await
+    }
+
+    pub async fn recv_admin_and_sync(&self) -> Option<QueuedItem<InboundItem>> {
+        self.slot.queues.admin_and_sync.recv().await
+    }
+
+    pub async fn recv_artifact(&self) -> Option<QueuedItem<InboundItem>> {
+        self.slot.queues.artifact.recv().await
+    }
+
+    pub fn try_recv_deliver(&self) -> Option<QueuedItem<InboundItem>> {
+        self.slot.queues.deliver.try_recv()
+    }
+
+    pub fn try_recv_control(&self) -> Option<QueuedItem<InboundItem>> {
+        self.slot.queues.control.try_recv()
+    }
+
+    pub fn try_recv_admin_and_sync(&self) -> Option<QueuedItem<InboundItem>> {
+        self.slot.queues.admin_and_sync.try_recv()
+    }
+
+    pub fn try_recv_artifact(&self) -> Option<QueuedItem<InboundItem>> {
+        self.slot.queues.artifact.try_recv()
+    }
+
+    /// Publishes `InfoSnapshotV2` bytes to `node/<self>/info` across all reachable peers.
+    pub async fn put_info(&self, payload: Vec<u8>) -> Result<(), TransportError> {
+        let max = Purpose::Info.max_encoded_envelope_bytes();
+        if payload.len() > max {
+            return Err(TransportError::SizeLimit {
+                purpose: Purpose::Info,
+                actual: payload.len(),
+                max,
+            });
+        }
+        let key = KeyExprV2::info(self.bus.cluster_id, self.name.clone()).to_key_string();
+        let peer_id = TransportPeerId(format!("inmem:{}", self.name));
+        let targets: Vec<NodeName> = self
+            .bus
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .nodes
+            .iter()
+            .filter(|(n, s)| **n != self.name && !s.is_outbound_only)
+            .map(|(n, _)| n.clone())
+            .collect();
+        for target in targets {
+            if self.bus.is_partitioned(&self.name, &target) {
+                continue;
+            }
+            self.dispatch_packet(PendingPacket {
+                target,
+                raw_key: key.clone(),
+                sender_peer: peer_id.clone(),
+                payload: payload.clone(),
+                reply_tx: None,
+            })
+            .await;
+        }
+        Ok(())
+    }
+
+    /// Sends a unicast query scheduled via `OutboundScheduler` with strict size checks.
+    pub async fn get_unicast(
+        &self,
+        key: &KeyExprV2,
+        payload: Vec<u8>,
+        rpc_timeout: Duration,
+    ) -> Result<Vec<u8>, TransportError> {
+        if key.cluster_id != self.bus.cluster_id {
+            return Err(TransportError::InvalidKey("cluster_id mismatch"));
+        }
+        let dest = key
+            .destination_node()
+            .ok_or(TransportError::InvalidKey(
+                "wildcard key not allowed for unicast",
+            ))?
+            .clone();
+        let purpose = key.purpose();
+        let max = purpose.max_encoded_envelope_bytes();
+        if payload.len() > max {
+            return Err(TransportError::SizeLimit {
+                purpose,
+                actual: payload.len(),
+                max,
+            });
+        }
+        let raw_key = key.to_key_string();
+        let peer_id = TransportPeerId(format!("inmem:{}", self.name));
+        let bus = Arc::clone(&self.bus);
+        let me = self.name.clone();
+        let dest_ref = dest.clone();
+        self.scheduler
+            .execute(&dest_ref, None, Some(rpc_timeout), move || async move {
+                if bus.is_partitioned(&me, &dest) {
+                    return Err(TransportError::NoResponder);
+                }
+                let (reply_tx, reply_rx) = oneshot::channel();
+                let drop_reply = bus
+                    .state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .faults
+                    .actions
+                    .iter()
+                    .any(|a| matches!(a, FaultAction::DropReply { .. }) && a.matches(purpose));
+                let delivered = deliver_with_faults(
+                    &bus,
+                    PendingPacket {
+                        target: dest,
+                        raw_key,
+                        sender_peer: peer_id,
+                        payload,
+                        reply_tx: Some(reply_tx),
+                    },
+                    purpose,
+                )
+                .await;
+                delivered?;
+                let bytes = reply_rx.await.map_err(|_| TransportError::NoResponder)?;
+                if drop_reply {
+                    return Err(TransportError::NoResponder);
+                }
+                let max_rep = max_reply_bytes(purpose);
+                if bytes.len() > max_rep {
+                    return Err(TransportError::ReplySizeLimit {
+                        actual: bytes.len(),
+                        max: max_rep,
+                    });
+                }
+                Ok(bytes)
+            })
+            .await
+    }
+
+    /// Sends a wildcard `node/*/info` query and collects bounded replies within `rpc_timeout`.
+    pub async fn get_wildcard_info(
+        &self,
+        payload: Vec<u8>,
+        rpc_timeout: Duration,
+    ) -> Result<Vec<WildcardReply>, TransportError> {
+        let max = Purpose::Info.max_encoded_envelope_bytes();
+        if payload.len() > max {
+            return Err(TransportError::SizeLimit {
+                purpose: Purpose::Info,
+                actual: payload.len(),
+                max,
+            });
+        }
+        let targets: Vec<NodeName> = self
+            .bus
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .nodes
+            .iter()
+            .filter(|(n, s)| **n != self.name && !s.is_outbound_only)
+            .map(|(n, _)| n.clone())
+            .collect();
+        let mut rxs = Vec::with_capacity(targets.len());
+        let peer_id = TransportPeerId(format!("inmem:{}", self.name));
+        for target in targets {
+            if self.bus.is_partitioned(&self.name, &target) {
+                continue;
+            }
+            let key = KeyExprV2::info(self.bus.cluster_id, target.clone());
+            let raw_key = key.to_key_string();
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let delivered = deliver_with_faults(
+                &self.bus,
+                PendingPacket {
+                    target,
+                    raw_key: raw_key.clone(),
+                    sender_peer: peer_id.clone(),
+                    payload: payload.clone(),
+                    reply_tx: Some(reply_tx),
+                },
+                Purpose::Info,
+            )
+            .await;
+            if delivered.is_ok() {
+                rxs.push((key, raw_key, reply_rx));
+            }
+        }
+        let deadline = tokio::time::Instant::now() + rpc_timeout;
+        let max_rep = max_reply_bytes(Purpose::Info);
+        let mut replies = Vec::new();
+        for (key, raw_key, rx) in rxs {
+            if let Ok(Ok(bytes)) = tokio::time::timeout_at(deadline, rx).await
+                && bytes.len() <= max_rep
+            {
+                replies.push(WildcardReply {
+                    key,
+                    raw_key,
+                    payload: bytes,
+                });
+            }
+        }
+        Ok(replies)
+    }
+
+    async fn dispatch_packet(&self, pkt: PendingPacket) {
+        let Ok(key) = KeyExprV2::parse(&pkt.raw_key) else {
+            return;
+        };
+        let _ = deliver_with_faults(&self.bus, pkt, key.purpose()).await;
+    }
+}
+
+async fn deliver_with_faults(
+    bus: &Arc<InMemoryBus>,
+    mut pkt: PendingPacket,
+    purpose: Purpose,
+) -> Result<(), TransportError> {
+    let (actions, slot) = {
+        let state = bus.state.lock().unwrap_or_else(|e| e.into_inner());
+        let actions: Vec<FaultAction> = state
+            .faults
+            .actions
+            .iter()
+            .filter(|a| a.matches(purpose))
+            .cloned()
+            .collect();
+        let slot = state.nodes.get(&pkt.target).cloned();
+        (actions, slot)
+    };
+    let Some(slot) = slot else {
+        return Err(TransportError::NoResponder);
+    };
+    let mut copies = 1usize;
+    let mut delay = Duration::ZERO;
+    let mut reorder_batch: Option<usize> = None;
+    for action in actions {
+        match action {
+            FaultAction::Drop { .. } => return Err(TransportError::NoResponder),
+            FaultAction::Duplicate { copies: c, .. } => copies = copies.max(c.max(1)),
+            FaultAction::Delay { delay: d, .. } => delay = delay.max(d),
+            FaultAction::Reorder { batch_size, .. } => reorder_batch = Some(batch_size.max(2)),
+            FaultAction::SpoofKey { raw_key, .. } => pkt.raw_key = raw_key,
+            FaultAction::DropReply { .. } => {}
+        }
+    }
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+    if let Some(batch_size) = reorder_batch {
+        let flush = {
+            let mut state = bus.state.lock().unwrap_or_else(|e| e.into_inner());
+            let buf = state
+                .reorder_buffers
+                .entry((pkt.target.clone(), purpose))
+                .or_default();
+            buf.push(pkt);
+            if buf.len() >= batch_size {
+                let mut ready = std::mem::take(buf);
+                ready.reverse();
+                Some(ready)
+            } else {
+                None
+            }
+        };
+        if let Some(ready) = flush {
+            for item in ready {
+                let _ = deliver_one(&slot, bus.cluster_id, item);
+            }
+        }
+        return Ok(());
+    }
+    if copies > 1 {
+        for _ in 0..(copies - 1) {
+            let dup = PendingPacket {
+                target: pkt.target.clone(),
+                raw_key: pkt.raw_key.clone(),
+                sender_peer: pkt.sender_peer.clone(),
+                payload: pkt.payload.clone(),
+                reply_tx: None,
+            };
+            let _ = deliver_one(&slot, bus.cluster_id, dup);
+        }
+    }
+    deliver_one(&slot, bus.cluster_id, pkt)
+}
+
+fn deliver_one(
+    slot: &NodeSlot,
+    cluster_id: ClusterId,
+    pkt: PendingPacket,
+) -> Result<(), TransportError> {
+    match pkt.reply_tx {
+        Some(tx) => deliver_query(
+            slot,
+            cluster_id,
+            &pkt.raw_key,
+            pkt.sender_peer,
+            pkt.payload,
+            tx,
+        ),
+        None => deliver_publication(slot, cluster_id, &pkt.raw_key, pkt.sender_peer, pkt.payload),
+    }
+}

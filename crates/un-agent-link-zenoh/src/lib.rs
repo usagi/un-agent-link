@@ -1,0 +1,48 @@
+//! Official Zenoh wire binding for UN-AgentLink Protocol v2 (`docs/zenoh-transport.md`).
+//!
+//! By default this crate compiles with zero Zenoh dependency and provides:
+//! - Strict `ual/v2/c/<cluster_id_hex>/...` key expression builders and parsers
+//! - Four separated bounded inbound queues with byte budgets and mutual `admin_and_sync` reservations
+//! - Two-stage fairness limiters (pre-auth per-peer rate limit + post-auth per-sender concurrency/ACK limit)
+//! - Outbound per-destination concurrency scheduling and active-issuer rediscovery classification
+//! - `InMemoryBackend` for deterministic, socket-free fault-injection testing
+//!
+//! Enable feature `zenoh-transport` to build the real mTLS `ZenohTransport`.
+
+#![forbid(unsafe_code)]
+
+pub mod backend;
+pub mod error;
+pub mod keys;
+pub mod queue;
+pub mod scheduler;
+#[cfg(feature = "zenoh-transport")]
+pub mod zenoh_backend;
+
+pub use backend::{
+    ArtifactSendRoute, ConnectionMode, FaultAction, FaultPlan, InMemoryBus, InMemoryNode,
+    InboundItem, InboundPublication, InboundQuery, IpcProbeResult, ReloadBackoffState,
+    ReloadStrategy, ReplyHandle, TlsCredentials, TransportConfig, WildcardReply,
+    decide_artifact_transport,
+};
+pub use error::{RediscoveryReason, TransportError};
+pub use keys::{EndpointKind, KeyExprV2, V2_PREFIX, max_reply_bytes};
+pub use queue::{
+    AdminSyncQueueLimits, ByteBudgetPermit, Clock, DEFAULT_ADMIN_SYNC_BYTES,
+    DEFAULT_ADMIN_SYNC_CAP, DEFAULT_ADMIN_SYNC_RESERVED_RENEW_BYTES,
+    DEFAULT_ADMIN_SYNC_RESERVED_RENEW_CAP, DEFAULT_ADMIN_SYNC_RESERVED_SYNC_BYTES,
+    DEFAULT_ADMIN_SYNC_RESERVED_SYNC_CAP, DEFAULT_ARTIFACT_BYTES, DEFAULT_ARTIFACT_CAP,
+    DEFAULT_CONTROL_BYTES, DEFAULT_CONTROL_CAP, DEFAULT_DELIVER_BYTES, DEFAULT_DELIVER_CAP,
+    InFlightByteBudget, InboundMetricsSnapshot, InboundQueue, InboundQueueSet, InboundQueuesConfig,
+    ManualClock, PostAuthSenderConfig, PostAuthSenderLimiter, PreAuthPeerLimiter,
+    PreAuthRateLimitConfig, QueueKind, QueueLimits, QueueMetrics, QueuedItem,
+    SenderConcurrencyPermit, SystemClock, TransportPeerId,
+};
+pub use scheduler::{
+    DEFAULT_MAX_GLOBAL_IN_FLIGHT, DEFAULT_MAX_IN_FLIGHT_PER_DEST, OutboundMetrics,
+    OutboundScheduler, OutboundSchedulerConfig, classify_active_issuer_reply,
+};
+#[cfg(feature = "zenoh-transport")]
+pub use zenoh_backend::{
+    ZenohTransport, build_zenoh_config, reload_dual_session, reload_stop_then_rebind,
+};

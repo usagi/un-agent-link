@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/un-agent-link-protocol", "tools/packager"]
+members = ["crates/un-agent-link-protocol", "crates/un-agent-link-zenoh", "tools/packager"]
 default-members = ["."]
 resolver = "3"
 

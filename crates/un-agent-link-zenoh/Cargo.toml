@@ -1,0 +1,33 @@
+[package]
+name = "un-agent-link-zenoh"
+version = "2.0.0-alpha.1"
+edition = "2024"
+license = "MIT"
+description = "Official Zenoh transport binding for UN-AgentLink Protocol v2"
+repository = "https://github.com/usagi/un-agent-link"
+readme = "../../docs/zenoh-transport.md"
+keywords = ["ai", "agent", "protocol", "zenoh", "mtls"]
+categories = ["network-programming", "asynchronous"]
+
+[features]
+default = []
+zenoh-transport = ["dep:zenoh", "dep:base64", "dep:serde_json"]
+
+[dependencies]
+base64 = { version = "0.22", optional = true }
+serde_json = { version = "1", optional = true }
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+un-agent-link-protocol = { path = "../un-agent-link-protocol" }
+zenoh = { version = "1.10.2", default-features = false, features = ["transport_tls"], optional = true }
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+ed25519-dalek = { version = "3.0", default-features = false, features = ["fast", "zeroize"] }
+rcgen = { version = "0.14", features = ["x509-parser", "zeroize"] }
+time = "0.3"
+tokio = { version = "1", features = ["full", "test-util"] }
+x25519-dalek = { version = "3.0", default-features = false, features = ["precomputed-tables", "static_secrets", "zeroize"] }
+
+[lints.rust]
+unsafe_code = "forbid"

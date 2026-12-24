@@ -3731,6 +3731,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "un-agent-link-zenoh"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "rcgen",
+ "serde_json",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "un-agent-link-protocol",
+ "x25519-dalek",
+ "zenoh",
+ "zeroize",
+]
+
+[[package]]
 name = "unicode-general-category"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
