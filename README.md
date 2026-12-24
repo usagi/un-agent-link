@@ -10,6 +10,19 @@ One self-contained Rust binary provides network creation, zero-config Zenoh auto
 
 ![UN-AgentLink Live Mesh Monitor](docs/images/live-monitor-moon.png)
 
+## Download & Get Started
+
+Prebuilt binaries are available on [GitHub Releases (Latest)](https://github.com/usagi/un-agent-link/releases/latest):
+
+- **Windows x64**: `un-agent-link-<VER>-windows-x86_64.zip` (UNPM 2.0 managed package)
+- **Linux x64 (UNPM 2.0 managed)**: `un-agent-link-<VER>-linux-x86_64.tar.gz`
+- **Linux x64 (portable)**: `un-agent-link-<VER>-linux-x86_64-portable.tar.gz`
+- **Checksums**: `SHA256SUMS` (verify with `sha256sum -c SHA256SUMS`)
+
+Official prebuilt binaries target Windows x64 and Linux x64. macOS is source-build only (not hardware-verified).
+
+New users should start with the [Quick Start Manual](docs/manual.en.md). On desktop environments, launch the executable directly or run `un-agent-link --gui` to open the workspace.
+
 ```mermaid
 flowchart LR
     subgraph W["workstation (Linux / Admin)"]
@@ -36,7 +49,7 @@ flowchart LR
 - **Encrypted CA backup & retention**: Export/import the cluster CA key with passphrase encryption (PBKDF2-HMAC-SHA256 + AES-256-GCM). Old consultations and artifacts expire cleanly via `retention_days`.
 - **Event hooks without leaking payloads**: Configure `[hooks] on_incoming` in `config.toml` to notify external tools using only metadata (`UAL_EVENT`, `UAL_REQUEST_ID`, `UAL_FROM`, `UAL_TO`, `UAL_NODE`).
 
-## 5-Minute Quick Start
+## CLI Quick Start
 
 ### 1. Create a cluster on the first machine
 
@@ -47,7 +60,6 @@ un-agent-link service install
 
 Default profile paths:
 - Linux: `~/.local/share/un-agent-link`
-- macOS: `~/Library/Application Support/un-agent-link`
 - Windows: `%LOCALAPPDATA%\un-agent-link`
 
 ### 2. Join additional machines
@@ -113,6 +125,7 @@ UN-AgentLink uses a cluster-scoped Ed25519 CA with mutual TLS between peers, sig
 
 ## Documentation
 
+- [Quick Start Manual](docs/manual.en.md) — 3-step setup from download to AI app integration
 - [Network & Certificate Management](docs/network.md) — auto-discovery, invites, static peers, 90-day auto-renewal, CA backup, revocation
 - [Architecture & Protocol](docs/architecture.md) — SQLite persistence, retention, IPC signing, MCP tools, event hooks
 - [Operations & Troubleshooting](docs/operations.md) — `service`, `doctor`, `top`, GUI themes, custom agents
