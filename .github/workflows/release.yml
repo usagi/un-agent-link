@@ -28,14 +28,11 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Check third-party notices
-        if: matrix.mode == 'linux'
-        run: python3 scripts/notices.py --check
       - name: Prepare UNPM packager
-        if: matrix.mode == 'linux' || matrix.mode == 'windows'
         run: |
           rustup component add rust-docs
-          cargo build --locked -p ual-packager
+          cargo fetch --locked
+          cargo build --frozen -p ual-packager
           if [[ "${{ matrix.mode }}" == "windows" ]]; then
             python scripts/test_kit.py
             python scripts/test_release.py
@@ -43,8 +40,11 @@ jobs:
             python3 scripts/test_kit.py
             python3 scripts/test_release.py
           fi
+      - name: Check third-party notices
+        if: matrix.mode == 'linux'
+        run: python3 scripts/notices.py --check
       - name: Build release binary
-        run: cargo build --locked --release -p un-agent-link --bin un-agent-link --target ${{ matrix.target }}
+        run: cargo build --frozen --release -p un-agent-link --bin un-agent-link --target ${{ matrix.target }}
       - name: Verify binary version matches tag
         env:
           TARGET: ${{ matrix.target }}
@@ -90,8 +90,9 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          ARGS=(--generate-notes)
+          ARGS=(--verify-tag --generate-notes)
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             ARGS+=(--prerelease)
           fi
