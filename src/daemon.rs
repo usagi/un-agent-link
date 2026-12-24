@@ -332,20 +332,31 @@ pub async fn serve(
         None => Vec::new(),
     };
     #[cfg(windows)]
-    let (tray_shutdown_tx, tray_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    #[cfg(windows)]
-    let _tray = path.parent().and_then(|dir| {
-        #[cfg(feature = "zenoh")]
-        let node = match &config.zenoh {
-            Some(network::Endpoint::Cluster(c)) => Some(c.node.clone()),
-            _ => None,
-        };
-        #[cfg(not(feature = "zenoh"))]
-        let node: Option<String> = None;
-        node.and_then(|n| tray::start(dir.to_path_buf(), n, db.clone(), tray_shutdown_tx))
-    });
+    let (_tray, tray_shutdown_rx) = {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let tray = path.parent().and_then(|dir| {
+            #[cfg(feature = "zenoh")]
+            let node = match &config.zenoh {
+                Some(network::Endpoint::Cluster(c)) => Some(c.node.clone()),
+                _ => None,
+            };
+            #[cfg(not(feature = "zenoh"))]
+            let node: Option<String> = None;
+            node.and_then(|n| tray::start(dir.to_path_buf(), n, db.clone(), tx))
+        });
+        let rx = if tray.is_some() { Some(rx) } else { None };
+        (tray, rx)
+    };
     #[cfg(not(windows))]
-    let tray_shutdown_rx = std::future::pending::<Result<(), ()>>();
+    let tray_shutdown_rx: Option<tokio::sync::oneshot::Receiver<()>> = None;
+    let tray_shutdown = async move {
+        if let Some(rx) = tray_shutdown_rx
+            && rx.await.is_ok()
+        {
+            return;
+        }
+        std::future::pending::<()>().await;
+    };
 
     #[cfg(feature = "zenoh")]
     let network = network::run(path, config, network::open(pair).await?, db.clone());
@@ -385,7 +396,7 @@ pub async fn serve(
         res=notifications=>res,
         res=local=>res,
         _=keepalive=>Ok(()),
-        _=tray_shutdown_rx=>Ok(()),
+        _=tray_shutdown=>Ok(()),
         _=tokio::signal::ctrl_c()=>Ok(()),
     }
 }
