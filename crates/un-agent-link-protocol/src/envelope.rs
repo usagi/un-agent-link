@@ -1,21 +1,78 @@
-//! `HpkeInnerV2`, `SignedEnvelopeV2` (10-step verification pipeline), `SignedAckV2`,
-//! and bounded `ReplayCache` (§3.3, §5.3–§5.5).
+//! `HpkeInnerV2`, `SignedEnvelopeV2` (staged 10-step verification pipeline), `SignedAckV2`,
+//! and bounded `ReplayCache` with permit ownership (§3.3, §5.3–§5.5).
 
 use crate::cbor::{CborValue, ClosedMap, decode, encode_map_entries};
-use crate::cert::{VerifiedLeafCert, verify_leaf_cert};
-use crate::compression::{compress_single_frame, decompress_strict};
+use crate::cert::{VerifiedLeafCert, VerifiedRecipient, verify_leaf_cert};
+use crate::compression::{compress_single_frame_bounded, decompress_strict};
 use crate::crypto::{
     Ed25519Keypair, X25519Secret, ed25519_verify_strict, hpke_open_base, hpke_seal_base,
     random_bytes, sha256,
 };
+use crate::error::{PostAuthError, PreAuthError, ReceiveDecision, VerifiedEnvelopeMeta};
 use crate::identity::{ClusterId, NodeName};
-use crate::state::{IssuanceSet, RevocationSet};
+use crate::payloads::{
+    ArtifactV2, DeliverV2, InfoMessageV2, ProgressV2, RenewCommitV2, RenewRequestV2,
+    StateSyncMessageV2,
+};
+use crate::state::{DaemonTrustState, IssuanceSet, RevocationSet};
 use crate::{
     AckStatus, AckSubcode, CLOCK_SKEW_FORWARD_SECS, Compression, EXPIRY_GRACE_SECS, Encryption,
     MAX_ACK_DETAIL_BYTES, MAX_ENCODED_ACK_BYTES, PROTOCOL_MAGIC, PROTOCOL_MAJOR, PROTOCOL_MINOR,
     ProtocolError, Purpose, domains,
 };
 use std::collections::HashMap;
+
+/// Typed inner payload union mapped 1:1 with `Purpose`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PayloadV2 {
+    Info(Box<InfoMessageV2>),
+    Deliver(DeliverV2),
+    Progress(ProgressV2),
+    Artifact(ArtifactV2),
+    CaRenew(RenewRequestV2),
+    StateSync(Box<StateSyncMessageV2>),
+    CaRenewCommit(RenewCommitV2),
+}
+
+impl PayloadV2 {
+    pub const fn purpose(&self) -> Purpose {
+        match self {
+            Self::Info(_) => Purpose::Info,
+            Self::Deliver(_) => Purpose::Deliver,
+            Self::Progress(_) => Purpose::Progress,
+            Self::Artifact(_) => Purpose::Artifact,
+            Self::CaRenew(_) => Purpose::CaRenew,
+            Self::StateSync(_) => Purpose::StateSync,
+            Self::CaRenewCommit(_) => Purpose::CaRenewCommit,
+        }
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
+        match self {
+            Self::Info(m) => m.encode(),
+            Self::Deliver(d) => d.encode(),
+            Self::Progress(p) => p.encode(),
+            Self::Artifact(a) => a.encode(),
+            Self::CaRenew(r) => r.encode(),
+            Self::StateSync(s) => s.encode(),
+            Self::CaRenewCommit(c) => c.encode(),
+        }
+    }
+
+    pub fn decode(purpose: Purpose, bytes: &[u8]) -> Result<Self, ProtocolError> {
+        match purpose {
+            Purpose::Info => Ok(Self::Info(Box::new(InfoMessageV2::decode(bytes)?))),
+            Purpose::Deliver => Ok(Self::Deliver(DeliverV2::decode(bytes)?)),
+            Purpose::Progress => Ok(Self::Progress(ProgressV2::decode(bytes)?)),
+            Purpose::Artifact => Ok(Self::Artifact(ArtifactV2::decode(bytes)?)),
+            Purpose::CaRenew => Ok(Self::CaRenew(RenewRequestV2::decode(bytes)?)),
+            Purpose::StateSync => Ok(Self::StateSync(Box::new(StateSyncMessageV2::decode(
+                bytes,
+            )?))),
+            Purpose::CaRenewCommit => Ok(Self::CaRenewCommit(RenewCommitV2::decode(bytes)?)),
+        }
+    }
+}
 
 /// Closed map placed inside HPKE ciphertext so compression metadata stays hidden (§3.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,7 +95,7 @@ impl HpkeInnerV2 {
         let mut map = ClosedMap::from_value(decode(bytes, max_len)?)?;
         let compression = Compression::from_u64(map.require(1)?.as_uint()?)?;
         let uncompressed_len = map.require(2)?.as_uint()?;
-        let data = map.require(3)?.as_bytes()?.to_vec();
+        let data = map.require(3)?.into_bytes()?;
         map.finish()?;
         Ok(Self {
             compression,
@@ -122,33 +179,61 @@ fn envelope_signed_body(env: &SignedEnvelopeV2) -> Result<Vec<u8>, ProtocolError
     ])
 }
 
+/// Request context derived from `seal_envelope` for verifying the corresponding `SignedAckV2`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SentRequestContext {
+    pub purpose: Purpose,
+    pub cluster_id: ClusterId,
+    pub requester_node: NodeName,
+    pub responder_node: NodeName,
+    pub nonce: [u8; 16],
+    pub request_hash: [u8; 32],
+    pub sent_at: u64,
+}
+
+/// Output of `seal_envelope`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SealedEnvelope {
+    pub envelope: SignedEnvelopeV2,
+    pub encoded: Vec<u8>,
+    pub request_context: Option<SentRequestContext>,
+}
+
 /// Parameters for building and signing a `SignedEnvelopeV2`.
 pub struct SealEnvelopeParams<'a> {
-    pub purpose: Purpose,
     pub cluster_id: ClusterId,
     pub sender_node: &'a NodeName,
     pub sender_cert_der: &'a [u8],
     pub sender_key: &'a Ed25519Keypair,
-    pub target_node: Option<&'a NodeName>,
-    pub recipient_x25519_pub: Option<&'a [u8; 32]>,
+    /// Required for all unicast purposes (and mandatory for HPKE-encrypted purposes).
+    /// `None` broadcasts `"*"` (permitted only for `Purpose::Info`).
+    pub recipient: Option<&'a VerifiedRecipient>,
     pub allow_artifact_compression: bool,
     pub issued_at: u64,
     pub ttl_secs: u64,
     pub nonce: Option<[u8; 16]>,
-    pub inner_cbor: &'a [u8],
+    pub payload: &'a PayloadV2,
 }
 
-/// Build, optionally compress, HPKE-encrypt (when required by `Purpose`), and sign a `SignedEnvelopeV2`.
-pub fn seal_envelope(
-    p: SealEnvelopeParams<'_>,
-) -> Result<(SignedEnvelopeV2, Vec<u8>), ProtocolError> {
-    if p.target_node.is_none() && !p.purpose.broadcast_allowed() {
+/// Build, validate, optionally compress, HPKE-encrypt (when required), and sign a `SignedEnvelopeV2`.
+pub fn seal_envelope(p: SealEnvelopeParams<'_>) -> Result<SealedEnvelope, ProtocolError> {
+    let purpose = p.payload.purpose();
+    let target_node = p.recipient.map(VerifiedRecipient::node_name);
+    if target_node.is_none() && !purpose.broadcast_allowed() {
         return Err(ProtocolError::TargetMismatch);
     }
-    if p.ttl_secs == 0 || p.ttl_secs > p.purpose.max_ttl_secs() {
+    if p.ttl_secs == 0 || p.ttl_secs > purpose.max_ttl_secs() {
         return Err(ProtocolError::Timestamp("ttl out of bounds for purpose"));
     }
-    if p.inner_cbor.len() > p.purpose.max_decoded_payload_bytes() {
+    let expires_at = p
+        .issued_at
+        .checked_add(p.ttl_secs)
+        .ok_or(ProtocolError::Timestamp("expires_at overflow"))?;
+    if let PayloadV2::Deliver(d) = p.payload {
+        d.validate_with_envelope(p.issued_at)?;
+    }
+    let inner_cbor = p.payload.encode()?;
+    if inner_cbor.len() > purpose.max_decoded_payload_bytes() {
         return Err(ProtocolError::SizeLimit(
             "inner payload exceeds purpose limit",
         ));
@@ -157,30 +242,24 @@ pub fn seal_envelope(
         Some(n) => n,
         None => random_bytes::<16>()?,
     };
-    let expires_at = p.issued_at.saturating_add(p.ttl_secs);
 
     let (compression, uncompressed_len, encryption, hpke_enc, recipient_key_id, payload_bytes) =
-        if p.purpose.hpke_required() {
-            let target = p.target_node.ok_or(ProtocolError::TargetMismatch)?;
-            let rpk = p
-                .recipient_x25519_pub
-                .ok_or(ProtocolError::Hpke("recipient x25519 key required"))?;
-            let (inner_comp, inner_data) = if p.purpose == Purpose::Artifact
+        if purpose.hpke_required() {
+            let recipient = p.recipient.ok_or(ProtocolError::TargetMismatch)?;
+            let rpk = recipient.enc_x25519_pub();
+            let (inner_comp, inner_data) = if purpose == Purpose::Artifact
                 && p.allow_artifact_compression
-                && p.inner_cbor.len() > 1024
+                && inner_cbor.len() > 1024
+                && let Some(c) =
+                    compress_single_frame_bounded(&inner_cbor, purpose.max_decoded_payload_bytes())
             {
-                let c = compress_single_frame(p.inner_cbor);
-                if c.len() < p.inner_cbor.len() {
-                    (Compression::Zstd, c)
-                } else {
-                    (Compression::None, p.inner_cbor.to_vec())
-                }
+                (Compression::Zstd, c)
             } else {
-                (Compression::None, p.inner_cbor.to_vec())
+                (Compression::None, inner_cbor.clone())
             };
             let hpke_inner = HpkeInnerV2 {
                 compression: inner_comp,
-                uncompressed_len: p.inner_cbor.len() as u64,
+                uncompressed_len: inner_cbor.len() as u64,
                 data: inner_data,
             }
             .encode()?;
@@ -188,9 +267,9 @@ pub fn seal_envelope(
             let info = hpke_info(p.cluster_id);
             let aad = hpke_aad(
                 p.cluster_id,
-                p.purpose,
+                purpose,
                 p.sender_node,
-                target,
+                recipient.node_name(),
                 &nonce,
                 &key_id,
             )?;
@@ -204,19 +283,18 @@ pub fn seal_envelope(
                 ct,
             )
         } else {
-            let (comp, data) = if p.purpose.compression_allowed() && p.inner_cbor.len() > 1024 {
-                let c = compress_single_frame(p.inner_cbor);
-                if c.len() < p.inner_cbor.len() {
-                    (Compression::Zstd, c)
-                } else {
-                    (Compression::None, p.inner_cbor.to_vec())
-                }
+            let (comp, data) = if purpose.compression_allowed()
+                && inner_cbor.len() > 1024
+                && let Some(c) =
+                    compress_single_frame_bounded(&inner_cbor, purpose.max_decoded_payload_bytes())
+            {
+                (Compression::Zstd, c)
             } else {
-                (Compression::None, p.inner_cbor.to_vec())
+                (Compression::None, inner_cbor.clone())
             };
             (
                 comp,
-                p.inner_cbor.len() as u64,
+                inner_cbor.len() as u64,
                 Encryption::None,
                 Vec::new(),
                 Vec::new(),
@@ -226,10 +304,10 @@ pub fn seal_envelope(
 
     let mut env = SignedEnvelopeV2 {
         version_minor: PROTOCOL_MINOR,
-        purpose: p.purpose,
+        purpose,
         cluster_id: p.cluster_id,
         sender_node: p.sender_node.clone(),
-        target_node: p.target_node.cloned(),
+        target_node: target_node.cloned(),
         sender_cert_der: p.sender_cert_der.to_vec(),
         nonce,
         issued_at: p.issued_at,
@@ -249,12 +327,30 @@ pub fn seal_envelope(
     env.signature = p.sender_key.sign(&sig_input);
 
     let encoded = env.encode()?;
-    if encoded.len() > p.purpose.max_encoded_envelope_bytes() {
+    if encoded.len() > purpose.max_encoded_envelope_bytes() {
         return Err(ProtocolError::SizeLimit(
             "encoded envelope exceeds purpose cap",
         ));
     }
-    Ok((env, encoded))
+    let request_context = if purpose.ack_allowed() {
+        target_node.map(|responder| SentRequestContext {
+            purpose,
+            cluster_id: p.cluster_id,
+            requester_node: p.sender_node.clone(),
+            responder_node: responder.clone(),
+            nonce,
+            request_hash: sha256(&encoded),
+            sent_at: p.issued_at,
+        })
+    } else {
+        None
+    };
+
+    Ok(SealedEnvelope {
+        envelope: env,
+        encoded,
+        request_context,
+    })
 }
 
 impl SignedEnvelopeV2 {
@@ -292,7 +388,7 @@ impl SignedEnvelopeV2 {
         }
         let mut map =
             ClosedMap::from_value(decode(raw, expected_purpose.max_encoded_envelope_bytes())?)?;
-        let magic = map.require(1)?.as_bytes()?.to_vec();
+        let magic = map.require(1)?.into_bytes()?;
         let major = map.require(2)?.as_uint()?;
         if magic != PROTOCOL_MAGIC || major != PROTOCOL_MAJOR {
             return Err(ProtocolError::UnsupportedVersion);
@@ -301,20 +397,20 @@ impl SignedEnvelopeV2 {
         let purpose = Purpose::from_u64(map.require(4)?.as_uint()?)?;
         let cid: [u8; 16] = map
             .require(5)?
-            .as_bytes()?
+            .into_bytes()?
             .try_into()
             .map_err(|_| ProtocolError::InvalidPayload("bad cluster_id"))?;
         let sender_node = NodeName::parse(map.require(6)?.as_text()?)?;
-        let target_raw = map.require(7)?.as_text()?.to_owned();
+        let target_raw = map.require(7)?.into_text()?;
         let target_node = if target_raw == "*" {
             None
         } else {
             Some(NodeName::parse(&target_raw)?)
         };
-        let sender_cert_der = map.require(8)?.as_bytes()?.to_vec();
+        let sender_cert_der = map.require(8)?.into_bytes()?;
         let nonce: [u8; 16] = map
             .require(9)?
-            .as_bytes()?
+            .into_bytes()?
             .try_into()
             .map_err(|_| ProtocolError::InvalidPayload("bad nonce"))?;
         let issued_at = map.require(10)?.as_uint()?;
@@ -322,12 +418,12 @@ impl SignedEnvelopeV2 {
         let compression = Compression::from_u64(map.require(12)?.as_uint()?)?;
         let uncompressed_len = map.require(13)?.as_uint()?;
         let encryption = Encryption::from_u64(map.require(14)?.as_uint()?)?;
-        let hpke_enc = map.require(15)?.as_bytes()?.to_vec();
-        let recipient_key_id = map.require(16)?.as_bytes()?.to_vec();
-        let payload_bytes = map.require(17)?.as_bytes()?.to_vec();
+        let hpke_enc = map.require(15)?.into_bytes()?;
+        let recipient_key_id = map.require(16)?.into_bytes()?;
+        let payload_bytes = map.require(17)?.into_bytes()?;
         let signature: [u8; 64] = map
             .require(18)?
-            .as_bytes()?
+            .into_bytes()?
             .try_into()
             .map_err(|_| ProtocolError::InvalidSignature)?;
         map.finish()?;
@@ -359,109 +455,166 @@ pub struct RecipientHpkeKeys<'a> {
     pub previous: Option<(&'a X25519Secret, u64)>,
 }
 
-/// Verified and opened envelope returned by `verify_and_open_envelope`.
+/// Context required for pre-auth verification (Steps 0–7).
+pub struct VerifyEnvelopeContext<'a> {
+    pub expected_purpose: Purpose,
+    pub expected_cluster: ClusterId,
+    pub local_node: &'a NodeName,
+    pub ca_cert_der: &'a [u8],
+    pub revocations: &'a RevocationSet,
+    pub issuances: &'a IssuanceSet,
+    pub trust_state: DaemonTrustState,
+    pub now_unix: u64,
+}
+
+/// Envelope authenticated through Steps 0–7. Must pass `ReplayCache::begin_verified` before opening.
+#[derive(Debug)]
+pub struct VerifiedEnvelope {
+    envelope: SignedEnvelopeV2,
+    sender_cert: VerifiedLeafCert,
+    request_hash: [u8; 32],
+    clock_skew_warning: bool,
+}
+
+impl VerifiedEnvelope {
+    pub fn envelope(&self) -> &SignedEnvelopeV2 {
+        &self.envelope
+    }
+
+    pub fn sender_cert(&self) -> &VerifiedLeafCert {
+        &self.sender_cert
+    }
+
+    pub fn request_hash(&self) -> [u8; 32] {
+        self.request_hash
+    }
+
+    pub fn clock_skew_warning(&self) -> bool {
+        self.clock_skew_warning
+    }
+
+    pub fn meta(&self) -> VerifiedEnvelopeMeta {
+        VerifiedEnvelopeMeta {
+            purpose: self.envelope.purpose,
+            cluster_id: self.envelope.cluster_id,
+            sender_node: self.envelope.sender_node.clone(),
+            nonce: self.envelope.nonce,
+            request_hash: self.request_hash,
+            issued_at: self.envelope.issued_at,
+        }
+    }
+}
+
+/// Fully verified, decrypted, decompressed, and typed payload (Steps 0–10 complete).
 #[derive(Debug, Clone)]
 pub struct OpenedEnvelope {
     pub envelope: SignedEnvelopeV2,
     pub sender_cert: VerifiedLeafCert,
     pub request_hash: [u8; 32],
     pub inner_cbor: Vec<u8>,
+    pub payload: PayloadV2,
     pub clock_skew_warning: bool,
 }
 
-/// Execute the mandatory 10-step verification pipeline (§5.4).
-#[allow(clippy::too_many_arguments)]
-pub fn verify_and_open_envelope(
+/// Stage 1 (Steps 0–7): authenticate envelope sender before replay tracking or decryption.
+pub fn verify_envelope(
     raw: &[u8],
-    expected_purpose: Purpose,
-    expected_cluster: ClusterId,
-    local_node: &NodeName,
-    ca_cert_der: &[u8],
-    revocations: &RevocationSet,
-    issuances: &IssuanceSet,
-    hpke_keys: Option<&RecipientHpkeKeys<'_>>,
-    now_unix: u64,
-) -> Result<OpenedEnvelope, ProtocolError> {
+    ctx: &VerifyEnvelopeContext<'_>,
+) -> Result<VerifiedEnvelope, PreAuthError> {
+    // Step 0: trust state gate.
+    if !ctx.trust_state.allows_inbound(ctx.expected_purpose) {
+        return Err(PreAuthError(ProtocolError::TrustStateDenied(
+            "inbound purpose disallowed in current trust state",
+        )));
+    }
+
     // Steps 1–2: size check + strict closed CBOR decode.
-    let env = SignedEnvelopeV2::decode_closed(raw, expected_purpose)?;
+    let env = SignedEnvelopeV2::decode_closed(raw, ctx.expected_purpose)?;
 
     // Step 3: header, purpose, encryption, cluster, target checks.
-    if env.purpose != expected_purpose {
-        return Err(ProtocolError::PurposeMismatch {
-            expected: expected_purpose.code(),
+    if env.purpose != ctx.expected_purpose {
+        return Err(PreAuthError(ProtocolError::PurposeMismatch {
+            expected: ctx.expected_purpose.code(),
             actual: env.purpose.code(),
-        });
+        }));
     }
-    if env.cluster_id != expected_cluster {
-        return Err(ProtocolError::ClusterMismatch);
+    if env.cluster_id != ctx.expected_cluster {
+        return Err(PreAuthError(ProtocolError::ClusterMismatch));
     }
     match &env.target_node {
-        Some(t) if t == local_node => {}
-        None if expected_purpose.broadcast_allowed() => {}
-        _ => return Err(ProtocolError::TargetMismatch),
+        Some(t) if t == ctx.local_node => {}
+        None if ctx.expected_purpose.broadcast_allowed() => {}
+        _ => return Err(PreAuthError(ProtocolError::TargetMismatch)),
     }
-    let expect_enc = if expected_purpose.hpke_required() {
+    let expect_enc = if ctx.expected_purpose.hpke_required() {
         Encryption::HpkeX25519Aes256Gcm
     } else {
         Encryption::None
     };
     if env.encryption != expect_enc {
-        return Err(ProtocolError::InvalidPayload(
+        return Err(PreAuthError(ProtocolError::InvalidPayload(
             "encryption mode mismatch for purpose",
-        ));
+        )));
     }
     if env.encryption == Encryption::HpkeX25519Aes256Gcm {
         if env.hpke_enc.len() != 32 || env.recipient_key_id.len() != 32 {
-            return Err(ProtocolError::InvalidPayload("invalid hpke field length"));
+            return Err(PreAuthError(ProtocolError::InvalidPayload(
+                "invalid hpke field length",
+            )));
         }
         if env.compression != Compression::None || env.uncompressed_len != 0 {
-            return Err(ProtocolError::InvalidPayload(
+            return Err(PreAuthError(ProtocolError::InvalidPayload(
                 "outer compression fields must be 0 when encrypted",
-            ));
+            )));
         }
     } else if !env.hpke_enc.is_empty() || !env.recipient_key_id.is_empty() {
-        return Err(ProtocolError::InvalidPayload(
+        return Err(PreAuthError(ProtocolError::InvalidPayload(
             "hpke fields must be empty when unencrypted",
-        ));
+        )));
     }
 
     // Step 4: timestamp and TTL bounds.
     if env.expires_at <= env.issued_at
-        || env.expires_at - env.issued_at > expected_purpose.max_ttl_secs()
+        || env.expires_at - env.issued_at > ctx.expected_purpose.max_ttl_secs()
     {
-        return Err(ProtocolError::Timestamp("envelope ttl invalid"));
+        return Err(PreAuthError(ProtocolError::Timestamp(
+            "envelope ttl invalid",
+        )));
     }
-    if env.issued_at > now_unix.saturating_add(CLOCK_SKEW_FORWARD_SECS) {
-        return Err(ProtocolError::Timestamp("issued_at too far in future"));
+    if env.issued_at > ctx.now_unix.saturating_add(CLOCK_SKEW_FORWARD_SECS) {
+        return Err(PreAuthError(ProtocolError::Timestamp(
+            "issued_at too far in future",
+        )));
     }
-    if env.expires_at < now_unix.saturating_sub(EXPIRY_GRACE_SECS) {
-        return Err(ProtocolError::Timestamp("envelope expired"));
+    if env.expires_at < ctx.now_unix.saturating_sub(EXPIRY_GRACE_SECS) {
+        return Err(PreAuthError(ProtocolError::Timestamp("envelope expired")));
     }
-    let clock_skew_warning = env.issued_at.abs_diff(now_unix) > 60;
+    let clock_skew_warning = env.issued_at.abs_diff(ctx.now_unix) > 60;
 
     // Step 5: leaf certificate validation.
     let sender_cert = verify_leaf_cert(
-        ca_cert_der,
+        ctx.ca_cert_der,
         &env.sender_cert_der,
         &env.sender_node,
-        now_unix,
+        ctx.now_unix,
     )?;
 
-    // Step 6: side-effect-free revocation & conflict check.
-    if revocations.is_revoked(
+    // Step 6: side-effect-free revocation & lineage-aware conflict check.
+    if ctx.revocations.is_revoked(
         &sender_cert.node_name,
         &sender_cert.ed25519_pubkey_sha256,
         sender_cert.serial,
-        now_unix,
     ) {
-        return Err(ProtocolError::Revoked);
+        return Err(PreAuthError(ProtocolError::Revoked));
     }
     if matches!(
-        expected_purpose,
+        ctx.expected_purpose,
         Purpose::Deliver | Purpose::Progress | Purpose::Artifact | Purpose::CaRenew
-    ) && issuances.is_conflicted(&sender_cert.node_name)
+    ) && ctx
+        .issuances
+        .is_conflicted_with_leaf(&sender_cert, ctx.revocations, ctx.now_unix)
     {
-        return Err(ProtocolError::NodeConflicted);
+        return Err(PreAuthError(ProtocolError::NodeConflicted));
     }
 
     // Step 7: strict Ed25519 signature check over keys 1..17.
@@ -471,21 +624,55 @@ pub fn verify_and_open_envelope(
     sig_input.extend_from_slice(&body);
     ed25519_verify_strict(&sender_cert.ed25519_pub, &sig_input, &env.signature)?;
 
-    let request_hash = sha256(raw);
+    Ok(VerifiedEnvelope {
+        envelope: env,
+        sender_cert,
+        request_hash: sha256(raw),
+        clock_skew_warning,
+    })
+}
 
-    // Step 9–10 (caller runs Step 8 ReplayCache between 7 and 9 or right after): HPKE open + decompress.
+/// Stage 3 (Steps 9–10): decrypt, decompress, and strictly decode payload after Step 8 replay reservation.
+pub fn open_verified(
+    verified: VerifiedEnvelope,
+    permit: &ReplayPermit,
+    hpke_keys: Option<&RecipientHpkeKeys<'_>>,
+    now_unix: u64,
+) -> Result<OpenedEnvelope, Box<PostAuthError>> {
+    let meta = verified.meta();
+    if !permit.matches(&verified) {
+        return Err(Box::new(PostAuthError::new(
+            meta,
+            ProtocolError::ReplayMismatch,
+        )));
+    }
+    let env = &verified.envelope;
+    let expected_purpose = env.purpose;
     let inner_cbor = if env.encryption == Encryption::HpkeX25519Aes256Gcm {
-        let keys = hpke_keys.ok_or(ProtocolError::Hpke("missing recipient hpke keys"))?;
-        let key_id: [u8; 32] = env
-            .recipient_key_id
-            .as_slice()
-            .try_into()
-            .map_err(|_| ProtocolError::Hpke("invalid recipient_key_id"))?;
-        let enc: [u8; 32] = env
-            .hpke_enc
-            .as_slice()
-            .try_into()
-            .map_err(|_| ProtocolError::Hpke("invalid hpke_enc"))?;
+        let Some(keys) = hpke_keys else {
+            return Err(Box::new(PostAuthError::new(
+                meta,
+                ProtocolError::Hpke("missing recipient hpke keys"),
+            )));
+        };
+        let key_id: [u8; 32] = match env.recipient_key_id.as_slice().try_into() {
+            Ok(v) => v,
+            Err(_) => {
+                return Err(Box::new(PostAuthError::new(
+                    meta,
+                    ProtocolError::Hpke("invalid recipient_key_id"),
+                )));
+            }
+        };
+        let enc: [u8; 32] = match env.hpke_enc.as_slice().try_into() {
+            Ok(v) => v,
+            Err(_) => {
+                return Err(Box::new(PostAuthError::new(
+                    meta,
+                    ProtocolError::Hpke("invalid hpke_enc"),
+                )));
+            }
+        };
         let active_id = sha256(&keys.active.public_bytes());
         let selected_sk = if key_id == active_id {
             keys.active
@@ -495,63 +682,154 @@ pub fn verify_and_open_envelope(
         {
             prev
         } else {
-            return Err(ProtocolError::StaleRecipientKey);
+            return Err(Box::new(PostAuthError::new(
+                meta,
+                ProtocolError::StaleRecipientKey,
+            )));
         };
-        let target = env
-            .target_node
-            .as_ref()
-            .ok_or(ProtocolError::TargetMismatch)?;
+        let Some(target) = env.target_node.as_ref() else {
+            return Err(Box::new(PostAuthError::new(
+                meta,
+                ProtocolError::TargetMismatch,
+            )));
+        };
         let info = hpke_info(env.cluster_id);
-        let aad = hpke_aad(
+        let aad = match hpke_aad(
             env.cluster_id,
             env.purpose,
             &env.sender_node,
             target,
             &env.nonce,
             &key_id,
-        )?;
-        let inner_raw = hpke_open_base(selected_sk, &enc, &info, &aad, &env.payload_bytes)?;
-        let hpke_inner = HpkeInnerV2::decode(
+        ) {
+            Ok(v) => v,
+            Err(e) => return Err(Box::new(PostAuthError::new(meta, e))),
+        };
+        let inner_raw = match hpke_open_base(selected_sk, &enc, &info, &aad, &env.payload_bytes) {
+            Ok(v) => v,
+            Err(e) => return Err(Box::new(PostAuthError::new(meta, e))),
+        };
+        let hpke_inner = match HpkeInnerV2::decode(
             &inner_raw,
             expected_purpose.max_decoded_payload_bytes() + 64,
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(e) => return Err(Box::new(PostAuthError::new(meta, e))),
+        };
         if !expected_purpose.compression_allowed() && hpke_inner.compression != Compression::None {
-            return Err(ProtocolError::Compression(
-                "compression forbidden for purpose",
-            ));
+            return Err(Box::new(PostAuthError::new(
+                meta,
+                ProtocolError::Compression("compression forbidden for purpose"),
+            )));
         }
-        decode_maybe_compressed(
+        match decode_maybe_compressed(
             hpke_inner.compression,
-            &hpke_inner.data,
+            hpke_inner.data,
             hpke_inner.uncompressed_len,
             expected_purpose.max_decoded_payload_bytes(),
-        )?
+        ) {
+            Ok(v) => v,
+            Err(e) => return Err(Box::new(PostAuthError::new(meta, e))),
+        }
     } else {
         if !expected_purpose.compression_allowed() && env.compression != Compression::None {
-            return Err(ProtocolError::Compression(
-                "compression forbidden for purpose",
-            ));
+            return Err(Box::new(PostAuthError::new(
+                meta,
+                ProtocolError::Compression("compression forbidden for purpose"),
+            )));
         }
-        decode_maybe_compressed(
+        match decode_maybe_compressed(
             env.compression,
-            &env.payload_bytes,
+            env.payload_bytes.clone(),
             env.uncompressed_len,
             expected_purpose.max_decoded_payload_bytes(),
-        )?
+        ) {
+            Ok(v) => v,
+            Err(e) => return Err(Box::new(PostAuthError::new(meta, e))),
+        }
     };
 
+    let payload = match PayloadV2::decode(expected_purpose, &inner_cbor) {
+        Ok(p) => p,
+        Err(e) => {
+            return Err(Box::new(PostAuthError::new(
+                meta,
+                match e {
+                    ProtocolError::InvalidPayload(msg) => ProtocolError::InvalidInnerPayload(msg),
+                    other => other,
+                },
+            )));
+        }
+    };
+    if let PayloadV2::Deliver(d) = &payload
+        && let Err(e) = d.validate_with_envelope(env.issued_at)
+    {
+        return Err(Box::new(PostAuthError::new(meta, e)));
+    }
+
     Ok(OpenedEnvelope {
-        envelope: env,
-        sender_cert,
-        request_hash,
+        envelope: verified.envelope,
+        sender_cert: verified.sender_cert,
+        request_hash: verified.request_hash,
         inner_cbor,
-        clock_skew_warning,
+        payload,
+        clock_skew_warning: verified.clock_skew_warning,
     })
+}
+
+/// Convenience wrapper executing all 10 verification steps in exact normative order.
+pub fn receive_envelope(
+    raw: &[u8],
+    ctx: &VerifyEnvelopeContext<'_>,
+    replay_cache: &mut ReplayCache,
+    hpke_keys: Option<&RecipientHpkeKeys<'_>>,
+) -> ReceiveDecision {
+    let verified = match verify_envelope(raw, ctx) {
+        Ok(v) => v,
+        Err(e) => return ReceiveDecision::Drop(e),
+    };
+    let meta = verified.meta();
+    let permit = match replay_cache.begin_verified(&verified, ctx.now_unix) {
+        Ok(ReplayDecision::Proceed(p)) => p,
+        Ok(ReplayDecision::Duplicate(outcome)) => return ReceiveDecision::Cached(meta, outcome),
+        Err(e) if e.error == ProtocolError::ReplayInFlight => {
+            return ReceiveDecision::InFlight(meta);
+        }
+        Err(e) => return ReceiveDecision::Reject(*e),
+    };
+    match open_verified(verified, &permit, hpke_keys, ctx.now_unix) {
+        Ok(opened) => {
+            replay_cache.finish(
+                permit,
+                CachedOutcome {
+                    status: AckStatus::Ok,
+                    subcode: AckSubcode::None,
+                    detail_cbor: Vec::new(),
+                },
+            );
+            ReceiveDecision::Accepted(Box::new(opened))
+        }
+        Err(e) => {
+            if let Some((status, subcode)) = e.suggested_ack {
+                replay_cache.finish(
+                    permit,
+                    CachedOutcome {
+                        status,
+                        subcode,
+                        detail_cbor: Vec::new(),
+                    },
+                );
+            } else {
+                replay_cache.cancel(permit);
+            }
+            ReceiveDecision::Reject(*e)
+        }
+    }
 }
 
 fn decode_maybe_compressed(
     compression: Compression,
-    data: &[u8],
+    data: Vec<u8>,
     uncompressed_len: u64,
     max_decoded_size: usize,
 ) -> Result<Vec<u8>, ProtocolError> {
@@ -567,15 +845,17 @@ fn decode_maybe_compressed(
             if data.len() != expected {
                 return Err(ProtocolError::Compression("uncompressed length mismatch"));
             }
-            Ok(data.to_vec())
+            Ok(data)
         }
-        Compression::Zstd => decompress_strict(data, expected, max_decoded_size),
+        Compression::Zstd => decompress_strict(&data, expected, max_decoded_size),
     }
 }
 
 /// Signed response acknowledgement (`SignedAckV2`, closed map `1..15`, §5.5).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedAckV2 {
+    /// Received minor version preserved for canonical signature verification (§3.2).
+    pub version_minor: u64,
     pub purpose: Purpose,
     pub cluster_id: ClusterId,
     pub responder_node: NodeName,
@@ -604,7 +884,7 @@ fn ack_signed_body(ack: &SignedAckV2) -> Result<Vec<u8>, ProtocolError> {
     encode_map_entries(vec![
         (1, CborValue::Bytes(PROTOCOL_MAGIC.to_vec())),
         (2, CborValue::Uint(PROTOCOL_MAJOR)),
-        (3, CborValue::Uint(PROTOCOL_MINOR)),
+        (3, CborValue::Uint(ack.version_minor)),
         (4, CborValue::Uint(ack.purpose.code())),
         (5, CborValue::Bytes(ack.cluster_id.0.to_vec())),
         (6, CborValue::Text(ack.responder_node.as_str().to_owned())),
@@ -619,30 +899,27 @@ fn ack_signed_body(ack: &SignedAckV2) -> Result<Vec<u8>, ProtocolError> {
     ])
 }
 
-/// Sign a `SignedAckV2` bound to `requester_node`, `request_nonce`, and `request_hash`.
+/// Sign a `SignedAckV2` bound to `meta` (`requester_node`, `request_nonce`, `request_hash`).
 #[allow(clippy::too_many_arguments)]
 pub fn sign_ack(
-    purpose: Purpose,
-    cluster_id: ClusterId,
+    meta: &VerifiedEnvelopeMeta,
     responder_node: &NodeName,
     responder_cert_der: &[u8],
     responder_key: &Ed25519Keypair,
-    requester_node: &NodeName,
-    request_nonce: [u8; 16],
-    request_hash: [u8; 32],
     status: AckStatus,
     subcode: AckSubcode,
     issued_at: u64,
     detail_cbor: Vec<u8>,
 ) -> Result<(SignedAckV2, Vec<u8>), ProtocolError> {
     let mut ack = SignedAckV2 {
-        purpose,
-        cluster_id,
+        version_minor: PROTOCOL_MINOR,
+        purpose: meta.purpose,
+        cluster_id: meta.cluster_id,
         responder_node: responder_node.clone(),
-        requester_node: requester_node.clone(),
+        requester_node: meta.sender_node.clone(),
         responder_cert_der: responder_cert_der.to_vec(),
-        request_nonce,
-        request_hash,
+        request_nonce: meta.nonce,
+        request_hash: meta.request_hash,
         status,
         subcode,
         issued_at,
@@ -666,7 +943,7 @@ impl SignedAckV2 {
         encode_map_entries(vec![
             (1, CborValue::Bytes(PROTOCOL_MAGIC.to_vec())),
             (2, CborValue::Uint(PROTOCOL_MAJOR)),
-            (3, CborValue::Uint(PROTOCOL_MINOR)),
+            (3, CborValue::Uint(self.version_minor)),
             (4, CborValue::Uint(self.purpose.code())),
             (5, CborValue::Bytes(self.cluster_id.0.to_vec())),
             (6, CborValue::Text(self.responder_node.as_str().to_owned())),
@@ -687,41 +964,41 @@ impl SignedAckV2 {
             return Err(ProtocolError::SizeLimit("raw ack exceeds 20480 bytes"));
         }
         let mut map = ClosedMap::from_value(decode(raw, MAX_ENCODED_ACK_BYTES)?)?;
-        let magic = map.require(1)?.as_bytes()?.to_vec();
+        let magic = map.require(1)?.into_bytes()?;
         let major = map.require(2)?.as_uint()?;
         if magic != PROTOCOL_MAGIC || major != PROTOCOL_MAJOR {
             return Err(ProtocolError::UnsupportedVersion);
         }
-        let _minor = map.require(3)?.as_uint()?;
+        let version_minor = map.require(3)?.as_uint()?;
         let purpose = Purpose::from_u64(map.require(4)?.as_uint()?)?;
         if !purpose.ack_allowed() {
             return Err(ProtocolError::InvalidPayload("invalid ack purpose"));
         }
         let cid: [u8; 16] = map
             .require(5)?
-            .as_bytes()?
+            .into_bytes()?
             .try_into()
             .map_err(|_| ProtocolError::InvalidPayload("bad cluster_id"))?;
         let responder_node = NodeName::parse(map.require(6)?.as_text()?)?;
         let requester_node = NodeName::parse(map.require(7)?.as_text()?)?;
-        let responder_cert_der = map.require(8)?.as_bytes()?.to_vec();
+        let responder_cert_der = map.require(8)?.into_bytes()?;
         let request_nonce: [u8; 16] = map
             .require(9)?
-            .as_bytes()?
+            .into_bytes()?
             .try_into()
             .map_err(|_| ProtocolError::InvalidPayload("bad request_nonce"))?;
         let request_hash: [u8; 32] = map
             .require(10)?
-            .as_bytes()?
+            .into_bytes()?
             .try_into()
             .map_err(|_| ProtocolError::InvalidPayload("bad request_hash"))?;
         let status = AckStatus::from_u64(map.require(11)?.as_uint()?)?;
         let subcode = AckSubcode::from_u64(map.require(12)?.as_uint()?)?;
         let issued_at = map.require(13)?.as_uint()?;
-        let detail_cbor = map.require(14)?.as_bytes()?.to_vec();
+        let detail_cbor = map.require(14)?.into_bytes()?;
         let signature: [u8; 64] = map
             .require(15)?
-            .as_bytes()?
+            .into_bytes()?
             .try_into()
             .map_err(|_| ProtocolError::InvalidSignature)?;
         map.finish()?;
@@ -729,6 +1006,7 @@ impl SignedAckV2 {
             return Err(ProtocolError::SizeLimit("ack detail_cbor exceeds limit"));
         }
         Ok(Self {
+            version_minor,
             purpose,
             cluster_id: ClusterId(cid),
             responder_node,
@@ -746,54 +1024,42 @@ impl SignedAckV2 {
 }
 
 /// Mandatory requester-side `SignedAckV2` verification pipeline (§5.5).
-#[allow(clippy::too_many_arguments)]
 pub fn verify_ack(
     raw: &[u8],
-    expected_purpose: Purpose,
-    expected_cluster: ClusterId,
-    local_node: &NodeName,
-    expected_responder: &NodeName,
-    sent_nonce: [u8; 16],
-    sent_request_hash: [u8; 32],
-    sent_at: u64,
+    ctx: &SentRequestContext,
     ca_cert_der: &[u8],
     revocations: &RevocationSet,
     now_unix: u64,
 ) -> Result<SignedAckV2, ProtocolError> {
     let ack = SignedAckV2::decode_closed(raw)?;
-    if ack.purpose != expected_purpose {
+    if ack.purpose != ctx.purpose {
         return Err(ProtocolError::PurposeMismatch {
-            expected: expected_purpose.code(),
+            expected: ctx.purpose.code(),
             actual: ack.purpose.code(),
         });
     }
-    if ack.cluster_id != expected_cluster {
+    if ack.cluster_id != ctx.cluster_id {
         return Err(ProtocolError::ClusterMismatch);
     }
-    if &ack.requester_node != local_node || &ack.responder_node != expected_responder {
+    if ack.requester_node != ctx.requester_node || ack.responder_node != ctx.responder_node {
         return Err(ProtocolError::TargetMismatch);
     }
-    if ack.request_nonce != sent_nonce || ack.request_hash != sent_request_hash {
+    if ack.request_nonce != ctx.nonce || ack.request_hash != ctx.request_hash {
         return Err(ProtocolError::ReplayMismatch);
     }
     if ack.issued_at > now_unix.saturating_add(CLOCK_SKEW_FORWARD_SECS)
         || ack.issued_at < now_unix.saturating_sub(CLOCK_SKEW_FORWARD_SECS)
-        || ack.issued_at < sent_at.saturating_sub(CLOCK_SKEW_FORWARD_SECS)
+        || ack.issued_at < ctx.sent_at.saturating_sub(CLOCK_SKEW_FORWARD_SECS)
     {
         return Err(ProtocolError::Timestamp("ack issued_at out of bounds"));
     }
     let cert = verify_leaf_cert(
         ca_cert_der,
         &ack.responder_cert_der,
-        expected_responder,
+        &ctx.responder_node,
         now_unix,
     )?;
-    if revocations.is_revoked(
-        &cert.node_name,
-        &cert.ed25519_pubkey_sha256,
-        cert.serial,
-        now_unix,
-    ) {
+    if revocations.is_revoked(&cert.node_name, &cert.ed25519_pubkey_sha256, cert.serial) {
         return Err(ProtocolError::Revoked);
     }
     let body = ack_signed_body(&ack)?;
@@ -814,7 +1080,7 @@ pub struct CachedOutcome {
 
 #[derive(Debug, Clone)]
 enum ReplayEntryState {
-    InFlight,
+    InFlight { generation: u64 },
     Completed(CachedOutcome),
 }
 
@@ -825,32 +1091,70 @@ struct ReplayEntry {
     state: ReplayEntryState,
 }
 
-/// Replay check result for `ReplayCache::begin`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReplayCheck {
-    Proceed,
+/// Proof token issued by `ReplayCache::begin_verified` required to open a verified envelope.
+#[derive(Debug)]
+pub struct ReplayPermit {
+    sender: NodeName,
+    purpose: Purpose,
+    nonce: [u8; 16],
+    request_hash: [u8; 32],
+    generation: u64,
+}
+
+impl ReplayPermit {
+    pub fn matches(&self, verified: &VerifiedEnvelope) -> bool {
+        self.sender == verified.envelope.sender_node
+            && self.purpose == verified.envelope.purpose
+            && self.nonce == verified.envelope.nonce
+            && self.request_hash == verified.request_hash
+    }
+}
+
+/// Replay check result for `ReplayCache::begin_verified`.
+#[derive(Debug)]
+pub enum ReplayDecision {
+    Proceed(ReplayPermit),
     Duplicate(CachedOutcome),
 }
 
-/// Bounded per-sender replay cache (§5.4 step 8).
+/// Bounded per-sender and global replay cache (§5.4 step 8).
 /// Never evicts unexpired entries; never caches transient `Overloaded`.
 pub struct ReplayCache {
     per_sender_cap: usize,
+    global_cap: usize,
+    next_generation: u64,
     entries: HashMap<(NodeName, Purpose, [u8; 16]), ReplayEntry>,
     per_sender_counts: HashMap<NodeName, usize>,
 }
 
 impl ReplayCache {
     pub fn new(per_sender_cap: usize) -> Self {
+        Self::with_limits(
+            per_sender_cap,
+            per_sender_cap.saturating_mul(64).max(per_sender_cap),
+        )
+    }
+
+    pub fn with_limits(per_sender_cap: usize, global_cap: usize) -> Self {
         Self {
             per_sender_cap,
+            global_cap,
+            next_generation: 1,
             entries: HashMap::new(),
             per_sender_counts: HashMap::new(),
         }
     }
 
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub fn prune(&mut self, now_unix: u64) {
-        let mut counts = &mut self.per_sender_counts;
+        let counts = &mut self.per_sender_counts;
         self.entries.retain(|(sender, _, _), entry| {
             if now_unix > entry.retain_until {
                 if let Some(c) = counts.get_mut(sender) {
@@ -861,57 +1165,84 @@ impl ReplayCache {
                 true
             }
         });
-        counts = &mut self.per_sender_counts;
         counts.retain(|_, c| *c > 0);
     }
 
-    pub fn begin(
+    /// Execute Step 8 replay check against an authenticated `VerifiedEnvelope`.
+    pub fn begin_verified(
         &mut self,
-        sender: &NodeName,
-        purpose: Purpose,
-        nonce: [u8; 16],
-        request_hash: [u8; 32],
-        expires_at: u64,
+        verified: &VerifiedEnvelope,
         now_unix: u64,
-    ) -> Result<ReplayCheck, ProtocolError> {
+    ) -> Result<ReplayDecision, Box<PostAuthError>> {
         self.prune(now_unix);
-        let key = (sender.clone(), purpose, nonce);
+        let env = &verified.envelope;
+        let key = (env.sender_node.clone(), env.purpose, env.nonce);
         if let Some(existing) = self.entries.get(&key) {
-            if existing.request_hash != request_hash {
-                return Err(ProtocolError::ReplayMismatch);
+            if existing.request_hash != verified.request_hash {
+                return Err(Box::new(PostAuthError::new(
+                    verified.meta(),
+                    ProtocolError::ReplayMismatch,
+                )));
             }
             return match &existing.state {
-                ReplayEntryState::InFlight => Err(ProtocolError::ReplayInFlight),
-                ReplayEntryState::Completed(outcome) => Ok(ReplayCheck::Duplicate(outcome.clone())),
+                ReplayEntryState::InFlight { .. } => Err(Box::new(PostAuthError::new(
+                    verified.meta(),
+                    ProtocolError::ReplayInFlight,
+                ))),
+                ReplayEntryState::Completed(outcome) => {
+                    Ok(ReplayDecision::Duplicate(outcome.clone()))
+                }
             };
         }
-        let count = self.per_sender_counts.get(sender).copied().unwrap_or(0);
-        if count >= self.per_sender_cap {
-            return Err(ProtocolError::SizeLimit("sender replay cache full"));
+        let sender_count = self
+            .per_sender_counts
+            .get(&env.sender_node)
+            .copied()
+            .unwrap_or(0);
+        if sender_count >= self.per_sender_cap || self.entries.len() >= self.global_cap {
+            return Err(Box::new(PostAuthError::new(
+                verified.meta(),
+                ProtocolError::ReplayCacheFull,
+            )));
         }
+        let generation = self.next_generation;
+        self.next_generation = self.next_generation.wrapping_add(1);
         self.entries.insert(
             key,
             ReplayEntry {
-                request_hash,
-                retain_until: expires_at.saturating_add(EXPIRY_GRACE_SECS),
-                state: ReplayEntryState::InFlight,
+                request_hash: verified.request_hash,
+                retain_until: env.expires_at.saturating_add(EXPIRY_GRACE_SECS),
+                state: ReplayEntryState::InFlight { generation },
             },
         );
-        *self.per_sender_counts.entry(sender.clone()).or_insert(0) += 1;
-        Ok(ReplayCheck::Proceed)
+        *self
+            .per_sender_counts
+            .entry(env.sender_node.clone())
+            .or_insert(0) += 1;
+        Ok(ReplayDecision::Proceed(ReplayPermit {
+            sender: env.sender_node.clone(),
+            purpose: env.purpose,
+            nonce: env.nonce,
+            request_hash: verified.request_hash,
+            generation,
+        }))
     }
 
-    pub fn finish(
-        &mut self,
-        sender: &NodeName,
-        purpose: Purpose,
-        nonce: [u8; 16],
-        outcome: CachedOutcome,
-    ) {
-        let key = (sender.clone(), purpose, nonce);
+    /// Consume `permit` and finalize the cached outcome (removes entry if `Overloaded`).
+    pub fn finish(&mut self, permit: ReplayPermit, outcome: CachedOutcome) {
+        let key = (permit.sender.clone(), permit.purpose, permit.nonce);
+        let matches_gen = matches!(
+            self.entries.get(&key),
+            Some(entry)
+                if entry.request_hash == permit.request_hash
+                    && matches!(entry.state, ReplayEntryState::InFlight { generation } if generation == permit.generation)
+        );
+        if !matches_gen {
+            return;
+        }
         if outcome.status == AckStatus::Overloaded {
             if self.entries.remove(&key).is_some()
-                && let Some(c) = self.per_sender_counts.get_mut(sender)
+                && let Some(c) = self.per_sender_counts.get_mut(&permit.sender)
             {
                 *c = c.saturating_sub(1);
             }
@@ -919,6 +1250,23 @@ impl ReplayCache {
         }
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.state = ReplayEntryState::Completed(outcome);
+        }
+    }
+
+    /// Cancel an `InFlight` reservation without caching (for pre-side-effect aborts or panics).
+    pub fn cancel(&mut self, permit: ReplayPermit) {
+        let key = (permit.sender.clone(), permit.purpose, permit.nonce);
+        let matches_gen = matches!(
+            self.entries.get(&key),
+            Some(entry)
+                if entry.request_hash == permit.request_hash
+                    && matches!(entry.state, ReplayEntryState::InFlight { generation } if generation == permit.generation)
+        );
+        if matches_gen
+            && self.entries.remove(&key).is_some()
+            && let Some(c) = self.per_sender_counts.get_mut(&permit.sender)
+        {
+            *c = c.saturating_sub(1);
         }
     }
 }

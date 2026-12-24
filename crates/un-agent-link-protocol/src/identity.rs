@@ -198,7 +198,7 @@ impl ClusterId {
 
 /// Normalized positive big-endian 128-bit X.509 certificate serial (MSB=0, non-zero, §6.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CertSerial(pub [u8; 16]);
+pub struct CertSerial([u8; 16]);
 
 impl CertSerial {
     /// Construct from already-normalized 16 bytes (rejects all-zero or MSB set).
@@ -209,6 +209,11 @@ impl CertSerial {
             ));
         }
         Ok(Self(bytes))
+    }
+
+    /// Borrow the normalized 16-byte big-endian representation.
+    pub fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
     }
 
     /// Normalize from ASN.1 DER INTEGER content bytes (strips leading `0x00` sign byte, left-zero-pads).
@@ -235,10 +240,23 @@ impl CertSerial {
         Ok(Self(out))
     }
 
-    /// Minimal ASN.1 DER INTEGER bytes (prepends `0x00` only if needed; strips leading zeros).
-    pub fn to_der_integer_bytes(self) -> Vec<u8> {
+    /// Unsigned big-endian magnitude bytes with leading zero bytes stripped.
+    pub fn to_unsigned_be_bytes(self) -> Vec<u8> {
         let first_nz = self.0.iter().position(|b| *b != 0).unwrap_or(15);
         self.0[first_nz..].to_vec()
+    }
+
+    /// Minimal positive ASN.1 DER INTEGER content bytes (prepends `0x00` if the top byte has MSB set).
+    pub fn to_der_integer_bytes(self) -> Vec<u8> {
+        let mag = self.to_unsigned_be_bytes();
+        if mag[0] & 0x80 != 0 {
+            let mut out = Vec::with_capacity(mag.len() + 1);
+            out.push(0x00);
+            out.extend_from_slice(&mag);
+            out
+        } else {
+            mag
+        }
     }
 }
 
@@ -247,15 +265,21 @@ pub fn pubkey_sha256(raw_ed25519_pub: &[u8; 32]) -> [u8; 32] {
     sha256(raw_ed25519_pub)
 }
 
-/// Validate that `s` contains no C0/C1/ESC, BiDi override/isolate, or zero-width characters (§8.4).
+/// Validate that `s` contains no C0/C1/ESC, BiDi override/isolate, zero-width, or invisible characters (§8.4).
 pub fn reject_forbidden_control_chars(s: &str) -> Result<(), ProtocolError> {
     for ch in s.chars() {
         let cp = ch as u32;
         let forbidden = cp <= 0x1F
             || (0x7F..=0x9F).contains(&cp)
-            || (0x202A..=0x202E).contains(&cp)
+            || (0x2028..=0x202E).contains(&cp)
+            || (0x2060..=0x2064).contains(&cp)
             || (0x2066..=0x2069).contains(&cp)
-            || matches!(cp, 0x061C | 0x200B..=0x200F | 0xFEFF);
+            || (0xE0000..=0xE007F).contains(&cp)
+            || matches!(
+                cp,
+                0x034F | 0x061C | 0x115F | 0x1160 | 0x180E | 0x200B
+                    ..=0x200F | 0x3164 | 0xFEFF | 0xFFA0
+            );
         if forbidden {
             return Err(ProtocolError::InvalidPayload(
                 "forbidden control, bidi, or zero-width character",
@@ -291,13 +315,21 @@ impl SafeFilename {
                 "filename contains forbidden path character",
             ));
         }
-        let stem = raw.split('.').next().unwrap_or(raw).to_ascii_uppercase();
+        let stem = raw
+            .split('.')
+            .next()
+            .unwrap_or(raw)
+            .trim_end()
+            .to_uppercase();
         if matches!(
             stem.as_str(),
             "CON"
                 | "PRN"
                 | "AUX"
                 | "NUL"
+                | "CONIN$"
+                | "CONOUT$"
+                | "COM0"
                 | "COM1"
                 | "COM2"
                 | "COM3"
@@ -307,6 +339,10 @@ impl SafeFilename {
                 | "COM7"
                 | "COM8"
                 | "COM9"
+                | "COM\u{00B9}"
+                | "COM\u{00B2}"
+                | "COM\u{00B3}"
+                | "LPT0"
                 | "LPT1"
                 | "LPT2"
                 | "LPT3"
@@ -316,6 +352,9 @@ impl SafeFilename {
                 | "LPT7"
                 | "LPT8"
                 | "LPT9"
+                | "LPT\u{00B9}"
+                | "LPT\u{00B2}"
+                | "LPT\u{00B3}"
         ) {
             return Err(ProtocolError::InvalidPayload(
                 "filename matches Windows reserved device name",

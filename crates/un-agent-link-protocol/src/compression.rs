@@ -1,7 +1,7 @@
 //! Strict single-frame `zstd` compression and decompression (§3.3).
 
 use crate::{MAX_ZSTD_WINDOW_BYTES, ProtocolError};
-use ruzstd::decoding::FrameDecoder;
+use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
 use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 use std::io::Cursor;
 
@@ -10,8 +10,10 @@ const SKIPPABLE_MAGIC_START: u32 = 0x184D_2A50;
 const SKIPPABLE_MAGIC_END: u32 = 0x184D_2A5F;
 
 struct ParsedZstdHeader {
+    header_len: usize,
     window_size: u64,
     has_dict_id: bool,
+    has_checksum: bool,
     frame_content_size: Option<u64>,
 }
 
@@ -24,6 +26,7 @@ fn parse_zstd_frame_header(data: &[u8]) -> Result<ParsedZstdHeader, ProtocolErro
     let fcs_flag = (fhd >> 6) & 0x03;
     let single_segment = (fhd >> 5) & 0x01 == 1;
     let reserved = (fhd >> 3) & 0x01 == 1;
+    let has_checksum = (fhd >> 2) & 0x01 == 1;
     let dict_id_flag = fhd & 0x03;
     if reserved {
         return Err(ProtocolError::Compression("zstd reserved header bit set"));
@@ -75,6 +78,7 @@ fn parse_zstd_frame_header(data: &[u8]) -> Result<ParsedZstdHeader, ProtocolErro
         8 => Some(u64::from_le_bytes(data[pos..pos + 8].try_into().unwrap())),
         _ => unreachable!(),
     };
+    pos += fcs_len;
     let window_size = if let Some(wd) = window_descriptor {
         let exponent = (wd >> 3) as u32;
         let mantissa = (wd & 0x07) as u64;
@@ -88,8 +92,10 @@ fn parse_zstd_frame_header(data: &[u8]) -> Result<ParsedZstdHeader, ProtocolErro
         frame_content_size.unwrap_or(0)
     };
     Ok(ParsedZstdHeader {
+        header_len: pos,
         window_size,
         has_dict_id: dict_id_flag != 0,
+        has_checksum,
         frame_content_size,
     })
 }
@@ -99,6 +105,55 @@ pub fn compress_single_frame(input: &[u8]) -> Vec<u8> {
     compress_to_vec(Cursor::new(input), CompressionLevel::Fastest)
 }
 
+/// Compress bytes as a single `zstd` frame whose declared window satisfies `max_decoded_size`.
+///
+/// For inputs up to 128 KiB, rewrites the frame header to RFC 8878 `single_segment = 1`
+/// with exact `Frame_Content_Size`, so small-limit purposes (such as `Info` 32 KiB,
+/// `CaRenew` 16 KiB, and `CaRenewCommit` 8 KiB) pass strict window validation.
+/// Returns `None` if the input is empty, exceeds `max_decoded_size`, does not strictly
+/// shrink, or fails the receiver header check.
+pub fn compress_single_frame_bounded(input: &[u8], max_decoded_size: usize) -> Option<Vec<u8>> {
+    if input.is_empty() || input.len() > max_decoded_size {
+        return None;
+    }
+    let raw = compress_single_frame(input);
+    let parsed = parse_zstd_frame_header(&raw).ok()?;
+    let candidate = if input.len() <= 131_072 {
+        let mut out = Vec::with_capacity(raw.len() + 4);
+        out.extend_from_slice(&ZSTD_MAGIC.to_le_bytes());
+        let checksum_bit = if parsed.has_checksum { 0x04 } else { 0x00 };
+        if input.len() <= 255 {
+            out.push(0x20 | checksum_bit);
+            out.push(input.len() as u8);
+        } else if input.len() <= 65_791 {
+            out.push(0x60 | checksum_bit);
+            out.extend_from_slice(&((input.len() - 256) as u16).to_le_bytes());
+        } else {
+            out.push(0xA0 | checksum_bit);
+            out.extend_from_slice(&(input.len() as u32).to_le_bytes());
+        }
+        out.extend_from_slice(&raw[parsed.header_len..]);
+        out
+    } else {
+        raw
+    };
+
+    if candidate.len() >= input.len() {
+        return None;
+    }
+    let max_window = (max_decoded_size as u64).min(MAX_ZSTD_WINDOW_BYTES);
+    let check = parse_zstd_frame_header(&candidate).ok()?;
+    if check.has_dict_id || check.window_size > max_window {
+        return None;
+    }
+    if let Some(fcs) = check.frame_content_size
+        && fcs != input.len() as u64
+    {
+        return None;
+    }
+    Some(candidate)
+}
+
 /// Strictly decompress a single `zstd` frame enforcing every §3.3 rule:
 /// - `expected_len <= max_decoded_size`
 /// - `compressed.len() < expected_len`
@@ -106,6 +161,7 @@ pub fn compress_single_frame(input: &[u8]) -> Vec<u8> {
 /// - No external dictionary
 /// - `window_size <= min(max_decoded_size, 4_194_304)`
 /// - If frame content size is present, it matches `expected_len`
+/// - Incremental block-by-block decode checking `expected_len` before collecting output
 /// - Actual output length equals `expected_len` exactly
 /// - Zero trailing bytes after the single frame
 pub fn decompress_strict(
@@ -154,42 +210,84 @@ pub fn decompress_strict(
         ));
     }
 
+    let mut cursor = Cursor::new(compressed);
     let mut decoder = FrameDecoder::new();
     decoder.set_max_window_size(max_window);
+    decoder
+        .init(&mut cursor)
+        .map_err(|_| ProtocolError::Compression("zstd header init failed"))?;
 
     let mut out = Vec::new();
-    let mut chunk = vec![0u8; 16 * 1024];
-    let mut consumed = 0usize;
-    loop {
-        let (read, written) = decoder
-            .decode_from_to(&compressed[consumed..], &mut chunk)
-            .map_err(|_| ProtocolError::Compression("zstd decode failed"))?;
-        consumed = consumed
-            .checked_add(read)
-            .ok_or(ProtocolError::Compression("zstd read overflow"))?;
-        if written > 0 {
+    while !decoder.is_finished() {
+        let pos_before = cursor.position();
+        let finished = decoder
+            .decode_blocks(&mut cursor, BlockDecodingStrategy::UptoBlocks(1))
+            .map_err(|_| ProtocolError::Compression("zstd block decode failed"))?;
+        let avail = decoder.can_collect();
+        if avail > 0 {
             let new_len = out
                 .len()
-                .checked_add(written)
+                .checked_add(avail)
                 .ok_or(ProtocolError::Compression("zstd output overflow"))?;
             if new_len > expected_len {
                 return Err(ProtocolError::Compression(
                     "zstd output exceeded declared uncompressed length",
                 ));
             }
-            out.extend_from_slice(&chunk[..written]);
+            if let Some(chunk) = decoder.collect() {
+                let actual_new_len = out
+                    .len()
+                    .checked_add(chunk.len())
+                    .ok_or(ProtocolError::Compression("zstd output overflow"))?;
+                if actual_new_len > expected_len {
+                    return Err(ProtocolError::Compression(
+                        "zstd output exceeded declared uncompressed length",
+                    ));
+                }
+                out.extend_from_slice(&chunk);
+            }
         }
-        if decoder.is_finished() {
+        if finished || decoder.is_finished() {
             break;
         }
-        if read == 0 && written == 0 {
+        if cursor.position() == pos_before && avail == 0 {
             return Err(ProtocolError::Compression("truncated zstd frame"));
         }
     }
 
+    // Drain any remaining buffered output after the final block completed.
+    while decoder.can_collect() > 0 {
+        let avail = decoder.can_collect();
+        let new_len = out
+            .len()
+            .checked_add(avail)
+            .ok_or(ProtocolError::Compression("zstd output overflow"))?;
+        if new_len > expected_len {
+            return Err(ProtocolError::Compression(
+                "zstd output exceeded declared uncompressed length",
+            ));
+        }
+        let Some(chunk) = decoder.collect() else {
+            break;
+        };
+        if chunk.is_empty() {
+            break;
+        }
+        let actual_new_len = out
+            .len()
+            .checked_add(chunk.len())
+            .ok_or(ProtocolError::Compression("zstd output overflow"))?;
+        if actual_new_len > expected_len {
+            return Err(ProtocolError::Compression(
+                "zstd output exceeded declared uncompressed length",
+            ));
+        }
+        out.extend_from_slice(&chunk);
+    }
+
     let total_read = usize::try_from(decoder.bytes_read_from_source())
         .map_err(|_| ProtocolError::Compression("zstd source length overflow"))?;
-    if total_read != compressed.len() {
+    if cursor.position() as usize != compressed.len() || total_read != compressed.len() {
         return Err(ProtocolError::Compression(
             "trailing bytes after single zstd frame",
         ));

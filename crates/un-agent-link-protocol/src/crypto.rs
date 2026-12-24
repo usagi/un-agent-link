@@ -9,6 +9,7 @@ use ring::hkdf;
 use ring::hmac;
 use ring::pbkdf2;
 use ring::rand::{SecureRandom, SystemRandom};
+use std::fmt;
 use std::num::NonZeroU32;
 use x25519_dalek::{PublicKey as X25519Public, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
@@ -43,13 +44,13 @@ pub fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
 }
 
 /// HKDF-SHA256 Extract (`PRK`).
-pub fn hkdf_sha256_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
+pub fn hkdf_sha256_extract(salt: &[u8], ikm: &[u8]) -> Zeroizing<[u8; 32]> {
     let s = if salt.is_empty() {
         &[0u8; 32][..]
     } else {
         salt
     };
-    hmac_sha256(s, ikm)
+    Zeroizing::new(hmac_sha256(s, ikm))
 }
 
 /// HKDF-SHA256 Expand into an arbitrary output buffer (max `255 * 32` bytes).
@@ -57,7 +58,7 @@ pub fn hkdf_sha256_expand(
     prk: &[u8; 32],
     info: &[u8],
     len: usize,
-) -> Result<Vec<u8>, ProtocolError> {
+) -> Result<Zeroizing<Vec<u8>>, ProtocolError> {
     struct Len(usize);
     impl hkdf::KeyType for Len {
         fn len(&self) -> usize {
@@ -72,7 +73,7 @@ pub fn hkdf_sha256_expand(
     let okm = prk
         .expand(&info_slices, Len(len))
         .map_err(|_| ProtocolError::Crypto("hkdf expand failed"))?;
-    let mut out = vec![0u8; len];
+    let mut out = Zeroizing::new(vec![0u8; len]);
     okm.fill(&mut out)
         .map_err(|_| ProtocolError::Crypto("hkdf fill failed"))?;
     Ok(out)
@@ -84,7 +85,7 @@ pub fn hkdf_sha256(
     ikm: &[u8],
     info: &[u8],
     len: usize,
-) -> Result<Vec<u8>, ProtocolError> {
+) -> Result<Zeroizing<Vec<u8>>, ProtocolError> {
     let prk = hkdf_sha256_extract(salt, ikm);
     hkdf_sha256_expand(&prk, info, len)
 }
@@ -188,6 +189,12 @@ pub struct Ed25519Keypair {
     signing: SigningKey,
 }
 
+impl fmt::Debug for Ed25519Keypair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Ed25519Keypair([REDACTED])")
+    }
+}
+
 impl Ed25519Keypair {
     pub fn generate() -> Result<Self, ProtocolError> {
         let seed = Zeroizing::new(random_bytes::<32>()?);
@@ -200,8 +207,8 @@ impl Ed25519Keypair {
         }
     }
 
-    pub fn seed_bytes(&self) -> [u8; 32] {
-        self.signing.to_bytes()
+    pub fn seed_bytes(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.signing.to_bytes())
     }
 
     pub fn public_bytes(&self) -> [u8; 32] {
@@ -256,9 +263,14 @@ pub fn ed25519_verify_strict(
 }
 
 /// X25519 secret key wrapper (zeroized on drop).
-#[derive(Clone)]
 pub struct X25519Secret {
     secret: StaticSecret,
+}
+
+impl fmt::Debug for X25519Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("X25519Secret([REDACTED])")
+    }
 }
 
 impl X25519Secret {
@@ -273,8 +285,8 @@ impl X25519Secret {
         }
     }
 
-    pub fn to_bytes(&self) -> [u8; 32] {
-        self.secret.to_bytes()
+    pub fn to_bytes(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.secret.to_bytes())
     }
 
     pub fn public_bytes(&self) -> [u8; 32] {
@@ -301,8 +313,15 @@ pub const HPKE_KDF_HKDF_SHA256: u16 = 0x0001;
 pub const HPKE_AEAD_AES_128_GCM: u16 = 0x0001;
 pub const HPKE_AEAD_AES_256_GCM: u16 = 0x0002;
 
-fn hpke_labeled_extract(suite_id: &[u8], salt: &[u8], label: &[u8], ikm: &[u8]) -> [u8; 32] {
-    let mut labeled_ikm = Vec::with_capacity(7 + suite_id.len() + label.len() + ikm.len());
+fn hpke_labeled_extract(
+    suite_id: &[u8],
+    salt: &[u8],
+    label: &[u8],
+    ikm: &[u8],
+) -> Zeroizing<[u8; 32]> {
+    let mut labeled_ikm = Zeroizing::new(Vec::with_capacity(
+        7 + suite_id.len() + label.len() + ikm.len(),
+    ));
     labeled_ikm.extend_from_slice(b"HPKE-v1");
     labeled_ikm.extend_from_slice(suite_id);
     labeled_ikm.extend_from_slice(label);
@@ -316,8 +335,10 @@ fn hpke_labeled_expand(
     label: &[u8],
     info: &[u8],
     len: usize,
-) -> Result<Vec<u8>, ProtocolError> {
-    let mut labeled_info = Vec::with_capacity(2 + 7 + suite_id.len() + label.len() + info.len());
+) -> Result<Zeroizing<Vec<u8>>, ProtocolError> {
+    let mut labeled_info = Zeroizing::new(Vec::with_capacity(
+        2 + 7 + suite_id.len() + label.len() + info.len(),
+    ));
     labeled_info.extend_from_slice(&(len as u16).to_be_bytes());
     labeled_info.extend_from_slice(b"HPKE-v1");
     labeled_info.extend_from_slice(suite_id);
@@ -354,16 +375,65 @@ fn hpke_extract_and_expand(
     Ok(ss)
 }
 
-/// Output of RFC 9180 HPKE Base key schedule (seq = 0), exposed for RFC test-vector verification.
-#[derive(Debug, Clone)]
+/// Output of RFC 9180 HPKE Base key schedule (seq = 0). Secrets are zeroized on drop and redacted in `Debug`.
 pub struct HpkeBaseContext {
-    pub enc: [u8; 32],
-    pub shared_secret: [u8; 32],
-    pub key_schedule_context: Vec<u8>,
-    pub secret: [u8; 32],
-    pub key: Vec<u8>,
-    pub base_nonce: [u8; 12],
-    pub exporter_secret: [u8; 32],
+    enc: [u8; 32],
+    shared_secret: [u8; 32],
+    key_schedule_context: Vec<u8>,
+    secret: [u8; 32],
+    key: Vec<u8>,
+    base_nonce: [u8; 12],
+    exporter_secret: [u8; 32],
+}
+
+impl Drop for HpkeBaseContext {
+    fn drop(&mut self) {
+        self.shared_secret.zeroize();
+        self.secret.zeroize();
+        self.key.zeroize();
+        self.base_nonce.zeroize();
+        self.exporter_secret.zeroize();
+    }
+}
+
+impl fmt::Debug for HpkeBaseContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HpkeBaseContext")
+            .field("enc", &self.enc)
+            .field("secret", &"[REDACTED]")
+            .field("key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl HpkeBaseContext {
+    pub fn enc(&self) -> &[u8; 32] {
+        &self.enc
+    }
+
+    pub fn shared_secret(&self) -> &[u8; 32] {
+        &self.shared_secret
+    }
+
+    pub fn key_schedule_context(&self) -> &[u8] {
+        &self.key_schedule_context
+    }
+
+    pub fn secret(&self) -> &[u8; 32] {
+        &self.secret
+    }
+
+    pub fn key(&self) -> &[u8] {
+        &self.key
+    }
+
+    pub fn base_nonce(&self) -> &[u8; 12] {
+        &self.base_nonce
+    }
+
+    pub fn exporter_secret(&self) -> &[u8; 32] {
+        &self.exporter_secret
+    }
 }
 
 fn hpke_key_schedule_base(
@@ -382,11 +452,11 @@ fn hpke_key_schedule_base(
     let info_hash = hpke_labeled_extract(&suite, b"", b"info_hash", info);
     let mut ks_ctx = Vec::with_capacity(1 + 32 + 32);
     ks_ctx.push(0x00); // mode_base
-    ks_ctx.extend_from_slice(&psk_id_hash);
-    ks_ctx.extend_from_slice(&info_hash);
+    ks_ctx.extend_from_slice(&*psk_id_hash);
+    ks_ctx.extend_from_slice(&*info_hash);
 
     let secret = hpke_labeled_extract(&suite, shared_secret, b"secret", b"");
-    let key = hpke_labeled_expand(&suite, &secret, b"key", &ks_ctx, nk)?;
+    let key_z = hpke_labeled_expand(&suite, &secret, b"key", &ks_ctx, nk)?;
     let nonce_vec = hpke_labeled_expand(&suite, &secret, b"base_nonce", &ks_ctx, 12)?;
     let exp_vec = hpke_labeled_expand(&suite, &secret, b"exp", &ks_ctx, 32)?;
     let mut base_nonce = [0u8; 12];
@@ -398,8 +468,8 @@ fn hpke_key_schedule_base(
         enc,
         shared_secret: *shared_secret,
         key_schedule_context: ks_ctx,
-        secret,
-        key,
+        secret: *secret,
+        key: key_z.to_vec(),
         base_nonce,
         exporter_secret,
     })

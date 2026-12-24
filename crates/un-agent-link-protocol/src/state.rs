@@ -2,10 +2,13 @@
 //! G-Set CRDT revocation store (`RevocationEntryV2`, `RevocationCheckpointV2`) (§6.3–§6.4).
 
 use crate::cbor::{CborValue, ClosedMap, decode, encode_map_entries};
+use crate::cert::VerifiedLeafCert;
 use crate::crypto::{Ed25519Keypair, ed25519_verify_strict, sha256};
 use crate::identity::{CertSerial, ClusterId, NodeName, reject_forbidden_control_chars};
-use crate::{ProtocolError, REVOCATION_CERT_PRUNE_GRACE_SECS, domains};
+use crate::{EXPIRY_GRACE_SECS, ProtocolError, Purpose, REVOCATION_CERT_PRUNE_GRACE_SECS, domains};
+use ring::digest::{Context, SHA256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
 const MAX_ENTRY_CBOR: usize = 1024;
 
@@ -16,6 +19,49 @@ pub enum DaemonTrustState {
     BootstrapSyncRequired,
     RecoverySyncOnly,
     RestoredHold,
+}
+
+impl DaemonTrustState {
+    /// Returns whether inbound messages for `purpose` are permitted in this state (§6.4).
+    pub const fn allows_inbound(self, purpose: Purpose) -> bool {
+        match self {
+            Self::Healthy => true,
+            Self::BootstrapSyncRequired | Self::RestoredHold => {
+                matches!(purpose, Purpose::Info | Purpose::StateSync)
+            }
+            Self::RecoverySyncOnly => matches!(purpose, Purpose::StateSync),
+        }
+    }
+
+    /// Returns whether outbound messages for `purpose` are permitted in this state (§6.4).
+    pub const fn allows_outbound(self, purpose: Purpose) -> bool {
+        match self {
+            Self::Healthy => true,
+            Self::BootstrapSyncRequired | Self::RestoredHold => {
+                matches!(purpose, Purpose::Info | Purpose::StateSync)
+            }
+            Self::RecoverySyncOnly => matches!(purpose, Purpose::StateSync),
+        }
+    }
+
+    /// Returns whether certificate issuance is permitted in this trust state.
+    pub const fn allows_issuance(self) -> bool {
+        matches!(self, Self::Healthy)
+    }
+
+    /// Evaluate whether persisted counts meet external floor markers (§6.4).
+    pub const fn evaluate_floor_recovery(
+        local_rev_count: u64,
+        floor_rev_count: u64,
+        local_iss_count: u64,
+        floor_iss_count: u64,
+    ) -> Self {
+        if local_rev_count < floor_rev_count || local_iss_count < floor_iss_count {
+            Self::RecoverySyncOnly
+        } else {
+            Self::Healthy
+        }
+    }
 }
 
 /// Revocation scope (§6.4).
@@ -58,18 +104,25 @@ impl IssuanceKind {
     }
 }
 
+fn streaming_set_hash_sorted<'a>(digests: impl IntoIterator<Item = &'a [u8; 32]>) -> [u8; 32] {
+    let mut ctx = Context::new(&SHA256);
+    ctx.update(domains::SET_HASH);
+    for d in digests {
+        ctx.update(d);
+    }
+    let out = ctx.finish();
+    let mut h = [0u8; 32];
+    h.copy_from_slice(out.as_ref());
+    h
+}
+
 /// Canonical `set_hash = SHA-256(b"UAL-v2-set-hash\0" || sorted_unique_digests)` (§6.4).
 pub fn compute_set_hash(digests: impl IntoIterator<Item = [u8; 32]>) -> [u8; 32] {
     let mut set = BTreeSet::new();
     for d in digests {
         set.insert(d);
     }
-    let mut buf = Vec::with_capacity(domains::SET_HASH.len() + set.len() * 32);
-    buf.extend_from_slice(domains::SET_HASH);
-    for d in set {
-        buf.extend_from_slice(&d);
-    }
-    sha256(&buf)
+    streaming_set_hash_sorted(set.iter())
 }
 
 /// Individually CA-signed `RevocationEntryV2` (closed map `1..10`, §6.4).
@@ -104,7 +157,7 @@ impl RevocationEntryV2 {
             }
         };
         let serial_bytes = match (self.scope, self.cert_serial) {
-            (RevocationScope::Certificate, Some(s)) => s.0.to_vec(),
+            (RevocationScope::Certificate, Some(s)) => s.as_bytes().to_vec(),
             (RevocationScope::Certificate, None) => {
                 return Err(ProtocolError::InvalidPayload(
                     "certificate scope requires cert_serial",
@@ -182,6 +235,52 @@ impl RevocationEntryV2 {
         Ok(entry)
     }
 
+    /// Sign a `scope = 3 (certificate)` revocation deriving serial and `not_after` directly from a verified leaf certificate.
+    pub fn sign_for_leaf_cert(
+        ca_key: &Ed25519Keypair,
+        cluster_id: ClusterId,
+        leaf: &VerifiedLeafCert,
+        revoked_by_admin: NodeName,
+        revoked_at: u64,
+        reason: String,
+    ) -> Result<Self, ProtocolError> {
+        Self::sign(
+            ca_key,
+            cluster_id,
+            RevocationScope::Certificate,
+            leaf.node_name.clone(),
+            None,
+            Some(leaf.serial),
+            revoked_by_admin,
+            revoked_at,
+            reason,
+            leaf.not_after,
+        )
+    }
+
+    /// Sign a `scope = 3 (certificate)` revocation deriving serial and `not_after` directly from an `IssuanceEventV2`.
+    pub fn sign_for_issuance_event(
+        ca_key: &Ed25519Keypair,
+        cluster_id: ClusterId,
+        event: &IssuanceEventV2,
+        revoked_by_admin: NodeName,
+        revoked_at: u64,
+        reason: String,
+    ) -> Result<Self, ProtocolError> {
+        Self::sign(
+            ca_key,
+            cluster_id,
+            RevocationScope::Certificate,
+            event.node_name.clone(),
+            None,
+            Some(event.cert_serial),
+            revoked_by_admin,
+            revoked_at,
+            reason,
+            event.not_after,
+        )
+    }
+
     pub fn verify(
         &self,
         ca_pub: &[u8; 32],
@@ -199,7 +298,10 @@ impl RevocationEntryV2 {
 
     pub fn to_cbor_value(&self) -> Result<CborValue, ProtocolError> {
         let pk_bytes = self.pubkey_sha256.map(|h| h.to_vec()).unwrap_or_default();
-        let serial_bytes = self.cert_serial.map(|s| s.0.to_vec()).unwrap_or_default();
+        let serial_bytes = self
+            .cert_serial
+            .map(|s| s.as_bytes().to_vec())
+            .unwrap_or_default();
         Ok(CborValue::Map(vec![
             (1, CborValue::Bytes(self.cluster_id.0.to_vec())),
             (2, CborValue::Uint(self.scope as u64)),
@@ -221,20 +323,20 @@ impl RevocationEntryV2 {
         let mut map = ClosedMap::from_value(val)?;
         let cluster_id: [u8; 16] = map
             .require(1)?
-            .as_bytes()?
+            .into_bytes()?
             .try_into()
             .map_err(|_| ProtocolError::InvalidPayload("bad cluster_id"))?;
         let scope = RevocationScope::from_u64(map.require(2)?.as_uint()?)?;
         let target_node = NodeName::parse(map.require(3)?.as_text()?)?;
-        let pk_raw = map.require(4)?.as_bytes()?.to_vec();
-        let serial_raw = map.require(5)?.as_bytes()?.to_vec();
+        let pk_raw = map.require(4)?.into_bytes()?;
+        let serial_raw = map.require(5)?.into_bytes()?;
         let revoked_by_admin = NodeName::parse(map.require(6)?.as_text()?)?;
         let revoked_at = map.require(7)?.as_uint()?;
-        let reason = map.require(8)?.as_text()?.to_owned();
+        let reason = map.require(8)?.into_text()?;
         let cert_not_after = map.require(9)?.as_uint()?;
         let ca_signature: [u8; 64] = map
             .require(10)?
-            .as_bytes()?
+            .into_bytes()?
             .try_into()
             .map_err(|_| ProtocolError::InvalidSignature)?;
         map.finish()?;
@@ -372,19 +474,19 @@ impl RevocationCheckpointV2 {
         let mut map = ClosedMap::from_value(val)?;
         let cluster_id: [u8; 16] = map
             .require(1)?
-            .as_bytes()?
+            .into_bytes()?
             .try_into()
             .map_err(|_| ProtocolError::InvalidPayload("bad cluster_id"))?;
         let entry_count = map.require(2)?.as_uint()?;
         let hash: [u8; 32] = map
             .require(3)?
-            .as_bytes()?
+            .into_bytes()?
             .try_into()
             .map_err(|_| ProtocolError::InvalidPayload("bad set hash"))?;
         let issued_at = map.require(4)?.as_uint()?;
         let sig: [u8; 64] = map
             .require(5)?
-            .as_bytes()?
+            .into_bytes()?
             .try_into()
             .map_err(|_| ProtocolError::InvalidSignature)?;
         map.finish()?;
@@ -409,6 +511,7 @@ impl RevocationSet {
         Self::default()
     }
 
+    /// Insert a verified revocation entry without expiry filtering.
     pub fn insert_verified(
         &mut self,
         entry: RevocationEntryV2,
@@ -420,9 +523,46 @@ impl RevocationSet {
         Ok(self.entries.insert(digest, entry).is_none())
     }
 
-    pub fn prune(&mut self, now_unix: u64) -> usize {
+    /// Insert a verified revocation entry, ignoring already-expired `scope = 3` entries.
+    pub fn insert_verified_at(
+        &mut self,
+        entry: RevocationEntryV2,
+        ca_pub: &[u8; 32],
+        cluster_id: ClusterId,
+        now_unix: u64,
+    ) -> Result<bool, ProtocolError> {
+        entry.verify(ca_pub, cluster_id)?;
+        if entry.is_prunable(now_unix) {
+            return Ok(false);
+        }
+        let digest = entry.entry_digest()?;
+        Ok(self.entries.insert(digest, entry).is_none())
+    }
+
+    /// Prune expired `scope = 3` entries.
+    ///
+    /// When `issuances` is supplied, an entry is pruned only when the authoritative
+    /// `IssuanceEventV2` for that serial is present and `max(entry.cert_not_after, ev.not_after) + 86_400 < now_unix`.
+    /// Entries without a matching issuance record are retained conservatively.
+    pub fn prune(&mut self, now_unix: u64, issuances: Option<&IssuanceSet>) -> usize {
         let before = self.entries.len();
-        self.entries.retain(|_, e| !e.is_prunable(now_unix));
+        self.entries.retain(|_, e| {
+            if e.scope != RevocationScope::Certificate {
+                return true;
+            }
+            if let Some(iss) = issuances {
+                let Some(serial) = e.cert_serial else {
+                    return true;
+                };
+                let Some(auth_not_after) = iss.max_not_after_for_serial(serial) else {
+                    return true;
+                };
+                let eff_not_after = e.cert_not_after.max(auth_not_after);
+                now_unix <= eff_not_after.saturating_add(REVOCATION_CERT_PRUNE_GRACE_SECS)
+            } else {
+                !e.is_prunable(now_unix)
+            }
+        });
         before - self.entries.len()
     }
 
@@ -435,19 +575,18 @@ impl RevocationSet {
     }
 
     pub fn set_hash(&self) -> [u8; 32] {
-        compute_set_hash(self.entries.keys().copied())
+        streaming_set_hash_sorted(self.entries.keys())
     }
 
+    /// Honors every retained revocation entry regardless of self-reported `cert_not_after`.
     pub fn is_revoked(
         &self,
         node: &NodeName,
         pubkey_sha256: &[u8; 32],
         serial: CertSerial,
-        now_unix: u64,
     ) -> bool {
         self.entries
             .values()
-            .filter(|e| !e.is_prunable(now_unix))
             .any(|e| e.matches(node, pubkey_sha256, serial))
     }
 
@@ -456,18 +595,19 @@ impl RevocationSet {
         &self,
         after_digest: Option<[u8; 32]>,
         max_entries: usize,
-    ) -> (Vec<RevocationEntryV2>, bool) {
+    ) -> Result<(Vec<RevocationEntryV2>, bool), ProtocolError> {
         if max_entries == 0 {
-            return (Vec::new(), false);
+            return Err(ProtocolError::InvalidPayload(
+                "page_after max_entries must be >= 1",
+            ));
         }
-        let mut page = Vec::new();
+        let start = match after_digest {
+            Some(d) => Bound::Excluded(d),
+            None => Bound::Unbounded,
+        };
+        let mut page = Vec::with_capacity(max_entries.min(64));
         let mut has_more = false;
-        for (digest, entry) in &self.entries {
-            if let Some(after) = after_digest
-                && *digest <= after
-            {
-                continue;
-            }
+        for (_, entry) in self.entries.range((start, Bound::Unbounded)) {
             if page.len() < max_entries {
                 page.push(entry.clone());
             } else {
@@ -475,7 +615,7 @@ impl RevocationSet {
                 break;
             }
         }
-        (page, has_more)
+        Ok((page, has_more))
     }
 }
 
@@ -556,7 +696,7 @@ impl IssuerEpochV2 {
         let mut map = ClosedMap::from_value(val)?;
         let cid: [u8; 16] = map
             .require(1)?
-            .as_bytes()?
+            .into_bytes()?
             .try_into()
             .map_err(|_| ProtocolError::InvalidPayload("bad cluster_id"))?;
         let epoch = map.require(2)?.as_uint()?;
@@ -564,7 +704,7 @@ impl IssuerEpochV2 {
         let issued_at = map.require(4)?.as_uint()?;
         let sig: [u8; 64] = map
             .require(5)?
-            .as_bytes()?
+            .into_bytes()?
             .try_into()
             .map_err(|_| ProtocolError::InvalidSignature)?;
         map.finish()?;
@@ -593,6 +733,82 @@ impl IssuerEpochV2 {
     }
 }
 
+/// Failover state tracker for verified `IssuerEpochV2` objects (§6.3).
+#[derive(Debug, Default, Clone)]
+pub struct IssuerEpochStore {
+    highest_epoch: Option<u64>,
+    highest_entries: Vec<((u64, [u8; 32]), IssuerEpochV2)>,
+}
+
+impl IssuerEpochStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Verify and record an `IssuerEpochV2`, updating the highest known epoch deterministically.
+    pub fn insert_verified(
+        &mut self,
+        entry: IssuerEpochV2,
+        ca_pub: &[u8; 32],
+        expected_cluster: ClusterId,
+    ) -> Result<(), ProtocolError> {
+        entry.verify(ca_pub, expected_cluster)?;
+        let rank = entry.rank_key()?;
+        match self.highest_epoch {
+            None => {
+                self.highest_epoch = Some(entry.issuer_epoch);
+                self.highest_entries.push((rank, entry));
+            }
+            Some(cur) if entry.issuer_epoch > cur => {
+                self.highest_epoch = Some(entry.issuer_epoch);
+                self.highest_entries.clear();
+                self.highest_entries.push((rank, entry));
+            }
+            Some(cur) if entry.issuer_epoch == cur => {
+                if !self.highest_entries.iter().any(|(r, _)| r == &rank) {
+                    self.highest_entries.push((rank, entry));
+                    self.highest_entries.sort_by_key(|a| a.0);
+                }
+            }
+            Some(_) => {}
+        }
+        Ok(())
+    }
+
+    /// Returns true if two distinct `active_issuer_node` values share the highest known epoch.
+    pub fn is_conflicted(&self) -> bool {
+        if self.highest_entries.len() < 2 {
+            return false;
+        }
+        let first = &self.highest_entries[0].1.active_issuer_node;
+        self.highest_entries
+            .iter()
+            .any(|(_, e)| &e.active_issuer_node != first)
+    }
+
+    /// Select the deterministic winning `IssuerEpochV2`, or `Err(EpochConflict)` when split-brain exists.
+    pub fn current_active(&self) -> Result<Option<&IssuerEpochV2>, ProtocolError> {
+        if self.is_conflicted() {
+            return Err(ProtocolError::EpochConflict);
+        }
+        Ok(self.highest_entries.last().map(|(_, e)| e))
+    }
+
+    /// Returns true iff `trust_state` allows issuance, no conflict exists, and `local_node` is the active issuer.
+    pub fn can_issue(&self, local_node: &NodeName, trust_state: DaemonTrustState) -> bool {
+        trust_state.allows_issuance()
+            && matches!(self.current_active(), Ok(Some(e)) if &e.active_issuer_node == local_node)
+    }
+
+    /// Compute the next `issuer_epoch` for `ca promote` using checked arithmetic.
+    pub fn next_promote_epoch(&self) -> Result<u64, ProtocolError> {
+        self.highest_epoch
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or(ProtocolError::InvalidPayload("issuer_epoch overflow"))
+    }
+}
+
 /// CA-signed `IssuanceEventV2` (§6.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IssuanceEventV2 {
@@ -611,13 +827,44 @@ pub struct IssuanceEventV2 {
 }
 
 impl IssuanceEventV2 {
+    pub fn validate_semantics(&self) -> Result<(), ProtocolError> {
+        if self.not_after == 0 {
+            return Err(ProtocolError::InvalidPayload(
+                "issuance event not_after must be > 0",
+            ));
+        }
+        match self.event_kind {
+            IssuanceKind::Enroll => {
+                if self.cert_seq != 0 {
+                    return Err(ProtocolError::InvalidPayload(
+                        "enroll issuance event must have cert_seq == 0",
+                    ));
+                }
+                if self.initial_pubkey_sha256 != self.current_pubkey_sha256 {
+                    return Err(ProtocolError::InvalidPayload(
+                        "enroll issuance event must have initial == current pubkey hash",
+                    ));
+                }
+            }
+            IssuanceKind::Renew | IssuanceKind::Reissue => {
+                if self.cert_seq == 0 {
+                    return Err(ProtocolError::InvalidPayload(
+                        "renew/reissue issuance event must have cert_seq >= 1",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn body_cbor(&self) -> Result<Vec<u8>, ProtocolError> {
+        self.validate_semantics()?;
         encode_map_entries(vec![
             (1, CborValue::Bytes(self.cluster_id.0.to_vec())),
             (2, CborValue::Text(self.node_name.as_str().to_owned())),
             (3, CborValue::Bytes(self.initial_pubkey_sha256.to_vec())),
             (4, CborValue::Bytes(self.current_pubkey_sha256.to_vec())),
-            (5, CborValue::Bytes(self.cert_serial.0.to_vec())),
+            (5, CborValue::Bytes(self.cert_serial.as_bytes().to_vec())),
             (6, CborValue::Uint(self.cert_seq)),
             (7, CborValue::Uint(self.event_kind as u64)),
             (8, CborValue::Uint(self.not_after)),
@@ -685,7 +932,7 @@ impl IssuanceEventV2 {
             (2, CborValue::Text(self.node_name.as_str().to_owned())),
             (3, CborValue::Bytes(self.initial_pubkey_sha256.to_vec())),
             (4, CborValue::Bytes(self.current_pubkey_sha256.to_vec())),
-            (5, CborValue::Bytes(self.cert_serial.0.to_vec())),
+            (5, CborValue::Bytes(self.cert_serial.as_bytes().to_vec())),
             (6, CborValue::Uint(self.cert_seq)),
             (7, CborValue::Uint(self.event_kind as u64)),
             (8, CborValue::Uint(self.not_after)),
@@ -700,23 +947,23 @@ impl IssuanceEventV2 {
         let mut map = ClosedMap::from_value(val)?;
         let cid: [u8; 16] = map
             .require(1)?
-            .as_bytes()?
+            .into_bytes()?
             .try_into()
             .map_err(|_| ProtocolError::InvalidPayload("bad cluster_id"))?;
         let node = NodeName::parse(map.require(2)?.as_text()?)?;
         let init_pk: [u8; 32] = map
             .require(3)?
-            .as_bytes()?
+            .into_bytes()?
             .try_into()
             .map_err(|_| ProtocolError::InvalidPayload("bad initial_pubkey_sha256"))?;
         let curr_pk: [u8; 32] = map
             .require(4)?
-            .as_bytes()?
+            .into_bytes()?
             .try_into()
             .map_err(|_| ProtocolError::InvalidPayload("bad current_pubkey_sha256"))?;
         let sb: [u8; 16] = map
             .require(5)?
-            .as_bytes()?
+            .into_bytes()?
             .try_into()
             .map_err(|_| ProtocolError::InvalidPayload("bad cert_serial"))?;
         let cert_seq = map.require(6)?.as_uint()?;
@@ -727,11 +974,11 @@ impl IssuanceEventV2 {
         let issued_at = map.require(11)?.as_uint()?;
         let sig: [u8; 64] = map
             .require(12)?
-            .as_bytes()?
+            .into_bytes()?
             .try_into()
             .map_err(|_| ProtocolError::InvalidSignature)?;
         map.finish()?;
-        Ok(Self {
+        let ev = Self {
             cluster_id: ClusterId(cid),
             node_name: node,
             initial_pubkey_sha256: init_pk,
@@ -744,7 +991,9 @@ impl IssuanceEventV2 {
             issuer_epoch,
             issued_at,
             ca_signature: sig,
-        })
+        };
+        ev.validate_semantics()?;
+        Ok(ev)
     }
 
     pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
@@ -756,11 +1005,21 @@ impl IssuanceEventV2 {
     }
 }
 
-/// G-Set CRDT store of verified `IssuanceEventV2` records with duplicate-name conflict detection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ObservedLeaf {
+    node_name: NodeName,
+    serial: CertSerial,
+    initial_pubkey_sha256: [u8; 32],
+    current_pubkey_sha256: [u8; 32],
+    cert_seq: u64,
+    not_after: u64,
+}
+
+/// G-Set CRDT store of verified `IssuanceEventV2` records with resolvable duplicate-name conflict detection.
 #[derive(Debug, Default, Clone)]
 pub struct IssuanceSet {
     events: BTreeMap<[u8; 32], IssuanceEventV2>,
-    initial_keys_by_node: BTreeMap<NodeName, BTreeSet<[u8; 32]>>,
+    observed_leaves: BTreeMap<(NodeName, CertSerial), ObservedLeaf>,
 }
 
 impl IssuanceSet {
@@ -779,26 +1038,145 @@ impl IssuanceSet {
         if self.events.contains_key(&digest) {
             return Ok(false);
         }
-        self.initial_keys_by_node
-            .entry(event.node_name.clone())
-            .or_default()
-            .insert(event.initial_pubkey_sha256);
         self.events.insert(digest, event);
         Ok(true)
     }
 
-    /// Observe a leaf certificate's `initial_pubkey_sha256` to catch unbroadcast conflicts.
-    pub fn observe_leaf_lineage(&mut self, node: &NodeName, initial_pubkey_sha256: [u8; 32]) {
-        self.initial_keys_by_node
-            .entry(node.clone())
-            .or_default()
-            .insert(initial_pubkey_sha256);
+    /// Observe an authenticated leaf certificate after signature verification completes.
+    pub fn observe_leaf(&mut self, leaf: &VerifiedLeafCert) {
+        self.observed_leaves.insert(
+            (leaf.node_name.clone(), leaf.serial),
+            ObservedLeaf {
+                node_name: leaf.node_name.clone(),
+                serial: leaf.serial,
+                initial_pubkey_sha256: leaf.ext.initial_pubkey_sha256,
+                current_pubkey_sha256: leaf.ed25519_pubkey_sha256,
+                cert_seq: leaf.ext.cert_seq,
+                not_after: leaf.not_after,
+            },
+        );
     }
 
-    pub fn is_conflicted(&self, node: &NodeName) -> bool {
-        self.initial_keys_by_node
-            .get(node)
-            .is_some_and(|keys| keys.len() > 1)
+    fn max_not_after_for_serial(&self, serial: CertSerial) -> Option<u64> {
+        self.events
+            .values()
+            .filter(|e| e.cert_serial == serial)
+            .map(|e| e.not_after)
+            .max()
+    }
+
+    fn active_records_for_node(
+        &self,
+        node: &NodeName,
+        revocations: &RevocationSet,
+        now_unix: u64,
+    ) -> Vec<ObservedLeaf> {
+        let grace_floor = now_unix.saturating_sub(EXPIRY_GRACE_SECS);
+        let mut out = Vec::new();
+        for ev in self.events.values() {
+            if &ev.node_name != node || ev.not_after < grace_floor {
+                continue;
+            }
+            if revocations.is_revoked(node, &ev.current_pubkey_sha256, ev.cert_serial) {
+                continue;
+            }
+            out.push(ObservedLeaf {
+                node_name: ev.node_name.clone(),
+                serial: ev.cert_serial,
+                initial_pubkey_sha256: ev.initial_pubkey_sha256,
+                current_pubkey_sha256: ev.current_pubkey_sha256,
+                cert_seq: ev.cert_seq,
+                not_after: ev.not_after,
+            });
+        }
+        for obs in self.observed_leaves.values() {
+            if &obs.node_name != node || obs.not_after < grace_floor {
+                continue;
+            }
+            if revocations.is_revoked(node, &obs.current_pubkey_sha256, obs.serial) {
+                continue;
+            }
+            out.push(obs.clone());
+        }
+        out
+    }
+
+    fn records_have_conflict(records: &[ObservedLeaf]) -> bool {
+        let mut lineages = BTreeSet::new();
+        let mut by_serial: BTreeMap<CertSerial, (&[u8; 32], &[u8; 32], u64)> = BTreeMap::new();
+        let mut by_seq: BTreeMap<u64, CertSerial> = BTreeMap::new();
+        for r in records {
+            lineages.insert(r.initial_pubkey_sha256);
+            if lineages.len() > 1 {
+                return true;
+            }
+            if let Some(prev) = by_serial.insert(
+                r.serial,
+                (
+                    &r.initial_pubkey_sha256,
+                    &r.current_pubkey_sha256,
+                    r.cert_seq,
+                ),
+            ) && prev
+                != (
+                    &r.initial_pubkey_sha256,
+                    &r.current_pubkey_sha256,
+                    r.cert_seq,
+                )
+            {
+                return true;
+            }
+            if let Some(prev_serial) = by_seq.insert(r.cert_seq, r.serial)
+                && prev_serial != r.serial
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Evaluate conflict for `node` considering only active (unrevoked and unexpired) records.
+    /// Revoking or letting an unwanted certificate expire clears the conflict.
+    pub fn is_conflicted_at(
+        &self,
+        node: &NodeName,
+        revocations: &RevocationSet,
+        now_unix: u64,
+    ) -> bool {
+        let active = self.active_records_for_node(node, revocations, now_unix);
+        Self::records_have_conflict(&active)
+    }
+
+    /// Side-effect-free conflict check adding a candidate verified leaf certificate against active records.
+    pub fn is_conflicted_with_leaf(
+        &self,
+        leaf: &VerifiedLeafCert,
+        revocations: &RevocationSet,
+        now_unix: u64,
+    ) -> bool {
+        let mut active = self.active_records_for_node(&leaf.node_name, revocations, now_unix);
+        active.push(ObservedLeaf {
+            node_name: leaf.node_name.clone(),
+            serial: leaf.serial,
+            initial_pubkey_sha256: leaf.ext.initial_pubkey_sha256,
+            current_pubkey_sha256: leaf.ed25519_pubkey_sha256,
+            cert_seq: leaf.ext.cert_seq,
+            not_after: leaf.not_after,
+        });
+        Self::records_have_conflict(&active)
+    }
+
+    /// Highest known active (unrevoked and unexpired) `cert_seq` for `node`.
+    pub fn highest_active_cert_seq(
+        &self,
+        node: &NodeName,
+        revocations: &RevocationSet,
+        now_unix: u64,
+    ) -> Option<u64> {
+        self.active_records_for_node(node, revocations, now_unix)
+            .into_iter()
+            .map(|r| r.cert_seq)
+            .max()
     }
 
     pub fn highest_cert_seq(&self, node: &NodeName) -> Option<u64> {
@@ -818,25 +1196,26 @@ impl IssuanceSet {
     }
 
     pub fn set_hash(&self) -> [u8; 32] {
-        compute_set_hash(self.events.keys().copied())
+        streaming_set_hash_sorted(self.events.keys())
     }
 
     pub fn page_after(
         &self,
         after_digest: Option<[u8; 32]>,
         max_entries: usize,
-    ) -> (Vec<IssuanceEventV2>, bool) {
+    ) -> Result<(Vec<IssuanceEventV2>, bool), ProtocolError> {
         if max_entries == 0 {
-            return (Vec::new(), false);
+            return Err(ProtocolError::InvalidPayload(
+                "page_after max_entries must be >= 1",
+            ));
         }
-        let mut page = Vec::new();
+        let start = match after_digest {
+            Some(d) => Bound::Excluded(d),
+            None => Bound::Unbounded,
+        };
+        let mut page = Vec::with_capacity(max_entries.min(32));
         let mut has_more = false;
-        for (digest, ev) in &self.events {
-            if let Some(after) = after_digest
-                && *digest <= after
-            {
-                continue;
-            }
+        for (_, ev) in self.events.range((start, Bound::Unbounded)) {
             if page.len() < max_entries {
                 page.push(ev.clone());
             } else {
@@ -844,7 +1223,7 @@ impl IssuanceSet {
                 break;
             }
         }
-        (page, has_more)
+        Ok((page, has_more))
     }
 }
 
@@ -914,14 +1293,14 @@ impl CertEpochV2 {
         let mut map = ClosedMap::from_value(val)?;
         let cid: [u8; 16] = map
             .require(1)?
-            .as_bytes()?
+            .into_bytes()?
             .try_into()
             .map_err(|_| ProtocolError::InvalidPayload("bad cluster_id"))?;
         let epoch = map.require(2)?.as_uint()?;
         let issued_at = map.require(3)?.as_uint()?;
         let sig: [u8; 64] = map
             .require(4)?
-            .as_bytes()?
+            .into_bytes()?
             .try_into()
             .map_err(|_| ProtocolError::InvalidSignature)?;
         map.finish()?;

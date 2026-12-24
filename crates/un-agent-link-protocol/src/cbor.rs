@@ -10,7 +10,7 @@
 //! - Maximum nesting depth `MAX_CBOR_DEPTH` (16)
 //! - Zero trailing bytes
 
-use crate::{MAX_CBOR_DEPTH, ProtocolError};
+use crate::{MAX_CBOR_DEPTH, MAX_CBOR_ELEMENTS, ProtocolError};
 use std::cmp::Ordering;
 
 /// Strict CBOR value subset allowed in UN-AgentLink Protocol v2.
@@ -72,6 +72,27 @@ impl CborValue {
         match self {
             Self::Map(v) => Ok(v),
             _ => Err(ProtocolError::Cbor("expected integer-keyed map")),
+        }
+    }
+
+    pub fn into_bytes(self) -> Result<Vec<u8>, ProtocolError> {
+        match self {
+            Self::Bytes(v) => Ok(v),
+            _ => Err(ProtocolError::Cbor("expected byte string")),
+        }
+    }
+
+    pub fn into_text(self) -> Result<String, ProtocolError> {
+        match self {
+            Self::Text(v) => Ok(v),
+            _ => Err(ProtocolError::Cbor("expected text string")),
+        }
+    }
+
+    pub fn into_array(self) -> Result<Vec<CborValue>, ProtocolError> {
+        match self {
+            Self::Array(v) => Ok(v),
+            _ => Err(ProtocolError::Cbor("expected array")),
         }
     }
 }
@@ -213,12 +234,25 @@ fn encode_into(value: &CborValue, depth: usize, out: &mut Vec<u8>) -> Result<(),
     Ok(())
 }
 
-/// Decode bytes as strict Deterministic CBOR enforcing `max_len` and zero trailing bytes.
+/// Decode bytes as strict Deterministic CBOR enforcing `max_len`, `MAX_CBOR_ELEMENTS`, and zero trailing bytes.
 pub fn decode(input: &[u8], max_len: usize) -> Result<CborValue, ProtocolError> {
+    decode_with_budget(input, max_len, MAX_CBOR_ELEMENTS)
+}
+
+/// Decode bytes as strict Deterministic CBOR with an explicit cumulative element budget.
+pub fn decode_with_budget(
+    input: &[u8],
+    max_len: usize,
+    max_elements: usize,
+) -> Result<CborValue, ProtocolError> {
     if input.len() > max_len {
         return Err(ProtocolError::SizeLimit("cbor input exceeds limit"));
     }
-    let mut decoder = Decoder { input, pos: 0 };
+    let mut decoder = Decoder {
+        input,
+        pos: 0,
+        elements_remaining: max_elements,
+    };
     let val = decoder.read_value(0)?;
     if decoder.pos != decoder.input.len() {
         return Err(ProtocolError::Cbor("trailing bytes after cbor value"));
@@ -229,9 +263,17 @@ pub fn decode(input: &[u8], max_len: usize) -> Result<CborValue, ProtocolError> 
 struct Decoder<'a> {
     input: &'a [u8],
     pos: usize,
+    elements_remaining: usize,
 }
 
 impl<'a> Decoder<'a> {
+    fn consume_element(&mut self) -> Result<(), ProtocolError> {
+        if self.elements_remaining == 0 {
+            return Err(ProtocolError::SizeLimit("cbor element budget exceeded"));
+        }
+        self.elements_remaining -= 1;
+        Ok(())
+    }
     fn read_byte(&mut self) -> Result<u8, ProtocolError> {
         let b = *self
             .input
@@ -307,6 +349,7 @@ impl<'a> Decoder<'a> {
         if depth > MAX_CBOR_DEPTH {
             return Err(ProtocolError::Cbor("nesting depth exceeded"));
         }
+        self.consume_element()?;
         let initial = self.read_byte()?;
         let major = initial >> 5;
         let info = initial & 0x1F;
@@ -335,7 +378,7 @@ impl<'a> Decoder<'a> {
                 if len > self.input.len().saturating_sub(self.pos) {
                     return Err(ProtocolError::Cbor("truncated array"));
                 }
-                let mut items = Vec::with_capacity(len);
+                let mut items = Vec::with_capacity(len.min(64));
                 for _ in 0..len {
                     items.push(self.read_value(depth + 1)?);
                 }
@@ -350,9 +393,10 @@ impl<'a> Decoder<'a> {
                 if len.saturating_mul(2) > self.input.len().saturating_sub(self.pos) {
                     return Err(ProtocolError::Cbor("truncated map"));
                 }
-                let mut entries = Vec::with_capacity(len);
+                let mut entries = Vec::with_capacity(len.min(64));
                 let mut prev_key_bytes: Option<&'a [u8]> = None;
                 for _ in 0..len {
+                    self.consume_element()?;
                     let key_start = self.pos;
                     let key_head = self.read_byte()?;
                     if key_head >> 5 != 0 {

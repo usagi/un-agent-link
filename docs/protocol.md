@@ -400,7 +400,7 @@ CertEpochV2 = {
 }
 ```
 
-**Conflict detection (fail-closed)**: If `IssuanceEventV2` sync or any received `LeafExtV2.initial_pubkey_sha256` reveals two different `initial_pubkey_sha256` values for the same `node_name`, peers mark that `node_name` as `conflicted`, block `deliver`/`progress`/`artifact`/`ca_renew`/`auto`-wake for it, and surface an admin resolution prompt (`revoke --serial` on the unwanted certificate).
+**Conflict detection (fail-closed)**: If `IssuanceEventV2` sync or any received `LeafExtV2.initial_pubkey_sha256` reveals two different `initial_pubkey_sha256` values (or conflicting serial/sequence records) among **active** (unrevoked and unexpired) certificates/issuance events for the same `node_name`, peers mark that `node_name` as `conflicted`, block `deliver`/`progress`/`artifact`/`ca_renew`/`auto`-wake for it, and surface an admin resolution prompt (`revoke --serial` on the unwanted certificate). Once the unwanted certificate is revoked or expired, the conflict clears automatically.
 
 ### 6.4 G-Set CRDT Revocation & Daemon Trust States
 
@@ -413,7 +413,7 @@ RevocationEntryV2 = {
   5: bstr .size (0 / 16),    ; cert_serial (16B iff scope == 3; 0B otherwise)
   6: NodeNameV2,             ; revoked_by_admin
   7: uint,                   ; revoked_at (Unix seconds)
-  8: tstr .size (0..128),    ; reason (non-sensitive summary)
+  8: tstr .size (0..128),    ; reason (non-sensitive summary; reject C0/C1/ESC/BiDi/ZW/invisible chars)
   9: uint,                   ; cert_not_after (REQUIRED > 0 iff scope == 3; 0 otherwise)
  10: Ed25519SigV2,           ; CA sig over b"UAL-v2-revocation-entry\x00" || canonical_cbor(keys 1..9)
 }
@@ -430,7 +430,7 @@ RevocationCheckpointV2 = {
 Canonical digests and pruning:
 - **`entry_digest`** (for both `RevocationEntryV2` and `IssuanceEventV2`): `SHA-256(canonical_cbor(full_signed_entry))`.
 - **`set_hash`**: `SHA-256(b"UAL-v2-set-hash\x00" || concat(sorted_unique_entry_digests))` (empty set = `SHA-256(b"UAL-v2-set-hash\x00")`).
-- **Deterministic pruning**: `scope = 3 (certificate)` entries MAY be deterministically pruned once `now > cert_not_after + 86_400` (24 h past expiry); `scope = 1` and `scope = 2` entries are retained permanently.
+- **Deterministic pruning**: Revocation checks MUST honor every retained entry without trusting a self-reported `cert_not_after` to bypass revocation. `scope = 3 (certificate)` entries MAY be pruned only once `now > not_after + 86_400` (24 h past the authoritative `not_after` of the target certificate or matching `IssuanceEventV2`; if the target issuance record is unavailable, retain the entry conservatively). Re-inserting an already-expired `scope = 3` entry is ignored. `scope = 1` and `scope = 2` entries are retained permanently.
 - **Persistence & external floor**: Store verified entries, `revocation_entry_count_floor`, `revocation_set_hash`, `issuance_set_hash`, `initialized` marker, and optional `RevocationCheckpointV2` in SQLite. Also mirror `{ initialized, revocation_floor, revocation_set_hash, last_checkpoint }` to an OS-protected external marker file/keystore outside SQLite to detect DB deletion or rollback. (`revoked.json` is an exported mirror only.)
 
 **Daemon trust states:**
@@ -484,7 +484,7 @@ CertBundlePlaintextV2 = {
 }
 
 InviteInfoReq    = { ? 1: bstr .size 16 }
-InviteInfoResp   = { 1: ClusterIdV2, 2: bstr .size 16, 3: NodeNameV2, 4: uint }
+InviteInfoResp   = { 1: ClusterIdV2, 2: bstr .size 16, 3: NodeNameV2, 4: uint, 5: uint } ; 5 = max_uses (>= 1)
 PakeHello        = { 1: bstr .size 16, 2: NodeNameV2, 3: Ed25519PubV2, 4: X25519PubV2, 5: bstr .size 32, 6: Ed25519SigV2 }
 PakeReply        = { 1: bstr .size 32, 2: Digest256, 3: Nonce16 }
 PakeConfirm      = { 1: Digest256 }
@@ -522,8 +522,8 @@ Because `CertBundlePlaintextV2` carries set counts and hashes rather than bulk e
 
 ### 7.1 Invite Flow (RFC 9382 SPAKE2 + PoP + Two-Phase Enroll)
 
-- Default `max_uses = 1`. When `max_uses > 1`, distributing an invite string/QR embedding the **full 32-byte `ca_pubkey_hash`** is **REQUIRED** (bare codes MUST be rejected for multi-use invites).
-- `normalized_code`: strip ASCII whitespace and hyphens (`-`), uppercase ASCII letters (Base32 alphabet `ABCDEFGHIJKLMNOPQRSTUVWXYZ234567`, recommended `>= 10` chars; 6-digit numeric codes allowed for short-lived LAN invites).
+- Default `max_uses = 1`. When `max_uses > 1`, distributing an invite string/QR embedding the **full 32-byte `ca_pubkey_hash`** is **REQUIRED** (bare codes MUST be rejected for multi-use invites, and joiners receiving `InviteInfoResp.max_uses > 1` MUST abort unless a matching full 32-byte `ca_pubkey_hash` pin was provided).
+- `normalized_code`: strip ASCII whitespace and hyphens (`-`), uppercase ASCII letters (Base32 alphabet `ABCDEFGHIJKLMNOPQRSTUVWXYZ234567`, **REQUIRED** `>= 10` chars; 6-digit numeric codes allowed for short-lived LAN invites).
 - RFC 9382 SPAKE2 (`edwards25519`, standard `M`/`N` points, 8-byte little-endian `len()` in `TT`):
   1. Validate `pA`/`pB` as non-identity prime-order points.
   2. Derive 64-byte scalar seed via HKDF-SHA256(`salt = invite_id`, `ikm = SHA-256(b"UAL-v2-pake-pw\x00" || cluster_id || invite_id || normalized_code)`, `info = b"UAL-v2-pake-pw\x00"`), reduce modulo group order to `w`.
@@ -606,11 +606,16 @@ RenewCommitV2 = {
 ### 7.5 `CaBackupV2` (AEAD-Protected Closed Map)
 
 ```cddl
+BackupEncryptedBlobV2 = {
+  1: Nonce12,
+  2: bstr .size (16..16777216), ; AES-256-GCM ciphertext + 16-byte tag (max 16 MiB)
+}
+
 CaBackupV2 = {
   1: 2,                      ; backup_format_version = 2
   2: BackupIterationsV2,     ; 600_000..=5_000_000
   3: bstr .size 16,          ; salt
-  4: EncryptedBlobV2,        ; AES-256-GCM(key, AAD = b"UAL-v2-ca-backup\x00" || CBOR([2, iterations, salt]))
+  4: BackupEncryptedBlobV2,  ; AES-256-GCM(key, AAD = b"UAL-v2-ca-backup\x00" || CBOR([2, iterations, salt]))
 }
 
 CaBackupPlaintextV2 = {
@@ -722,6 +727,8 @@ StateSyncBundleV2 = {
 
 Receivers verify strictly ascending `entry_digest` progression, enforce bounded page count per sync cycle, apply per-peer sync backoff (ignoring oscillating fake `set_hash` advertisements), and retain all valid CA-signed entries received even if a bundle is partial.
 
+In `StateSyncBundleV2`, `rev_total` and `rev_set_hash` reflect the sender's active revocation set after `prune(now)`. Because peers may prune at slightly different wall-clock times, sync convergence is reached when either `set_hash` matches **or** a full keyset scan completes with zero new unexpired entries inserted.
+
 ### 8.4 `ProgressV2` — HPKE Encrypted
 
 ```cddl
@@ -797,3 +804,11 @@ Every deterministic fixture specifies `{ fixture_id, protocol_revision, fixed_no
 | Valid `reply` / `progress` arrives before `ask` ACK | Accepted; late `ask` ACK does not revert `Answered` |
 | Oversized `zstd` window / bomb / unknown outer key | Rejected before decryption/decompression or memory spike |
 | Cross-agent MCP token access (`/mcp/B` with token A) | Rejected (`401`/`403`); foreign `Mcp-Session-Id` returns `404` |
+
+### 9.3 Conformance Responsibility Boundaries
+
+| Layer | Responsibility |
+|---|---|
+| Protocol core (`un-agent-link-protocol`) | Strict CBOR, `zstd` framing, cryptography, X.509 profile, envelope/ACK verification pipeline, pure G-Set/failover/onboarding/renewal/backup state rules, deterministic vectors |
+| Transport (`un-agent-link-zenoh`) | Raw encoded size cap before enqueue, Zenoh routing/mTLS, bounded priority queues, backpressure, TLS session lifecycle separation from revoked old certs |
+| Daemon / host runtime | SQLite transactions, external floor marker, replay persistence, renewal/artifact crash recovery, wall-clock timers, MCP Streamable HTTP auth and session isolation |

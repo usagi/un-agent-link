@@ -23,7 +23,18 @@ pub mod onboarding;
 pub mod payloads;
 pub mod state;
 
-pub use error::ProtocolError;
+pub use cert::{VerifiedLeafCert, VerifiedRecipient};
+pub use envelope::{
+    CachedOutcome, OpenedEnvelope, PayloadV2, ReplayCache, ReplayDecision, ReplayPermit,
+    SealedEnvelope, SentRequestContext, SignedAckV2, SignedEnvelopeV2, VerifiedEnvelope,
+};
+pub use error::{
+    PostAuthError, PreAuthError, ProtocolError, ReceiveDecision, VerifiedEnvelopeMeta,
+};
+pub use identity::{
+    CertSerial, ClusterId, MailboxId, MailboxKey, NodeName, RequestId, SafeFilename,
+};
+pub use state::{DaemonTrustState, IssuanceSet, IssuerEpochStore, RevocationSet};
 
 /// Protocol magic bytes (`"UALP"`).
 pub const PROTOCOL_MAGIC: [u8; 4] = *b"UALP";
@@ -34,6 +45,10 @@ pub const PROTOCOL_MINOR: u64 = 0;
 
 /// Maximum CBOR nesting depth (§3.1).
 pub const MAX_CBOR_DEPTH: usize = 16;
+/// Default maximum cumulative element budget during CBOR decoding (§3.1).
+pub const MAX_CBOR_ELEMENTS: usize = 16_384;
+/// Maximum encrypted CA backup blob size in bytes (§7.5).
+pub const MAX_CA_BACKUP_BYTES: usize = 16 * 1024 * 1024;
 
 /// Clock skew forward tolerance in seconds (§5.4).
 pub const CLOCK_SKEW_FORWARD_SECS: u64 = 300;
