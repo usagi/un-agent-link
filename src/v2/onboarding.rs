@@ -862,15 +862,21 @@ where
         let s = store.lock().unwrap_or_else(|e| e.into_inner());
         s.db_path().to_path_buf()
     };
-    let lock_root = std::fs::canonicalize(offline_lock.profile_root())
-        .unwrap_or_else(|_| offline_lock.profile_root().to_path_buf());
+    let lock_root = std::fs::canonicalize(offline_lock.profile_root()).map_err(|_| {
+        OnboardingTransportError::Rejected(
+            "failed to canonicalize offline profile lock or store path",
+        )
+    })?;
     let db_parent_raw = db_path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or_else(|| std::path::Path::new("."));
-    let db_parent =
-        std::fs::canonicalize(db_parent_raw).unwrap_or_else(|_| db_parent_raw.to_path_buf());
-    if db_parent != lock_root && !db_parent.starts_with(&lock_root) {
+    let db_parent = std::fs::canonicalize(db_parent_raw).map_err(|_| {
+        OnboardingTransportError::Rejected(
+            "failed to canonicalize offline profile lock or store path",
+        )
+    })?;
+    if db_parent != lock_root {
         return Err(OnboardingTransportError::Rejected(
             "offline profile lock does not match target store",
         ));

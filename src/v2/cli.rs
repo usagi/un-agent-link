@@ -51,20 +51,22 @@ fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn sync_parent_dir(path: &Path) -> Result<(), String> {
+fn sync_parent_dir_io(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        std::fs::File::open(parent)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| e.to_string())?;
+        std::fs::File::open(parent)?.sync_all()?;
     }
     #[cfg(not(unix))]
     let _ = path;
     Ok(())
+}
+
+fn sync_parent_dir(path: &Path) -> Result<(), String> {
+    sync_parent_dir_io(path).map_err(|e| e.to_string())
 }
 
 fn write_private_json_atomic(path: &Path, val: &Value) -> Result<(), String> {
@@ -793,7 +795,7 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                 ));
             }
             let node = parse_node_name(flags.name).map_err(|e| err("invalid_node", e))?;
-            let ca_pin = match flags.ca_pin.as_deref() {
+            let mut ca_pin = match flags.ca_pin.as_deref() {
                 Some(h) => Some(parse_hex32(h).map_err(|e| err("invalid_ca_pin", e))?),
                 None => None,
             };
@@ -825,7 +827,7 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
             let norm_code =
                 normalize_invite_code(code).map_err(|e| err("invalid_code", e.to_string()))?;
             let code_sha_hex = to_lower_hex(&sha256(norm_code.as_bytes()));
-            let ca_pin_hex_opt = ca_pin.as_ref().map(|h| to_lower_hex(h));
+            let mut ca_pin_hex_opt = ca_pin.as_ref().map(|h| to_lower_hex(h));
 
             let commit_dir_atomic = |src: &Path, dst: &Path| -> std::io::Result<()> {
                 if dst.exists() {
@@ -834,11 +836,11 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                         let _ = std::fs::create_dir(dst);
                         return Err(e);
                     }
-                    let _ = sync_parent_dir(dst);
+                    sync_parent_dir_io(dst)?;
                     return Ok(());
                 }
                 std::fs::rename(src, dst)?;
-                let _ = sync_parent_dir(dst);
+                sync_parent_dir_io(dst)?;
                 Ok(())
             };
 
@@ -866,19 +868,20 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
             // Explicit, separate cleanup operations for pending directory vs retry keys.
             if flags.reset_pending && pending_dir.exists() {
                 let meta_path = pending_dir.join("pending-join-meta.json");
-                let requires_force = std::fs::read(&meta_path)
+                let safe_without_force = std::fs::read(&meta_path)
                     .ok()
                     .and_then(|raw| serde_json::from_slice::<PendingJoinMeta>(&raw).ok())
                     .is_some_and(|m| {
-                        matches!(
-                            m.state,
-                            PendingJoinState::CommitUncertain | PendingJoinState::Confirmed
-                        )
+                        m.version == 1
+                            && matches!(
+                                m.state,
+                                PendingJoinState::Staged | PendingJoinState::Rejected
+                            )
                     });
-                if requires_force && !flags.force_reset {
+                if !safe_without_force && !flags.force_reset {
                     return Err(err(
                         "reset_requires_force",
-                        "pending join holds CommitUncertain/Confirmed credentials; pass --force-reset to discard or --accept-uncertain to adopt"
+                        "pending join holds CommitUncertain/Confirmed or unreadable metadata; pass --force-reset to discard or --accept-uncertain to adopt"
                             .to_owned(),
                     ));
                 }
@@ -1014,38 +1017,69 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                     drop(store_chk);
                     drop(id_chk);
                 }
-                // For CommitUncertain, try to confirm via idempotent reconnect with saved keys
-                // before finalizing. Require explicit --accept-uncertain if issuer cannot confirm.
+                // For CommitUncertain, verify the staged enrollment BEFORE sending EnrollCommit
+                // on reconnect. Explicit mismatches always fail even with --accept-uncertain.
+                let mut adopt_reason: Option<String> = None;
                 if meta.state == PendingJoinState::CommitUncertain {
-                    let confirm_res: Result<(), String> = if pending_keys_path.exists() {
-                        let raw = Zeroizing::new(
-                            std::fs::read(&pending_keys_path).map_err(|e| e.to_string())?,
+                    enum UncertainConfirmError {
+                        UnreachableOrClosed(String),
+                        Mismatch(String),
+                    }
+                    let confirm_res: Result<(), UncertainConfirmError> = (|| {
+                        if !pending_keys_path.exists() {
+                            return Err(UncertainConfirmError::UnreachableOrClosed(
+                                "saved retry keys not found".to_owned(),
+                            ));
+                        }
+                        let raw =
+                            Zeroizing::new(std::fs::read(&pending_keys_path).map_err(|e| {
+                                UncertainConfirmError::UnreachableOrClosed(e.to_string())
+                            })?);
+                        let dto: Value = serde_json::from_slice(&raw).map_err(|e| {
+                            UncertainConfirmError::UnreachableOrClosed(e.to_string())
+                        })?;
+                        let ed_hex = dto["ed25519_pkcs8_hex"].as_str().ok_or_else(|| {
+                            UncertainConfirmError::UnreachableOrClosed(
+                                "missing ed25519 key".to_owned(),
+                            )
+                        })?;
+                        let x_hex = dto["x25519_secret_hex"].as_str().ok_or_else(|| {
+                            UncertainConfirmError::UnreachableOrClosed(
+                                "missing x25519 key".to_owned(),
+                            )
+                        })?;
+                        let ed_der = Zeroizing::new(
+                            decode_hex_bytes(ed_hex)
+                                .map_err(UncertainConfirmError::UnreachableOrClosed)?,
                         );
-                        let dto: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
-                        let ed_hex = dto["ed25519_pkcs8_hex"]
-                            .as_str()
-                            .ok_or_else(|| "missing ed25519 key".to_owned())?;
-                        let x_hex = dto["x25519_secret_hex"]
-                            .as_str()
-                            .ok_or_else(|| "missing x25519 key".to_owned())?;
-                        let ed_der = Zeroizing::new(decode_hex_bytes(ed_hex)?);
-                        let x_vec = Zeroizing::new(decode_hex_bytes(x_hex)?);
-                        let x_arr: [u8; 32] = x_vec
-                            .as_slice()
-                            .try_into()
-                            .map_err(|_| "invalid x25519 key len".to_owned())?;
-                        let ed_k =
-                            Ed25519Keypair::from_pkcs8_der(&ed_der).map_err(|e| e.to_string())?;
+                        let x_vec = Zeroizing::new(
+                            decode_hex_bytes(x_hex)
+                                .map_err(UncertainConfirmError::UnreachableOrClosed)?,
+                        );
+                        let x_arr: [u8; 32] = x_vec.as_slice().try_into().map_err(|_| {
+                            UncertainConfirmError::UnreachableOrClosed(
+                                "invalid x25519 key len".to_owned(),
+                            )
+                        })?;
+                        let ed_k = Ed25519Keypair::from_pkcs8_der(&ed_der).map_err(|e| {
+                            UncertainConfirmError::UnreachableOrClosed(e.to_string())
+                        })?;
                         let x_k = X25519Secret::from_bytes(x_arr);
                         let exp_leaf_sha = meta.leaf_cert_sha256_hex.clone();
-                        let exp_pin = parse_hex32(&meta.ca_pubkey_hash_hex)?;
+                        let exp_cluster_id = meta.cluster_id_hex.clone();
+                        let exp_admin_node = meta.admin_node.clone();
+                        let exp_pin = parse_hex32(&meta.ca_pubkey_hash_hex)
+                            .map_err(UncertainConfirmError::Mismatch)?;
+                        let mismatch_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+                        let mismatch_hook = mismatch_slot.clone();
                         let code_c = norm_code.clone();
                         let node_c = node.clone();
-                        let rt = build_rt()?;
+                        let rt = build_rt().map_err(UncertainConfirmError::UnreachableOrClosed)?;
                         rt.block_on(async move {
-                            let mut sock =
-                                TcpStream::connect(host).await.map_err(|e| e.to_string())?;
-                            let enrolled = run_invite_joiner_tcp_with_hooks(
+                            let mut sock = TcpStream::connect(host).await.map_err(|e| {
+                                UncertainConfirmError::UnreachableOrClosed(e.to_string())
+                            })?;
+                            let join_res = run_invite_joiner_tcp_with_hooks(
                                 &mut sock,
                                 InviteJoinerParams {
                                     invite_id: None,
@@ -1058,22 +1092,50 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                                     joiner_enc_x25519_pub: x_k.public_bytes(),
                                     now_unix: now,
                                 },
-                                |_| Ok(()),
+                                |enrolled| {
+                                    let got_leaf = to_lower_hex(&sha256(&enrolled.leaf_cert_der));
+                                    if got_leaf != exp_leaf_sha {
+                                        let msg = "reconnected leaf certificate hash does not match staged enrollment".to_owned();
+                                        *mismatch_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
+                                        return Err(msg);
+                                    }
+                                    if enrolled.cluster_id.to_hex() != exp_cluster_id {
+                                        let msg = "reconnected cluster_id does not match staged enrollment".to_owned();
+                                        *mismatch_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
+                                        return Err(msg);
+                                    }
+                                    if enrolled.admin_node.as_str() != exp_admin_node {
+                                        let msg = "reconnected admin_node does not match staged enrollment".to_owned();
+                                        *mismatch_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some(msg.clone());
+                                        return Err(msg);
+                                    }
+                                    Ok(())
+                                },
                                 || Ok(()),
                             )
-                            .await
-                            .map_err(|e| e.to_string())?;
-                            if to_lower_hex(&sha256(&enrolled.leaf_cert_der)) != exp_leaf_sha {
-                                return Err(
-                                    "reconnected leaf certificate hash does not match staged enrollment"
-                                        .to_owned(),
-                                );
+                            .await;
+                            if let Some(m) = mismatch_slot
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                            {
+                                return Err(UncertainConfirmError::Mismatch(m));
                             }
-                            Ok(())
+                            match join_res {
+                                Ok(_) => Ok(()),
+                                Err(OnboardingTransportError::RemoteError {
+                                    code:
+                                        OnboardingErrorCode::NameUnavailable
+                                        | OnboardingErrorCode::Conflict
+                                        | OnboardingErrorCode::SasMismatch,
+                                    message,
+                                }) => Err(UncertainConfirmError::Mismatch(message)),
+                                Err(e) => Err(UncertainConfirmError::UnreachableOrClosed(
+                                    e.to_string(),
+                                )),
+                            }
                         })
-                    } else {
-                        Err("saved retry keys not found".to_owned())
-                    };
+                    })();
                     match confirm_res {
                         Ok(()) => {
                             meta.state = PendingJoinState::Confirmed;
@@ -1082,16 +1144,23 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                             write_private_json_atomic(&meta_path, &val)
                                 .map_err(|e| err("save_failed", e))?;
                         }
-                        Err(e) if !flags.accept_uncertain => {
+                        Err(UncertainConfirmError::Mismatch(reason)) => {
+                            return Err(err("pending_join_mismatch", reason));
+                        }
+                        Err(UncertainConfirmError::UnreachableOrClosed(reason))
+                            if !flags.accept_uncertain =>
+                        {
                             return Err(err(
                                 "join_commit_uncertain",
                                 format!(
-                                    "pending join at '{}' is CommitUncertain and issuer could not confirm commit; re-run while invite is open, or pass --accept-uncertain after verifying enrollment on the cluster (or --reset-pending --force-reset to discard): {e}",
+                                    "pending join at '{}' is CommitUncertain and issuer could not confirm commit; re-run while invite is open, or pass --accept-uncertain after verifying enrollment on the cluster (or --reset-pending --force-reset to discard): {reason}",
                                     pending_dir.display()
                                 ),
                             ));
                         }
-                        Err(_) => {}
+                        Err(UncertainConfirmError::UnreachableOrClosed(reason)) => {
+                            adopt_reason = Some(reason);
+                        }
                     }
                 }
                 // Keep pending-join-meta.json intact across rename so move failures remain resumable.
@@ -1128,6 +1197,9 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                         "warning".to_owned(),
                         json!("resumed_from_commit_uncertain_verify_cluster_sync"),
                     );
+                    if let Some(reason) = adopt_reason {
+                        obj.insert("adopt_reason".to_owned(), json!(reason));
+                    }
                 }
                 print_ok(cmd_name, out, as_json);
                 return Ok(());
@@ -1148,15 +1220,21 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                             .to_owned(),
                     ));
                 }
-                if let (Some(exp_pin), Some(saved_pin)) =
-                    (ca_pin_hex_opt.as_deref(), dto["ca_pin_hex"].as_str())
-                    && saved_pin != exp_pin
-                {
-                    return Err(err(
-                        "pending_join_mismatch",
-                        "saved pending join keys belong to a different --ca-pin; pass --reset-keys only if no certificate was issued for the previous cluster"
-                            .to_owned(),
-                    ));
+                if let Some(saved_pin) = dto["ca_pin_hex"].as_str() {
+                    if let Some(ref exp_pin) = ca_pin_hex_opt {
+                        if saved_pin != exp_pin {
+                            return Err(err(
+                                "pending_join_mismatch",
+                                "saved pending join keys belong to a different --ca-pin; pass --reset-keys only if no certificate was issued for the previous cluster"
+                                    .to_owned(),
+                            ));
+                        }
+                    } else {
+                        let parsed =
+                            parse_hex32(saved_pin).map_err(|e| err("pending_join_corrupt", e))?;
+                        ca_pin = Some(parsed);
+                        ca_pin_hex_opt = Some(saved_pin.to_owned());
+                    }
                 }
                 let ed_hex = dto["ed25519_pkcs8_hex"]
                     .as_str()
@@ -1176,8 +1254,11 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                 let ed = Ed25519Keypair::from_pkcs8_der(&ed_der)
                     .map_err(|e| err("pending_join_corrupt", e.to_string()))?;
                 // Allow re-binding pre-stage retry keys to a corrected/fresh invite code while
-                // keeping node_name, ca_pin, and keypair identical.
-                if dto["invite_code_sha256"].as_str() != Some(code_sha_hex.as_str()) {
+                // keeping node_name, ca_pin, and keypair identical. Persist a newly supplied pin too.
+                let code_changed =
+                    dto["invite_code_sha256"].as_str() != Some(code_sha_hex.as_str());
+                let pin_added = dto["ca_pin_hex"].as_str().is_none() && ca_pin_hex_opt.is_some();
+                if code_changed || pin_added {
                     let mut updated = dto.clone();
                     if let Some(obj) = updated.as_object_mut() {
                         obj.insert("invite_code_sha256".to_owned(), json!(code_sha_hex));
