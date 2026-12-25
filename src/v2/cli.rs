@@ -3,13 +3,15 @@
 
 #![forbid(unsafe_code)]
 
-use crate::v2::admin_ipc::{AdminIpcCommand, call_admin_ipc, call_admin_ipc_invite};
+use crate::v2::admin_ipc::{
+    AdminIpcCommand, AdminIpcRevokeScope, call_admin_ipc, call_admin_ipc_invite,
+};
 use crate::v2::cli_contract::{WorkerJsonResponse, build_doctor_v2_report};
 use crate::v2::daemon::{
-    DEFAULT_CA_BACKUP_ITERATIONS, V2InitOptions, V2NodeConfig, V2ProfileDir, decode_pem,
-    default_v2_dir, export_v2_ca_backup, import_v2_ca_backup, init_v2_cluster,
-    is_profile_daemon_running, load_v2_identity_and_store, override_v2_recovery_single_peer,
-    promote_v2_issuer, revoke_v2_target, save_enrolled_v2_node,
+    DEFAULT_CA_BACKUP_ITERATIONS, ProfileAccess, V2InitOptions, V2NodeConfig, V2ProfileDir,
+    acquire_profile_access, decode_pem, default_v2_dir, export_v2_ca_backup, import_v2_ca_backup,
+    init_v2_cluster, load_known_peers, load_v2_identity_and_store,
+    override_v2_recovery_single_peer, promote_v2_issuer, revoke_v2_target, save_enrolled_v2_node,
 };
 use crate::v2::mcp_dialects::{
     ClientDialect, EditOp, EditOptions, TransportSpec, edit_client_config,
@@ -407,20 +409,80 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
             let bind_addr = flags
                 .bind
                 .unwrap_or_else(|| "0.0.0.0:0".parse().expect("valid SocketAddr"));
-            if is_profile_daemon_running(&pdir) {
-                let out = call_admin_ipc_invite(
-                    &pdir.ipc_path(),
-                    bind_addr.to_string(),
-                    flags.minutes.max(1),
-                    flags.uses.max(1),
-                    |listening| print_ok(cmd_name, listening, as_json),
-                )
-                .map_err(|(c, m)| err(&c, m))?;
-                print_ok(cmd_name, out, as_json);
-                return Ok(());
-            }
+            let _profile_lock = match acquire_profile_access(&pdir)
+                .map_err(|e| err("lock_error", e.to_string()))?
+            {
+                ProfileAccess::RunningDaemon => {
+                    let out = call_admin_ipc_invite(
+                        &pdir.ipc_path(),
+                        bind_addr.to_string(),
+                        flags.minutes.max(1),
+                        flags.uses.max(1),
+                        |listening| print_ok(cmd_name, listening, as_json),
+                    )
+                    .map_err(|(c, m)| err(&c, m))?;
+                    print_ok(cmd_name, out, as_json);
+                    return Ok(());
+                }
+                ProfileAccess::Offline(lock) => lock,
+            };
             let (cfg, id, store) = load_v2_identity_and_store(&dir, now)
                 .map_err(|e| err("load_failed", e.to_string()))?;
+            if !store.can_issue() {
+                return Err(err(
+                    "not_active_issuer",
+                    "node is not active issuer".to_owned(),
+                ));
+            }
+            let has_other_active_peers = {
+                let mut revoked = std::collections::BTreeSet::new();
+                let mut rcur = None;
+                while let Ok((page, has_more)) = store.revocations().page_after(rcur, 64) {
+                    for r in page {
+                        rcur = r.entry_digest().ok();
+                        if r.scope == RevocationScope::Node {
+                            revoked.insert(r.target_node);
+                        }
+                    }
+                    if !has_more {
+                        break;
+                    }
+                }
+                let mut others = std::collections::BTreeSet::new();
+                let mut icur = None;
+                while let Ok((page, has_more)) = store.issuances().page_after(icur, 64) {
+                    for ev in page {
+                        icur = ev.entry_digest().ok();
+                        if ev.node_name != id.local_node && !revoked.contains(&ev.node_name) {
+                            others.insert(ev.node_name);
+                        }
+                    }
+                    if !has_more {
+                        break;
+                    }
+                }
+                for s in &cfg.bootstrap_peers {
+                    if let Ok(n) = NodeName::parse(s)
+                        && n != id.local_node
+                        && !revoked.contains(&n)
+                    {
+                        others.insert(n);
+                    }
+                }
+                for n in load_known_peers(&pdir.known_peers_path()) {
+                    if n != id.local_node && !revoked.contains(&n) {
+                        others.insert(n);
+                    }
+                }
+                !others.is_empty()
+            };
+            if has_other_active_peers {
+                return Err(err(
+                    "not_ready",
+                    "other active peers exist; start the v2 daemon to sync IssuerEpochV2 before inviting"
+                        .to_owned(),
+                ));
+            }
             let Some(ca_key) = id.ca_key else {
                 return Err(err(
                     "not_admin",
@@ -684,12 +746,17 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
         "doctor" => {
             let dir = resolve_dir(flags.dir).map_err(|e| err("invalid_dir", e))?;
             let pdir = V2ProfileDir::new(&dir);
-            if is_profile_daemon_running(&pdir) {
-                let val = call_admin_ipc(&pdir.ipc_path(), AdminIpcCommand::Doctor)
-                    .map_err(|(c, m)| err(&c, m))?;
-                print_ok(cmd_name, val, as_json);
-                return Ok(());
-            }
+            let _profile_lock = match acquire_profile_access(&pdir)
+                .map_err(|e| err("lock_error", e.to_string()))?
+            {
+                ProfileAccess::RunningDaemon => {
+                    let val = call_admin_ipc(&pdir.ipc_path(), AdminIpcCommand::Doctor)
+                        .map_err(|(c, m)| err(&c, m))?;
+                    print_ok(cmd_name, val, as_json);
+                    return Ok(());
+                }
+                ProfileAccess::Offline(lock) => lock,
+            };
             let (cfg, _id, store) = load_v2_identity_and_store(&dir, now)
                 .map_err(|e| err("load_failed", e.to_string()))?;
             let mcp_addr = if cfg.mcp_http_enabled {
@@ -718,54 +785,59 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                         "expected issue|rotate|revoke|list".to_owned(),
                     )
                 })?;
-            if is_profile_daemon_running(&pdir) {
-                let cmd = match action {
-                    "issue" => {
-                        let agent = flags.agent.ok_or_else(|| {
-                            err("missing_agent", "--agent is required".to_owned())
-                        })?;
-                        AdminIpcCommand::TokenIssue {
-                            profile: flags.profile,
-                            agent,
-                            port: flags.port,
+            let _profile_lock = match acquire_profile_access(&pdir)
+                .map_err(|e| err("lock_error", e.to_string()))?
+            {
+                ProfileAccess::RunningDaemon => {
+                    let cmd = match action {
+                        "issue" => {
+                            let agent = flags.agent.ok_or_else(|| {
+                                err("missing_agent", "--agent is required".to_owned())
+                            })?;
+                            AdminIpcCommand::TokenIssue {
+                                profile: flags.profile,
+                                agent,
+                                port: flags.port,
+                            }
                         }
-                    }
-                    "rotate" => {
-                        let agent = flags.agent.ok_or_else(|| {
-                            err("missing_agent", "--agent is required".to_owned())
-                        })?;
-                        AdminIpcCommand::TokenRotate {
-                            profile: flags.profile,
-                            agent,
-                            port: flags.port,
-                            grace_secs: flags.grace_secs,
+                        "rotate" => {
+                            let agent = flags.agent.ok_or_else(|| {
+                                err("missing_agent", "--agent is required".to_owned())
+                            })?;
+                            AdminIpcCommand::TokenRotate {
+                                profile: flags.profile,
+                                agent,
+                                port: flags.port,
+                                grace_secs: flags.grace_secs,
+                            }
                         }
-                    }
-                    "revoke" => {
-                        if flags.token_id.is_none() && flags.agent.is_none() {
+                        "revoke" => {
+                            if flags.token_id.is_none() && flags.agent.is_none() {
+                                return Err(err(
+                                    "missing_target",
+                                    "specify --token-id or --agent".to_owned(),
+                                ));
+                            }
+                            AdminIpcCommand::TokenRevoke {
+                                token_id: flags.token_id,
+                                profile: flags.profile,
+                                agent: flags.agent,
+                            }
+                        }
+                        "list" => AdminIpcCommand::TokenList,
+                        other => {
                             return Err(err(
-                                "missing_target",
-                                "specify --token-id or --agent".to_owned(),
+                                "unknown_action",
+                                format!("unknown token action '{other}'"),
                             ));
                         }
-                        AdminIpcCommand::TokenRevoke {
-                            token_id: flags.token_id,
-                            profile: flags.profile,
-                            agent: flags.agent,
-                        }
-                    }
-                    "list" => AdminIpcCommand::TokenList,
-                    other => {
-                        return Err(err(
-                            "unknown_action",
-                            format!("unknown token action '{other}'"),
-                        ));
-                    }
-                };
-                let val = call_admin_ipc(&pdir.ipc_path(), cmd).map_err(|(c, m)| err(&c, m))?;
-                print_ok(cmd_name, val, as_json);
-                return Ok(());
-            }
+                    };
+                    let val = call_admin_ipc(&pdir.ipc_path(), cmd).map_err(|(c, m)| err(&c, m))?;
+                    print_ok(cmd_name, val, as_json);
+                    return Ok(());
+                }
+                ProfileAccess::Offline(lock) => lock,
+            };
             let mut tokens = TokenStore::open(pdir.tokens_path())
                 .map_err(|e| err("token_store_error", e.to_string()))?;
             match action {
@@ -950,20 +1022,24 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
             let reason = flags
                 .reason
                 .unwrap_or_else(|| "revoked by admin".to_owned());
-            if is_profile_daemon_running(&pdir) {
-                let scope_str = format!("{scope:?}").to_lowercase();
-                let out = call_admin_ipc(
-                    &pdir.ipc_path(),
-                    AdminIpcCommand::Revoke {
-                        target_node: target.as_str().to_owned(),
-                        scope: scope_str,
-                        reason,
-                    },
-                )
-                .map_err(|(c, m)| err(&c, m))?;
-                print_ok(cmd_name, out, as_json);
-                return Ok(());
-            }
+            let _profile_lock = match acquire_profile_access(&pdir)
+                .map_err(|e| err("lock_error", e.to_string()))?
+            {
+                ProfileAccess::RunningDaemon => {
+                    let out = call_admin_ipc(
+                        &pdir.ipc_path(),
+                        AdminIpcCommand::Revoke {
+                            target_node: target.as_str().to_owned(),
+                            scope: AdminIpcRevokeScope::from(scope),
+                            reason,
+                        },
+                    )
+                    .map_err(|(c, m)| err(&c, m))?;
+                    print_ok(cmd_name, out, as_json);
+                    return Ok(());
+                }
+                ProfileAccess::Offline(lock) => lock,
+            };
             let out = revoke_v2_target(&dir, target, scope, reason, now)
                 .map_err(|e| err("revoke_failed", e.to_string()))?;
             print_ok(cmd_name, out, as_json);
@@ -978,18 +1054,42 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                     let pass =
                         read_passphrase(flags.passphrase_env.as_deref(), "CA backup passphrase: ")
                             .map_err(|e| err("passphrase_error", e))?;
+                    let _profile_lock = match acquire_profile_access(&pdir)
+                        .map_err(|e| err("lock_error", e.to_string()))?
+                    {
+                        ProfileAccess::RunningDaemon => {
+                            let out = call_admin_ipc(
+                                &pdir.ipc_path(),
+                                AdminIpcCommand::CaExport {
+                                    out_file: file.display().to_string(),
+                                    passphrase: (*pass).clone(),
+                                    iterations: flags.iterations,
+                                },
+                            )
+                            .map_err(|(c, m)| err(&c, m))?;
+                            print_ok(cmd_name, out, as_json);
+                            return Ok(());
+                        }
+                        ProfileAccess::Offline(lock) => lock,
+                    };
                     let out = export_v2_ca_backup(&dir, file, &pass, flags.iterations, now)
                         .map_err(|e| err("ca_export_failed", e.to_string()))?;
                     print_ok(cmd_name, out, as_json);
                     Ok(())
                 }
                 Some("import") if flags.positional.len() == 2 => {
-                    if is_profile_daemon_running(&pdir) {
-                        return Err(err(
-                            "daemon_running",
-                            "stop the running v2 daemon before importing a CA backup".to_owned(),
-                        ));
-                    }
+                    let _profile_lock = match acquire_profile_access(&pdir)
+                        .map_err(|e| err("lock_error", e.to_string()))?
+                    {
+                        ProfileAccess::RunningDaemon => {
+                            return Err(err(
+                                "daemon_running",
+                                "stop the running v2 daemon before importing a CA backup"
+                                    .to_owned(),
+                            ));
+                        }
+                        ProfileAccess::Offline(lock) => lock,
+                    };
                     let file = Path::new(&flags.positional[1]);
                     let pass =
                         read_passphrase(flags.passphrase_env.as_deref(), "CA backup passphrase: ")
@@ -1000,12 +1100,17 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                     Ok(())
                 }
                 Some("promote") if flags.positional.len() == 1 => {
-                    if is_profile_daemon_running(&pdir) {
-                        let out = call_admin_ipc(&pdir.ipc_path(), AdminIpcCommand::CaPromote)
-                            .map_err(|(c, m)| err(&c, m))?;
-                        print_ok(cmd_name, out, as_json);
-                        return Ok(());
-                    }
+                    let _profile_lock = match acquire_profile_access(&pdir)
+                        .map_err(|e| err("lock_error", e.to_string()))?
+                    {
+                        ProfileAccess::RunningDaemon => {
+                            let out = call_admin_ipc(&pdir.ipc_path(), AdminIpcCommand::CaPromote)
+                                .map_err(|(c, m)| err(&c, m))?;
+                            print_ok(cmd_name, out, as_json);
+                            return Ok(());
+                        }
+                        ProfileAccess::Offline(lock) => lock,
+                    };
                     let out = promote_v2_issuer(&dir, now)
                         .map_err(|e| err("ca_promote_failed", e.to_string()))?;
                     print_ok(cmd_name, out, as_json);
@@ -1020,12 +1125,17 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
         "recover-override" => {
             let dir = resolve_dir(flags.dir).map_err(|e| err("invalid_dir", e))?;
             let pdir = V2ProfileDir::new(&dir);
-            if is_profile_daemon_running(&pdir) {
-                let out = call_admin_ipc(&pdir.ipc_path(), AdminIpcCommand::RecoverOverride)
-                    .map_err(|(c, m)| err(&c, m))?;
-                print_ok(cmd_name, out, as_json);
-                return Ok(());
-            }
+            let _profile_lock = match acquire_profile_access(&pdir)
+                .map_err(|e| err("lock_error", e.to_string()))?
+            {
+                ProfileAccess::RunningDaemon => {
+                    let out = call_admin_ipc(&pdir.ipc_path(), AdminIpcCommand::RecoverOverride)
+                        .map_err(|(c, m)| err(&c, m))?;
+                    print_ok(cmd_name, out, as_json);
+                    return Ok(());
+                }
+                ProfileAccess::Offline(lock) => lock,
+            };
             let out = override_v2_recovery_single_peer(&dir, now)
                 .map_err(|e| err("recover_override_failed", e.to_string()))?;
             print_ok(cmd_name, out, as_json);

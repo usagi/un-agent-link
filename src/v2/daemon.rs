@@ -622,9 +622,19 @@ pub fn save_x25519_keys(
     write_private_atomic(path, &bytes)
 }
 
-/// Exclusive OS advisory lock held for the lifetime of a running v2 daemon profile.
+/// Exclusive OS advisory lock held for the lifetime of a running v2 daemon profile
+/// or an offline mutating CLI command.
 pub struct ProfileLock {
     _file: File,
+}
+
+/// Result of atomically classifying a v2 profile's lock ownership before performing
+/// management operations.
+pub enum ProfileAccess {
+    /// No daemon is running; caller holds the exclusive lock until this value is dropped.
+    Offline(ProfileLock),
+    /// A live daemon currently holds the exclusive lock; caller must route via admin IPC.
+    RunningDaemon,
 }
 
 /// Acquire the exclusive profile lock before binding any ports or opening the daemon store.
@@ -639,9 +649,37 @@ pub fn try_acquire_profile_lock(pdir: &V2ProfileDir) -> Result<ProfileLock, V2Da
         opts.mode(0o600);
     }
     let file = opts.open(&path)?;
-    file.try_lock()
-        .map_err(|_| V2DaemonError::AlreadyRunning("another v2 daemon holds this profile lock"))?;
-    Ok(ProfileLock { _file: file })
+    match file.try_lock() {
+        Ok(()) => Ok(ProfileLock { _file: file }),
+        Err(fs::TryLockError::WouldBlock) => Err(V2DaemonError::AlreadyRunning(
+            "another v2 daemon holds this profile lock",
+        )),
+        Err(fs::TryLockError::Error(e)) => Err(V2DaemonError::Io(e)),
+    }
+}
+
+/// Atomically acquire the exclusive profile lock for offline operations or detect a
+/// running daemon (`WouldBlock`). Propagates I/O errors instead of assuming offline.
+pub fn acquire_profile_access(pdir: &V2ProfileDir) -> Result<ProfileAccess, V2DaemonError> {
+    if !pdir.root().exists() {
+        return Err(V2DaemonError::InvalidConfig(
+            "v2 profile directory does not exist".to_owned(),
+        ));
+    }
+    let path = pdir.lock_path();
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(ProfileAccess::Offline(ProfileLock { _file: file })),
+        Err(fs::TryLockError::WouldBlock) => Ok(ProfileAccess::RunningDaemon),
+        Err(fs::TryLockError::Error(e)) => Err(V2DaemonError::Io(e)),
+    }
 }
 
 /// Return `true` if a live v2 daemon currently holds this profile's exclusive lock.
@@ -653,7 +691,7 @@ pub fn is_profile_daemon_running(pdir: &V2ProfileDir) -> bool {
     let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(&path) else {
         return false;
     };
-    file.try_lock().is_err()
+    matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
 }
 
 /// Load active X25519 key and unexpired previous X25519 key (surviving daemon restarts).
@@ -1127,21 +1165,16 @@ fn collect_all_issuances(store: &V2Store) -> Result<Vec<IssuanceEventV2>, V2Daem
     Ok(out)
 }
 
-/// Export an encrypted `CaBackupV2` container without overwriting an existing file.
-pub fn export_v2_ca_backup(
-    dir: &Path,
+#[allow(clippy::too_many_arguments)]
+fn export_v2_ca_backup_from_state(
+    pdir: &V2ProfileDir,
+    cluster_id: ClusterId,
+    ca_key: &Ed25519Keypair,
+    store: &V2Store,
     out_file: &Path,
     passphrase: &str,
     iterations: u32,
-    now_unix: u64,
 ) -> Result<Value, V2DaemonError> {
-    let pdir = V2ProfileDir::new(dir);
-    let (_cfg, id, store) = load_v2_identity_and_store(dir, now_unix)?;
-    let Some(ca_key) = id.ca_key else {
-        return Err(V2DaemonError::InvalidConfig(
-            "CA private key is required to export a backup".to_owned(),
-        ));
-    };
     let issuer_epoch = store
         .issuer_epochs()
         .current_active()
@@ -1151,11 +1184,11 @@ pub fn export_v2_ca_backup(
         .latest_cert_epoch()
         .cloned()
         .ok_or_else(|| V2DaemonError::InvalidConfig("no cert epoch in store".to_owned()))?;
-    let issuance_events = collect_all_issuances(&store)?;
-    let revocation_entries = collect_all_revocations(&store)?;
+    let issuance_events = collect_all_issuances(store)?;
+    let revocation_entries = collect_all_revocations(store)?;
     let ca_pem = fs::read(pdir.ca_cert_path())?;
     let plain = CaBackupPlaintextV2 {
-        cluster_id: id.cluster_id,
+        cluster_id,
         ca_pem,
         ca_key_pkcs8: ca_key.to_pkcs8_der().to_vec(),
         issuer_epoch: issuer_epoch.clone(),
@@ -1172,6 +1205,32 @@ pub fn export_v2_ca_backup(
         "issuances": plain.issuance_events.len(),
         "revocations": plain.revocation_entries.len(),
     }))
+}
+
+/// Export an encrypted `CaBackupV2` container without overwriting an existing file.
+pub fn export_v2_ca_backup(
+    dir: &Path,
+    out_file: &Path,
+    passphrase: &str,
+    iterations: u32,
+    now_unix: u64,
+) -> Result<Value, V2DaemonError> {
+    let pdir = V2ProfileDir::new(dir);
+    let (_cfg, id, store) = load_v2_identity_and_store(dir, now_unix)?;
+    let Some(ca_key) = id.ca_key else {
+        return Err(V2DaemonError::InvalidConfig(
+            "CA private key is required to export a backup".to_owned(),
+        ));
+    };
+    export_v2_ca_backup_from_state(
+        &pdir,
+        id.cluster_id,
+        &ca_key,
+        &store,
+        out_file,
+        passphrase,
+        iterations,
+    )
 }
 
 /// Restore an encrypted `CaBackupV2` container onto an EXISTING enrolled member node profile
@@ -1212,9 +1271,7 @@ pub fn import_v2_ca_backup(
     }
     store.insert_cert_epoch(restored.plain.cert_epoch.clone())?;
     store.insert_issuer_epoch(restored.plain.issuer_epoch.clone())?;
-    if store.trust_state() != DaemonTrustState::RecoverySyncOnly {
-        store.enter_restored_hold()?;
-    }
+    store.mark_restored_standby()?;
     let can_issue = store.can_issue();
     let trust_state_str = match store.trust_state() {
         DaemonTrustState::RecoverySyncOnly => "recovery_sync_only",
@@ -1290,32 +1347,30 @@ pub fn override_v2_recovery_single_peer(dir: &Path, now_unix: u64) -> Result<Val
     }))
 }
 
-/// Sign and persist a revocation entry using the admin CA key.
-pub fn revoke_v2_target(
-    dir: &Path,
+#[allow(clippy::too_many_arguments)]
+fn sign_and_insert_revocation(
+    store: &mut V2Store,
+    ca_key: &Ed25519Keypair,
+    cluster_id: ClusterId,
+    local_node: NodeName,
     target_node: NodeName,
     scope: RevocationScope,
     reason: String,
     now_unix: u64,
 ) -> Result<Value, V2DaemonError> {
-    let (_cfg, id, mut store) = load_v2_identity_and_store(dir, now_unix)?;
-    let Some(ca_key) = id.ca_key else {
-        return Err(V2DaemonError::InvalidConfig(
-            "CA private key is required to issue revocations".to_owned(),
-        ));
-    };
     let (pubkey_hash, cert_serial, cert_not_after) = match scope {
         RevocationScope::Node => (None, None, 0),
         RevocationScope::Pubkey => {
-            let ev = find_latest_issuance(&store, &target_node).ok_or_else(|| {
+            let ev = find_latest_issuance(store, &target_node).ok_or_else(|| {
                 V2DaemonError::InvalidConfig(format!(
                     "no issuance record found for node '{target_node}'"
                 ))
             })?;
-            (Some(ev.current_pubkey_sha256), None, ev.not_after)
+            // protocol §6.4: cert_not_after MUST be 0 when scope != Certificate.
+            (Some(ev.current_pubkey_sha256), None, 0)
         }
         RevocationScope::Certificate => {
-            let ev = find_latest_issuance(&store, &target_node).ok_or_else(|| {
+            let ev = find_latest_issuance(store, &target_node).ok_or_else(|| {
                 V2DaemonError::InvalidConfig(format!(
                     "no issuance record found for node '{target_node}'"
                 ))
@@ -1324,13 +1379,13 @@ pub fn revoke_v2_target(
         }
     };
     let entry = RevocationEntryV2::sign(
-        &ca_key,
-        id.cluster_id,
+        ca_key,
+        cluster_id,
         scope,
         target_node.clone(),
         pubkey_hash,
         cert_serial,
-        id.local_node,
+        local_node,
         now_unix,
         reason.clone(),
         cert_not_after,
@@ -1345,6 +1400,32 @@ pub fn revoke_v2_target(
         "result": format!("{result:?}"),
         "revocation_count": store.revocations().len(),
     }))
+}
+
+/// Sign and persist a revocation entry using the admin CA key.
+pub fn revoke_v2_target(
+    dir: &Path,
+    target_node: NodeName,
+    scope: RevocationScope,
+    reason: String,
+    now_unix: u64,
+) -> Result<Value, V2DaemonError> {
+    let (_cfg, id, mut store) = load_v2_identity_and_store(dir, now_unix)?;
+    let Some(ca_key) = id.ca_key else {
+        return Err(V2DaemonError::InvalidConfig(
+            "CA private key is required to issue revocations".to_owned(),
+        ));
+    };
+    sign_and_insert_revocation(
+        &mut store,
+        &ca_key,
+        id.cluster_id,
+        id.local_node,
+        target_node,
+        scope,
+        reason,
+        now_unix,
+    )
 }
 
 fn find_latest_issuance(store: &V2Store, target: &NodeName) -> Option<IssuanceEventV2> {
@@ -1370,6 +1451,7 @@ pub struct V2DaemonOptions {
     pub info_publish_interval: Duration,
     pub sync_interval: Duration,
     pub maintenance_interval: Duration,
+    pub issuer_isolation_timeout_secs: u64,
     pub outbox_cfg: OutboxWorkerConfig,
     pub clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
@@ -1380,10 +1462,135 @@ impl Default for V2DaemonOptions {
             info_publish_interval: Duration::from_secs(30),
             sync_interval: Duration::from_secs(15),
             maintenance_interval: Duration::from_secs(60),
+            issuer_isolation_timeout_secs: 3_600,
             outbox_cfg: OutboxWorkerConfig::default(),
             clock: Arc::new(system_now_unix),
         }
     }
+}
+
+#[derive(Debug, Clone, Default)]
+struct SyncPassOutcome {
+    synced_any: bool,
+    synced_issuer_epoch: bool,
+    active_peer_count: usize,
+    probed_peers: usize,
+    reachable_peers: usize,
+}
+
+#[derive(Debug, Clone)]
+struct IssuerReadinessState {
+    last_issuer_epoch_sync_at: Option<u64>,
+    synced_issuer_epoch: u64,
+    all_known_peers_unreachable: bool,
+    isolation_timeout_secs: u64,
+}
+
+impl IssuerReadinessState {
+    fn new(isolation_timeout_secs: u64) -> Self {
+        Self {
+            last_issuer_epoch_sync_at: None,
+            synced_issuer_epoch: 0,
+            all_known_peers_unreachable: false,
+            isolation_timeout_secs,
+        }
+    }
+
+    fn is_ready(
+        &self,
+        store: &V2Store,
+        active_known_peers: &BTreeSet<NodeName>,
+        now_unix: u64,
+    ) -> bool {
+        if !store.can_issue() {
+            return false;
+        }
+        if active_known_peers.is_empty() {
+            return true;
+        }
+        let cur_epoch = store
+            .issuer_epochs()
+            .current_active()
+            .ok()
+            .flatten()
+            .map_or(0, |e| e.issuer_epoch);
+        self.last_issuer_epoch_sync_at.is_some_and(|ts| {
+            cur_epoch == self.synced_issuer_epoch
+                && now_unix.saturating_sub(ts) <= self.isolation_timeout_secs
+        })
+    }
+
+    fn record_sync_pass(&mut self, store: &V2Store, outcome: &SyncPassOutcome, now_unix: u64) {
+        let cur_epoch = store
+            .issuer_epochs()
+            .current_active()
+            .ok()
+            .flatten()
+            .map_or(0, |e| e.issuer_epoch);
+        if outcome.synced_issuer_epoch {
+            self.last_issuer_epoch_sync_at = Some(now_unix);
+            self.synced_issuer_epoch = cur_epoch;
+            self.all_known_peers_unreachable = false;
+        } else if outcome.active_peer_count > 0
+            && outcome.probed_peers >= outcome.active_peer_count
+            && outcome.reachable_peers == 0
+        {
+            self.all_known_peers_unreachable = true;
+            self.synced_issuer_epoch = cur_epoch;
+            self.last_issuer_epoch_sync_at = Some(now_unix);
+        } else if outcome.reachable_peers > 0 {
+            self.all_known_peers_unreachable = false;
+        }
+    }
+
+    fn on_local_promote(&mut self, next_epoch: u64) {
+        if self.last_issuer_epoch_sync_at.is_some() {
+            self.synced_issuer_epoch = next_epoch;
+        }
+    }
+}
+
+fn compute_active_known_peers(
+    pdir: &V2ProfileDir,
+    runtime: &V2DaemonRuntime,
+    bootstrap_peers: &[NodeName],
+) -> BTreeSet<NodeName> {
+    let local_node = runtime
+        .identity
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .local_node
+        .clone();
+    let (revoked_peers, issuances) = {
+        let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rev_set = BTreeSet::new();
+        if let Ok(revs) = collect_all_revocations(&s) {
+            for rev in revs {
+                if rev.scope == RevocationScope::Node {
+                    rev_set.insert(rev.target_node);
+                }
+            }
+        }
+        let iss = collect_all_issuances(&s).unwrap_or_default();
+        (rev_set, iss)
+    };
+    let mut active = BTreeSet::new();
+    for ev in issuances {
+        if ev.node_name != local_node && !revoked_peers.contains(&ev.node_name) {
+            active.insert(ev.node_name);
+        }
+    }
+    for n in bootstrap_peers {
+        if n != &local_node && !revoked_peers.contains(n) {
+            active.insert(n.clone());
+        }
+    }
+    for n in load_known_peers(&pdir.known_peers_path()) {
+        if n != local_node && !revoked_peers.contains(&n) {
+            active.insert(n);
+        }
+    }
+    active
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1410,8 +1617,6 @@ struct ZenohLiveManager {
     backoff: un_agent_link_zenoh::ReloadBackoffState,
     base_mode: un_agent_link_zenoh::ConnectionMode,
     active_fingerprint: AclFingerprint,
-    initial_sync_done: bool,
-    has_known_peers: bool,
 }
 
 #[cfg(feature = "zenoh")]
@@ -1478,27 +1683,22 @@ async fn sync_live_reload_if_needed(
     pdir: &V2ProfileDir,
     runtime: &Arc<V2DaemonRuntime>,
     swappable: &Arc<SwappableOutboundTransport>,
+    readiness: &Arc<Mutex<IssuerReadinessState>>,
     bootstrap_peers: &[NodeName],
     clock: &Arc<dyn Fn() -> u64 + Send + Sync>,
     force_reload: bool,
-    mark_initial_sync_done: bool,
 ) -> Result<bool, V2DaemonError> {
     let (allowed_peers, revoked_peers, fp) = compute_acl_inputs(pdir, runtime, bootstrap_peers)?;
     let now_unix = clock();
     let now_ms = now_unix.saturating_mul(1_000);
+    let desired_issuer_active = {
+        let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+        readiness
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_ready(&s, &allowed_peers, now_unix)
+    };
     let mut mgr = mgr_arc.lock().await;
-    if mark_initial_sync_done {
-        mgr.initial_sync_done = true;
-    }
-    if !allowed_peers.is_empty() {
-        mgr.has_known_peers = true;
-    }
-    let can_issue = runtime
-        .store
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .can_issue();
-    let desired_issuer_active = can_issue && (!mgr.has_known_peers || mgr.initial_sync_done);
     let needs_reload = force_reload || mgr.active_fingerprint != fp;
     if !needs_reload {
         if let Some(ref ctrl) = mgr.controller {
@@ -1603,6 +1803,7 @@ pub struct V2DaemonHandle {
     rpc_timeout: Duration,
     in_flight_lease_secs: u64,
     pending_x25519_flush: Arc<AtomicBool>,
+    readiness: Arc<Mutex<IssuerReadinessState>>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     pdir: V2ProfileDir,
     bootstrap_peers: Vec<NodeName>,
@@ -1683,7 +1884,7 @@ impl V2DaemonHandle {
     /// Run one anti-entropy `StateSync` pass against known/bootstrap/discovered peers,
     /// advancing trust state with verified evidence and triggering live Zenoh reload on change.
     pub async fn sync_peers_once(&self) {
-        let synced = sync_with_known_peers_once(
+        let outcome = sync_with_known_peers_once(
             &self.runtime,
             self.transport.as_ref(),
             self.rpc_timeout,
@@ -1693,6 +1894,14 @@ impl V2DaemonHandle {
             false,
         )
         .await;
+        {
+            let now = (self.clock)();
+            let s = self.runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+            self.readiness
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_sync_pass(&s, &outcome, now);
+        }
         #[cfg(feature = "zenoh")]
         if let Some(ref mgr) = self.zenoh_mgr {
             let _ = sync_live_reload_if_needed(
@@ -1700,15 +1909,15 @@ impl V2DaemonHandle {
                 &self.pdir,
                 &self.runtime,
                 &self.transport,
+                &self.readiness,
                 &self.bootstrap_peers,
                 &self.clock,
                 false,
-                synced,
             )
             .await;
         }
         #[cfg(not(feature = "zenoh"))]
-        let _ = synced;
+        let _ = outcome.synced_any;
     }
 
     /// Run certificate auto-renewal if threshold or epoch update requires it.
@@ -1719,6 +1928,7 @@ impl V2DaemonHandle {
             &self.transport,
             #[cfg(feature = "zenoh")]
             self.zenoh_mgr.as_ref(),
+            &self.readiness,
             &self.bootstrap_peers,
             self.rpc_timeout,
             &self.clock,
@@ -1884,7 +2094,7 @@ async fn sync_with_known_peers_once(
     known_peers_path: &Path,
     bootstrap_peers: &[NodeName],
     respect_backoff: bool,
-) -> bool {
+) -> SyncPassOutcome {
     let (cluster_id, local_node) = {
         let id = runtime.identity.read().unwrap_or_else(|e| e.into_inner());
         (id.cluster_id, id.local_node.clone())
@@ -1982,7 +2192,10 @@ async fn sync_with_known_peers_once(
         candidate_set.into_iter().collect()
     };
 
-    let mut any_synced = false;
+    let mut outcome = SyncPassOutcome {
+        active_peer_count: peer_list.len(),
+        ..SyncPassOutcome::default()
+    };
     let mut synced_peers = Vec::new();
     for peer in peer_list {
         let now_start = clock();
@@ -1996,6 +2209,8 @@ async fn sync_with_known_peers_once(
         {
             continue;
         }
+        outcome.probed_peers = outcome.probed_peers.saturating_add(1);
+        let mut peer_reachable = false;
         let mut rev_cursor = persisted.as_ref().and_then(|r| r.rev_cursor);
         let mut iss_cursor = persisted.as_ref().and_then(|r| r.iss_cursor);
         let mut cycle_id = persisted.as_ref().map_or(0, |r| r.cycle_id);
@@ -2034,6 +2249,7 @@ async fn sync_with_known_peers_once(
                 hit_page_cap = false;
                 break;
             };
+            peer_reachable = true;
             let Ok(step) = runtime.apply_state_sync_reply(
                 &reply_bytes,
                 &peer,
@@ -2059,7 +2275,10 @@ async fn sync_with_known_peers_once(
                     && let Some(ref ev) = step.verified_sync
                 {
                     converged_this_peer = true;
-                    any_synced = true;
+                    outcome.synced_any = true;
+                    if ev.has_issuer_epoch {
+                        outcome.synced_issuer_epoch = true;
+                    }
                     synced_peers.push(peer.clone());
                     let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
                     match s.trust_state() {
@@ -2067,7 +2286,7 @@ async fn sync_with_known_peers_once(
                             let _ = s.complete_bootstrap_sync_verified(ev);
                         }
                         DaemonTrustState::RecoverySyncOnly => {
-                            let _ = s.complete_recovery_sync(false, clock());
+                            let _ = s.complete_recovery_sync_verified(ev, clock());
                         }
                         DaemonTrustState::RestoredHold => {
                             let _ = s.complete_restored_sync_verified(ev);
@@ -2077,6 +2296,9 @@ async fn sync_with_known_peers_once(
                 }
                 break;
             }
+        }
+        if peer_reachable {
+            outcome.reachable_peers = outcome.reachable_peers.saturating_add(1);
         }
 
         let now_end = clock();
@@ -2110,7 +2332,7 @@ async fn sync_with_known_peers_once(
         }
     }
     merge_known_peers(known_peers_path, &local_node, &synced_peers);
-    any_synced
+    outcome
 }
 
 fn load_pending_renewal_file(path: &Path) -> Option<([u8; 16], u64, Ed25519Keypair, X25519Secret)> {
@@ -2198,6 +2420,7 @@ async fn run_auto_renewal_once(
     runtime: &Arc<V2DaemonRuntime>,
     swappable: &Arc<SwappableOutboundTransport>,
     #[cfg(feature = "zenoh")] zenoh_mgr: Option<&Arc<tokio::sync::Mutex<ZenohLiveManager>>>,
+    readiness: &Arc<Mutex<IssuerReadinessState>>,
     bootstrap_peers: &[NodeName],
     rpc_timeout: Duration,
     clock: &Arc<dyn Fn() -> u64 + Send + Sync>,
@@ -2240,8 +2463,19 @@ async fn run_auto_renewal_once(
         return Ok(false);
     }
 
-    // Case A: Local active issuer self-renews directly.
+    // Case A: Local active issuer self-renews directly once issuer readiness holds.
     if can_issue && has_ca_key {
+        let active_peers = compute_active_known_peers(pdir, runtime, bootstrap_peers);
+        let issuer_ready = {
+            let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+            readiness
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_ready(&s, &active_peers, now)
+        };
+        if !issuer_ready {
+            return Ok(false);
+        }
         let ca_seed = {
             let id = runtime.identity.read().unwrap_or_else(|e| e.into_inner());
             id.ca_key.as_ref().map(|k| *k.seed_bytes())
@@ -2343,10 +2577,10 @@ async fn run_auto_renewal_once(
                 pdir,
                 runtime,
                 swappable,
+                readiness,
                 bootstrap_peers,
                 clock,
                 true,
-                false,
             )
             .await;
         }
@@ -2488,10 +2722,10 @@ async fn run_auto_renewal_once(
             pdir,
             runtime,
             swappable,
+            readiness,
             bootstrap_peers,
             clock,
             true,
-            false,
         )
         .await;
     }
@@ -2594,6 +2828,7 @@ fn build_admin_ipc_handler(
     runtime: Arc<V2DaemonRuntime>,
     swappable: Arc<SwappableOutboundTransport>,
     #[cfg(feature = "zenoh")] zenoh_mgr: Option<Arc<tokio::sync::Mutex<ZenohLiveManager>>>,
+    readiness: Arc<Mutex<IssuerReadinessState>>,
     mcp_handle: Arc<Mutex<Option<McpHttpHandle>>>,
     mcp_addr: Option<SocketAddr>,
     latest_maintenance: Arc<Mutex<Option<MaintenanceReport>>>,
@@ -2607,13 +2842,14 @@ fn build_admin_ipc_handler(
         let swappable = swappable.clone();
         #[cfg(feature = "zenoh")]
         let zenoh_mgr = zenoh_mgr.clone();
+        let readiness = readiness.clone();
         let mcp_handle = mcp_handle.clone();
         let latest_maintenance = latest_maintenance.clone();
         let bootstrap_peers = bootstrap_peers.clone();
         let clock = clock.clone();
         Box::pin(async move {
             #[cfg(not(feature = "zenoh"))]
-            let _ = (&pdir, &swappable, &bootstrap_peers);
+            let _ = &swappable;
             let now = clock();
             match cmd {
                 AdminIpcCommand::Doctor => {
@@ -2654,20 +2890,7 @@ fn build_admin_ipc_handler(
                             return;
                         }
                     };
-                    let scope_val = match scope.as_str() {
-                        "node" => RevocationScope::Node,
-                        "pubkey" => RevocationScope::Pubkey,
-                        "cert" => RevocationScope::Certificate,
-                        other => {
-                            let _ = sink
-                                .send(&AdminIpcResponse::err(
-                                    "invalid_scope",
-                                    format!("unknown scope '{other}'"),
-                                ))
-                                .await;
-                            return;
-                        }
-                    };
+                    let scope_val = RevocationScope::from(scope);
                     let ca_seed = {
                         let id = runtime.identity.read().unwrap_or_else(|e| e.into_inner());
                         id.ca_key.as_ref().map(|k| *k.seed_bytes())
@@ -2686,57 +2909,14 @@ fn build_admin_ipc_handler(
                         (id.cluster_id, id.local_node.clone())
                     };
                     let ca_key = Ed25519Keypair::from_seed(seed);
-                    let res = (|| -> Result<Value, V2DaemonError> {
+                    // protocol §6.3: any CA-capable admin (including standby) may sign emergency revocations.
+                    let res = {
                         let mut store = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-                        if !store.can_issue() {
-                            return Err(V2DaemonError::InvalidConfig(
-                                "node is not active issuer; promote before revoking".to_owned(),
-                            ));
-                        }
-                        let (pubkey_hash, cert_serial, cert_not_after) = match scope_val {
-                            RevocationScope::Node => (None, None, 0),
-                            RevocationScope::Pubkey => {
-                                let ev =
-                                    find_latest_issuance(&store, &target).ok_or_else(|| {
-                                        V2DaemonError::InvalidConfig(format!(
-                                            "no issuance found for node '{target}'"
-                                        ))
-                                    })?;
-                                (Some(ev.current_pubkey_sha256), None, ev.not_after)
-                            }
-                            RevocationScope::Certificate => {
-                                let ev =
-                                    find_latest_issuance(&store, &target).ok_or_else(|| {
-                                        V2DaemonError::InvalidConfig(format!(
-                                            "no issuance found for node '{target}'"
-                                        ))
-                                    })?;
-                                (None, Some(ev.cert_serial), ev.not_after)
-                            }
-                        };
-                        let entry = RevocationEntryV2::sign(
-                            &ca_key,
-                            cluster_id,
-                            scope_val,
-                            target.clone(),
-                            pubkey_hash,
-                            cert_serial,
-                            local_node,
+                        sign_and_insert_revocation(
+                            &mut store, &ca_key, cluster_id, local_node, target, scope_val, reason,
                             now,
-                            reason.clone(),
-                            cert_not_after,
-                        )?;
-                        let digest = to_lower_hex(&entry.entry_digest()?);
-                        let ins = store.insert_revocation(entry, now)?;
-                        Ok(json!({
-                            "target_node": target.as_str(),
-                            "scope": format!("{scope_val:?}").to_lowercase(),
-                            "reason": reason,
-                            "entry_digest_hex": digest,
-                            "result": format!("{ins:?}"),
-                            "revocation_count": store.revocations().len(),
-                        }))
-                    })();
+                        )
+                    };
                     match res {
                         Ok(val) => {
                             #[cfg(feature = "zenoh")]
@@ -2746,9 +2926,9 @@ fn build_admin_ipc_handler(
                                     &pdir,
                                     &runtime,
                                     &swappable,
+                                    &readiness,
                                     &bootstrap_peers,
                                     &clock,
-                                    false,
                                     false,
                                 )
                                 .await;
@@ -2955,6 +3135,10 @@ fn build_admin_ipc_handler(
                             now,
                         )?;
                         store.promote_active_issuer(epoch)?;
+                        readiness
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .on_local_promote(next_epoch);
                         Ok(json!({
                             "active_issuer_node": local_node.as_str(),
                             "issuer_epoch": next_epoch,
@@ -2970,9 +3154,9 @@ fn build_admin_ipc_handler(
                                     &pdir,
                                     &runtime,
                                     &swappable,
+                                    &readiness,
                                     &bootstrap_peers,
                                     &clock,
-                                    false,
                                     false,
                                 )
                                 .await;
@@ -2982,6 +3166,49 @@ fn build_admin_ipc_handler(
                         Err(e) => {
                             let _ = sink
                                 .send(&AdminIpcResponse::err("ca_promote_failed", e.to_string()))
+                                .await;
+                        }
+                    }
+                }
+                AdminIpcCommand::CaExport {
+                    out_file,
+                    passphrase,
+                    iterations,
+                } => {
+                    let pass = Zeroizing::new(passphrase);
+                    let (ca_seed, cluster_id) = {
+                        let id = runtime.identity.read().unwrap_or_else(|e| e.into_inner());
+                        (id.ca_key.as_ref().map(|k| *k.seed_bytes()), id.cluster_id)
+                    };
+                    let Some(seed) = ca_seed else {
+                        let _ = sink
+                            .send(&AdminIpcResponse::err(
+                                "ca_export_failed",
+                                "CA private key is required to export a backup",
+                            ))
+                            .await;
+                        return;
+                    };
+                    let ca_key = Ed25519Keypair::from_seed(seed);
+                    let res = {
+                        let store = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+                        export_v2_ca_backup_from_state(
+                            &pdir,
+                            cluster_id,
+                            &ca_key,
+                            &store,
+                            Path::new(&out_file),
+                            &pass,
+                            iterations,
+                        )
+                    };
+                    match res {
+                        Ok(val) => {
+                            let _ = sink.send(&AdminIpcResponse::ok(val)).await;
+                        }
+                        Err(e) => {
+                            let _ = sink
+                                .send(&AdminIpcResponse::err("ca_export_failed", e.to_string()))
                                 .await;
                         }
                     }
@@ -3005,9 +3232,9 @@ fn build_admin_ipc_handler(
                                     &pdir,
                                     &runtime,
                                     &swappable,
+                                    &readiness,
                                     &bootstrap_peers,
                                     &clock,
-                                    false,
                                     false,
                                 )
                                 .await;
@@ -3043,29 +3270,31 @@ fn build_admin_ipc_handler(
                             .await;
                         return;
                     };
-                    #[cfg(feature = "zenoh")]
-                    if let Some(ref mgr) = zenoh_mgr {
-                        let g = mgr.lock().await;
-                        if g.has_known_peers && !g.initial_sync_done {
-                            let _ = sink
-                                .send(&AdminIpcResponse::err(
-                                    "not_ready",
-                                    "active issuer must complete initial peer sync before inviting",
-                                ))
-                                .await;
-                            return;
-                        }
-                    }
-                    let can_issue = runtime
-                        .store
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .can_issue();
+                    let active_peers =
+                        compute_active_known_peers(&pdir, &runtime, &bootstrap_peers);
+                    let (can_issue, issuer_ready) = {
+                        let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+                        let can = s.can_issue();
+                        let ready = readiness
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_ready(&s, &active_peers, now);
+                        (can, ready)
+                    };
                     if !can_issue {
                         let _ = sink
                             .send(&AdminIpcResponse::err(
                                 "not_active_issuer",
                                 "node is not active issuer",
+                            ))
+                            .await;
+                        return;
+                    }
+                    if !issuer_ready {
+                        let _ = sink
+                            .send(&AdminIpcResponse::err(
+                                "not_ready",
+                                "active issuer must complete peer epoch sync before inviting",
                             ))
                             .await;
                         return;
@@ -3179,9 +3408,9 @@ fn build_admin_ipc_handler(
                                         &pdir,
                                         &runtime,
                                         &swappable,
+                                        &readiness,
                                         &bootstrap_peers,
                                         &clock,
-                                        false,
                                         false,
                                     )
                                     .await;
@@ -3267,6 +3496,9 @@ async fn start_v2_daemon_core(
         .collect();
     let known_peers_path = pdir.known_peers_path();
 
+    let readiness = Arc::new(Mutex::new(IssuerReadinessState::new(
+        opts.issuer_isolation_timeout_secs,
+    )));
     let ipc_handler = build_admin_ipc_handler(
         pdir.clone(),
         cfg.clone(),
@@ -3274,6 +3506,7 @@ async fn start_v2_daemon_core(
         transport.clone(),
         #[cfg(feature = "zenoh")]
         zenoh_mgr.clone(),
+        readiness.clone(),
         mcp_handle.clone(),
         mcp_addr,
         latest_maintenance.clone(),
@@ -3302,6 +3535,7 @@ async fn start_v2_daemon_core(
         let bp = bootstrap_peers.clone();
         let mcp_c = mcp_handle.clone();
         let flush_x = pending_x25519_flush.clone();
+        let readiness_c = readiness.clone();
         #[cfg(feature = "zenoh")]
         let mgr_c = zenoh_mgr.clone();
         let info_iv = opts.info_publish_interval.max(Duration::from_millis(50));
@@ -3346,15 +3580,23 @@ async fn start_v2_daemon_core(
                         publish_and_discover_once(&r, t.as_ref(), rpc_timeout, now_i, &kp_path).await;
                     }
                     _ = sync_tick.tick() => {
-                        let synced = sync_with_known_peers_once(&r, t.as_ref(), rpc_timeout, &clk, &kp_path, &bp, true).await;
+                        let outcome = sync_with_known_peers_once(&r, t.as_ref(), rpc_timeout, &clk, &kp_path, &bp, true).await;
+                        {
+                            let now_s = clk();
+                            let s = r.store.lock().unwrap_or_else(|e| e.into_inner());
+                            readiness_c
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .record_sync_pass(&s, &outcome, now_s);
+                        }
                         #[cfg(feature = "zenoh")]
                         if let Some(ref mgr) = mgr_c {
                             let _ = sync_live_reload_if_needed(
-                                mgr, &pdir_c, &r, &t, &bp, &clk, false, synced,
+                                mgr, &pdir_c, &r, &t, &readiness_c, &bp, &clk, false,
                             ).await;
                         }
                         #[cfg(not(feature = "zenoh"))]
-                        let _ = synced;
+                        let _ = outcome.synced_any;
                     }
                     _ = maint_tick.tick() => {
                         let now_m = clk();
@@ -3384,6 +3626,7 @@ async fn start_v2_daemon_core(
                             &t,
                             #[cfg(feature = "zenoh")]
                             mgr_c.as_ref(),
+                            &readiness_c,
                             &bp,
                             rpc_timeout,
                             &clk,
@@ -3392,7 +3635,7 @@ async fn start_v2_daemon_core(
                         #[cfg(feature = "zenoh")]
                         if let Some(ref mgr) = mgr_c {
                             let _ = sync_live_reload_if_needed(
-                                mgr, &pdir_c, &r, &t, &bp, &clk, false, false,
+                                mgr, &pdir_c, &r, &t, &readiness_c, &bp, &clk, false,
                             ).await;
                         }
                     }
@@ -3418,6 +3661,7 @@ async fn start_v2_daemon_core(
         rpc_timeout: opts.outbox_cfg.rpc_timeout,
         in_flight_lease_secs,
         pending_x25519_flush,
+        readiness,
         clock: opts.clock,
         pdir,
         bootstrap_peers,
@@ -3636,8 +3880,6 @@ pub async fn start_v2_daemon(
         backoff,
         base_mode: mode,
         active_fingerprint: initial_fp,
-        initial_sync_done: !has_known_peers,
-        has_known_peers,
     }));
     start_v2_daemon_core(
         pdir,

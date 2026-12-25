@@ -1858,6 +1858,68 @@ impl V2Store {
         )
     }
 
+    /// Exit `RecoverySyncOnly` using verified sync evidence from a healthy, non-revoked peer
+    /// carrying both `IssuerEpochV2` and `CertEpochV2`. When both DB and external floor were lost,
+    /// requires exact convergence with the current active issuer (otherwise use explicit
+    /// `recover-override`).
+    pub fn complete_recovery_sync_verified(
+        &mut self,
+        evidence: &VerifiedSyncEvidence,
+        now_unix: u64,
+    ) -> Result<RecoveryCompletion> {
+        if self.trust_state != DaemonTrustState::RecoverySyncOnly {
+            return Err(V2StoreError::TrustStateViolation(
+                "not in recovery_sync_only state",
+            ));
+        }
+        if !evidence.has_issuer_epoch || !evidence.has_cert_epoch {
+            return Err(V2StoreError::TrustStateViolation(
+                "recovery_sync_only exit requires verified issuer and cert epochs from a healthy peer",
+            ));
+        }
+        let mut peer_revoked = false;
+        let mut rcur = None;
+        while let Ok((page, has_more)) = self.revocations.page_after(rcur, 64) {
+            for r in page {
+                rcur = r.entry_digest().ok();
+                if r.scope == un_agent_link_protocol::state::RevocationScope::Node
+                    && r.target_node == evidence.peer
+                {
+                    peer_revoked = true;
+                    break;
+                }
+            }
+            if peer_revoked || !has_more {
+                break;
+            }
+        }
+        if peer_revoked {
+            return Err(V2StoreError::TrustStateViolation(
+                "cannot complete recovery against a revoked peer",
+            ));
+        }
+        let has_local_floor = self.revocation_floor > 0
+            || self.issuance_floor > 0
+            || !self.recovery_required_rev_digests.is_empty()
+            || !self.recovery_required_iss_digests.is_empty()
+            || self.recovery_expected_rev_hash.is_some()
+            || self.recovery_expected_iss_hash.is_some();
+        if !has_local_floor {
+            let synced_active_issuer = self
+                .issuer_epochs
+                .current_active()
+                .ok()
+                .flatten()
+                .is_some_and(|e| e.active_issuer_node == evidence.peer);
+            if !evidence.hashes_match || !synced_active_issuer {
+                return Err(V2StoreError::TrustStateViolation(
+                    "floorless recovery requires verified sync with the current active issuer or explicit recover-override",
+                ));
+            }
+        }
+        self.complete_recovery_sync(false, now_unix)
+    }
+
     /// Exit `RecoverySyncOnly` once a verified sync completed and recovered union satisfies
     /// required floor inclusion/hashes (or explicit operator single-peer override with warning).
     /// Performs legitimate pruning of expired `scope = 3` entries and writes the updated floor
@@ -1987,7 +2049,8 @@ impl V2Store {
                  recovery_expected_rev_hash = NULL, recovery_expected_iss_hash = NULL,
                  recovery_required_rev_digests_json = NULL,
                  recovery_required_iss_digests_json = NULL,
-                 recovery_reason = NULL, recovery_sync_verified = 0
+                 recovery_reason = NULL, recovery_sync_verified = 0,
+                 restored_sync_verified = CASE WHEN ?1 = 'restored_hold' THEN 0 ELSE restored_sync_verified END
              WHERE singleton = 1",
             params![
                 trust_state_str(next_state),
@@ -2002,6 +2065,10 @@ impl V2Store {
         self.revocations = pruned_revs;
         self.initialized = true;
         self.trust_state = next_state;
+        if next_state == DaemonTrustState::RestoredHold {
+            self.restored_sync_verified = false;
+            self.issuer_epochs.mark_restored_standby();
+        }
         self.floor_generation = next_gen;
         self.revocation_floor = rev_count;
         self.issuance_floor = iss_count;
@@ -2055,6 +2122,29 @@ impl V2Store {
             }
         }
         keep
+    }
+
+    /// Ensure a CA-backup restore places the node into standby (`standby_until_promoted = 1`).
+    /// While in `RecoverySyncOnly`, preserves `recovery_sync_only` so recovery completes into
+    /// `RestoredHold` standby rather than `Healthy`. Outside recovery, enters `RestoredHold`.
+    pub fn mark_restored_standby(&mut self) -> Result<()> {
+        if self.trust_state == DaemonTrustState::RecoverySyncOnly {
+            let tx = self
+                .db
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE daemon_meta
+                 SET standby_until_promoted = 1, restored_sync_verified = 0
+                 WHERE singleton = 1",
+                [],
+            )?;
+            tx.commit()?;
+            self.standby_until_promoted = true;
+            self.restored_sync_verified = false;
+            self.issuer_epochs.mark_restored_standby();
+            return Ok(());
+        }
+        self.enter_restored_hold()
     }
 
     /// Place the node into `RestoredHold` as standby (cannot issue until explicit `ca promote`).

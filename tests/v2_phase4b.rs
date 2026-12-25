@@ -414,6 +414,7 @@ async fn two_node_v2_daemon_mcp_http_end_to_end_ask_reply_artifact_and_sse() {
             ..OutboxWorkerConfig::default()
         },
         clock: Arc::new(now_unix),
+        ..V2DaemonOptions::default()
     };
     let alpha_d = start_v2_daemon_with_in_memory(&alpha_dir, alpha_net, d_opts.clone())
         .await
@@ -845,6 +846,7 @@ async fn v2_daemon_persists_previous_x25519_across_restart_and_auto_syncs_bootst
             maintenance_interval: Duration::from_secs(60),
             outbox_cfg: OutboxWorkerConfig::default(),
             clock: Arc::new(move || c1.load(Ordering::Relaxed)),
+            ..V2DaemonOptions::default()
         },
     )
     .await
@@ -858,6 +860,7 @@ async fn v2_daemon_persists_previous_x25519_across_restart_and_auto_syncs_bootst
             maintenance_interval: Duration::from_secs(60),
             outbox_cfg: OutboxWorkerConfig::default(),
             clock: Arc::new(move || c2.load(Ordering::Relaxed)),
+            ..V2DaemonOptions::default()
         },
     )
     .await
@@ -927,6 +930,7 @@ async fn profile_lock_prevents_duplicate_start_without_revoking_tokens() {
         maintenance_interval: Duration::from_secs(60),
         outbox_cfg: OutboxWorkerConfig::default(),
         clock: Arc::new(now_unix),
+        ..V2DaemonOptions::default()
     };
     let d1 = start_v2_daemon_with_in_memory(&alpha_dir, net1.clone(), d_opts.clone())
         .await
@@ -1001,6 +1005,7 @@ async fn live_admin_ipc_token_revoke_node_revoke_invite_and_fail_stop() {
             ..OutboxWorkerConfig::default()
         },
         clock: Arc::new(now_unix),
+        ..V2DaemonOptions::default()
     };
     let alpha_d = un_agent_link::v2::start_v2_daemon(&alpha_dir, d_opts.clone())
         .await
@@ -1211,6 +1216,7 @@ async fn short_ttl_auto_renewal_rotates_cert_reloads_zenoh_and_commits() {
             ..OutboxWorkerConfig::default()
         },
         clock: Arc::new(now_unix),
+        ..V2DaemonOptions::default()
     };
     let alpha_d = un_agent_link::v2::start_v2_daemon(&alpha_dir, mk_opts())
         .await
@@ -1381,6 +1387,7 @@ async fn recovery_sync_only_pauses_outbox_and_recovers_via_known_peers_without_i
             maintenance_interval: Duration::from_secs(60),
             outbox_cfg: OutboxWorkerConfig::default(),
             clock: Arc::new(move || c1.load(Ordering::Relaxed)),
+            ..V2DaemonOptions::default()
         },
     )
     .await
@@ -1397,6 +1404,7 @@ async fn recovery_sync_only_pauses_outbox_and_recovers_via_known_peers_without_i
                 ..OutboxWorkerConfig::default()
             },
             clock: Arc::new(move || c2.load(Ordering::Relaxed)),
+            ..V2DaemonOptions::default()
         },
     )
     .await
@@ -1561,6 +1569,7 @@ async fn zero_manual_seeding_invite_join_sync_and_ask_reply_over_zenoh_mtls() {
             ..OutboxWorkerConfig::default()
         },
         clock: Arc::new(now_unix),
+        ..V2DaemonOptions::default()
     };
     let alpha_d = un_agent_link::v2::start_v2_daemon(&alpha_dir, d_opts.clone())
         .await
@@ -1735,6 +1744,7 @@ async fn real_zenoh_mtls_two_node_v2_daemon_loopback_e2e() {
             ..OutboxWorkerConfig::default()
         },
         clock: Arc::new(now_unix),
+        ..V2DaemonOptions::default()
     };
     let alpha_d = un_agent_link::v2::start_v2_daemon(&alpha_dir, d_opts.clone())
         .await
@@ -2215,6 +2225,7 @@ async fn coordinator_auto_publishes_live_mcp_session_claims() {
         maintenance_interval: Duration::from_secs(60),
         outbox_cfg: OutboxWorkerConfig::default(),
         clock: Arc::new(now_unix),
+        ..V2DaemonOptions::default()
     };
     let alpha_d = start_v2_daemon_with_in_memory(&alpha_dir, a_net, d_opts.clone())
         .await
@@ -2460,4 +2471,759 @@ fn v2_start_handles_sigterm_gracefully() {
         !V2ProfileDir::new(&prof).ipc_path().exists(),
         "admin IPC endpoint file must be cleaned up on graceful shutdown"
     );
+}
+
+fn parse_cluster_id_hex(hex: &str) -> un_agent_link_protocol::identity::ClusterId {
+    un_agent_link_protocol::identity::ClusterId(
+        <[u8; 16]>::try_from(
+            (0..32)
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect::<Vec<u8>>(),
+        )
+        .unwrap(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoke_all_three_scopes_offline_and_live_plus_standby_emergency_revoke() {
+    use un_agent_link::v2::{
+        AdminIpcCommand, AdminIpcRevokeScope, call_admin_ipc, export_v2_ca_backup,
+        import_v2_ca_backup, revoke_v2_target,
+    };
+
+    let now = now_unix();
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let beta_dir = dir.path().join("beta");
+    let gamma_dir = dir.path().join("gamma");
+    let delta_dir = dir.path().join("delta");
+    let epsilon_dir = dir.path().join("epsilon");
+    let backup_path = dir.path().join("ca-backup.ual2");
+
+    let mut init_opts = V2InitOptions::with_node(node("alpha"));
+    init_opts.description = "alpha admin".to_owned();
+    init_opts.fixed_mailboxes = vec!["codex".to_owned()];
+    init_opts.mcp_http_enabled = false;
+    init_opts.mcp_http_port = 0;
+    init_opts.multicast = false;
+    let summary = init_v2_cluster(&alpha_dir, init_opts, now).unwrap();
+    let cluster_id = parse_cluster_id_hex(&summary.cluster_id_hex);
+
+    // Enroll members before exporting CA backup so standby admin has matching records.
+    for (pdir, name) in [
+        (&beta_dir, "beta"),
+        (&gamma_dir, "gamma"),
+        (&delta_dir, "delta"),
+        (&epsilon_dir, "epsilon"),
+    ] {
+        enroll_peer_under_admin_ca(
+            &alpha_dir,
+            pdir,
+            name,
+            DaemonTrustState::Healthy,
+            free_port(),
+            vec![],
+            vec![],
+            now,
+        );
+    }
+
+    // 1. Offline revoke across all 3 scopes on alpha.
+    let bin = env!("CARGO_BIN_EXE_un-agent-link");
+    for (target, scope_flag) in [("beta", "node"), ("gamma", "cert"), ("delta", "pubkey")] {
+        let out = Command::new(bin)
+            .args([
+                "v2",
+                "revoke",
+                target,
+                "--dir",
+                alpha_dir.to_str().unwrap(),
+                "--scope",
+                scope_flag,
+                "--reason",
+                "offline test",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(out.status.success(), "offline {scope_flag} failed: {v}");
+        assert_eq!(v["ok"], true, "{v}");
+    }
+    // Verify offline `revoke_v2_target` rejects unknown node for pubkey cleanly? Not needed; verify counts.
+    let (_, _, alpha_store_after_offline) = load_v2_identity_and_store(&alpha_dir, now).unwrap();
+    assert_eq!(alpha_store_after_offline.revocations().len(), 3);
+    drop(alpha_store_after_offline);
+
+    // Prepare a second CA-capable admin in standby (`RestoredHold`, `can_issue == false`).
+    export_v2_ca_backup(
+        &alpha_dir,
+        &backup_path,
+        "correct-horse-battery-staple",
+        600_000,
+        now,
+    )
+    .unwrap();
+    let imp_val = import_v2_ca_backup(
+        &epsilon_dir,
+        &backup_path,
+        "correct-horse-battery-staple",
+        now,
+    )
+    .unwrap();
+    assert_eq!(imp_val["trust_state"], "restored_hold");
+    assert_eq!(imp_val["can_issue"], false);
+
+    // Enroll 3 more live targets on alpha so live daemon IPC revoke exercises fresh scopes.
+    for name in ["zeta", "eta", "theta"] {
+        let p = dir.path().join(name);
+        enroll_peer_under_admin_ca(
+            &alpha_dir,
+            &p,
+            name,
+            DaemonTrustState::Healthy,
+            free_port(),
+            vec![],
+            vec![],
+            now,
+        );
+    }
+
+    let bus = InMemoryBus::new(cluster_id);
+    let alpha_net = Arc::new(
+        bus.register_node(
+            node("alpha"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let eps_net = Arc::new(
+        bus.register_node(
+            node("epsilon"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let d_opts = V2DaemonOptions {
+        info_publish_interval: Duration::from_secs(60),
+        sync_interval: Duration::from_secs(60),
+        maintenance_interval: Duration::from_secs(60),
+        clock: Arc::new(move || now),
+        ..V2DaemonOptions::default()
+    };
+    let alpha_d = start_v2_daemon_with_in_memory(&alpha_dir, alpha_net, d_opts.clone())
+        .await
+        .unwrap();
+    let eps_d = start_v2_daemon_with_in_memory(&epsilon_dir, eps_net, d_opts)
+        .await
+        .unwrap();
+
+    // 2. Live CLI subprocess revoke across all 3 scopes against running alpha daemon.
+    for (target, scope_flag) in [("zeta", "node"), ("eta", "cert"), ("theta", "pubkey")] {
+        let out = Command::new(bin)
+            .args([
+                "v2",
+                "revoke",
+                target,
+                "--dir",
+                alpha_dir.to_str().unwrap(),
+                "--scope",
+                scope_flag,
+                "--reason",
+                "live test",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(out.status.success(), "live {scope_flag} failed: {v}");
+        assert_eq!(v["ok"], true, "{v}");
+    }
+    // Verify typed alias "cert" is also accepted directly via AdminIpcCommand.
+    let ipc_val = call_admin_ipc(
+        &V2ProfileDir::new(&alpha_dir).ipc_path(),
+        AdminIpcCommand::Revoke {
+            target_node: "beta".to_owned(),
+            scope: AdminIpcRevokeScope::Certificate,
+            reason: "direct ipc cert".to_owned(),
+        },
+    )
+    .unwrap();
+    assert_eq!(ipc_val["scope"], "certificate");
+
+    // 3. Standby CA-capable daemon (epsilon, `can_issue() == false`) MUST still be able
+    //    to sign emergency revocations over IPC (protocol §6.3).
+    assert!(!eps_d.runtime().store.lock().unwrap().can_issue());
+    let eps_out = call_admin_ipc(
+        &V2ProfileDir::new(&epsilon_dir).ipc_path(),
+        AdminIpcCommand::Revoke {
+            target_node: "beta".to_owned(),
+            scope: AdminIpcRevokeScope::Node,
+            reason: "standby emergency".to_owned(),
+        },
+    )
+    .unwrap();
+    assert_eq!(eps_out["scope"], "node");
+
+    // Verify pubkey revocation entry carries cert_not_after == 0 per protocol §6.4.
+    let found_pubkey_zero = {
+        let alpha_rt = alpha_d.runtime();
+        let alpha_store = alpha_rt.store.lock().unwrap();
+        let mut found = false;
+        let mut cur = None;
+        while let Ok((page, has_more)) = alpha_store.revocations().page_after(cur, 64) {
+            for r in page {
+                cur = r.entry_digest().ok();
+                if r.scope == RevocationScope::Pubkey && r.target_node == node("theta") {
+                    assert_eq!(r.cert_not_after, 0);
+                    found = true;
+                }
+            }
+            if !has_more {
+                break;
+            }
+        }
+        found
+    };
+    assert!(found_pubkey_zero);
+
+    // Silence unused import warning for revoke_v2_target (covered via CLI above).
+    let _ = revoke_v2_target;
+    eps_d.shutdown().await;
+    alpha_d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_cli_holds_profile_lock_blocking_concurrent_daemon_start() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use un_agent_link::v2::{V2DaemonError, export_v2_ca_backup, try_acquire_profile_lock};
+
+    let now = now_unix();
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let offline_backup = dir.path().join("offline-ca.ual2");
+    let live_backup = dir.path().join("live-ca.ual2");
+
+    let mut init_opts = V2InitOptions::with_node(node("alpha"));
+    init_opts.description = "alpha admin".to_owned();
+    init_opts.fixed_mailboxes = vec!["codex".to_owned()];
+    init_opts.mcp_http_enabled = false;
+    init_opts.mcp_http_port = 0;
+    init_opts.multicast = false;
+    let summary = init_v2_cluster(&alpha_dir, init_opts, now).unwrap();
+    let cluster_id = parse_cluster_id_hex(&summary.cluster_id_hex);
+
+    // Start offline `v2 invite` listening on loopback and keep it open.
+    let bin = env!("CARGO_BIN_EXE_un-agent-link");
+    let mut inv = Command::new(bin)
+        .args([
+            "v2",
+            "invite",
+            "--dir",
+            alpha_dir.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:0",
+            "--uses",
+            "1",
+            "--minutes",
+            "1",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(inv.stdout.take().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let listen_v: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(listen_v["data"]["event"], "listening", "{listen_v}");
+
+    // Concurrent `try_acquire_profile_lock` and `start_v2_daemon_with_in_memory` MUST fail with AlreadyRunning.
+    let pdir = V2ProfileDir::new(&alpha_dir);
+    assert!(matches!(
+        try_acquire_profile_lock(&pdir),
+        Err(V2DaemonError::AlreadyRunning(_))
+    ));
+    let bus = InMemoryBus::new(cluster_id);
+    let net = Arc::new(
+        bus.register_node(
+            node("alpha"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let start_err = start_v2_daemon_with_in_memory(
+        &alpha_dir,
+        net.clone(),
+        V2DaemonOptions {
+            clock: Arc::new(move || now),
+            ..V2DaemonOptions::default()
+        },
+    )
+    .await;
+    assert!(matches!(start_err, Err(V2DaemonError::AlreadyRunning(_))));
+
+    // Stop the offline invite and verify lock is released cleanly.
+    let _ = inv.kill();
+    let _ = inv.wait();
+
+    // Verify offline `v2 ca export` succeeds while holding the lock.
+    let pass_env = "UAL_TEST_D1_BACKUP_PASS";
+    let off_exp = Command::new(bin)
+        .env(pass_env, "offline-export-passphrase-123")
+        .args([
+            "v2",
+            "ca",
+            "export",
+            offline_backup.to_str().unwrap(),
+            "--dir",
+            alpha_dir.to_str().unwrap(),
+            "--passphrase-env",
+            pass_env,
+            "--iterations",
+            "600000",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let off_v: Value = serde_json::from_slice(&off_exp.stdout).unwrap();
+    assert!(off_exp.status.success(), "{off_v}");
+    assert!(offline_backup.exists());
+
+    // Verify live `v2 ca export` routes through admin IPC and succeeds without leaking passphrase.
+    let daemon = start_v2_daemon_with_in_memory(
+        &alpha_dir,
+        net,
+        V2DaemonOptions {
+            info_publish_interval: Duration::from_secs(60),
+            sync_interval: Duration::from_secs(60),
+            maintenance_interval: Duration::from_secs(60),
+            clock: Arc::new(move || now),
+            ..V2DaemonOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let secret_pass = "live-export-super-secret-passphrase-456";
+    let live_exp = Command::new(bin)
+        .env(pass_env, secret_pass)
+        .args([
+            "v2",
+            "ca",
+            "export",
+            live_backup.to_str().unwrap(),
+            "--dir",
+            alpha_dir.to_str().unwrap(),
+            "--passphrase-env",
+            pass_env,
+            "--iterations",
+            "600000",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let stdout_str = String::from_utf8_lossy(&live_exp.stdout);
+    assert!(!stdout_str.contains(secret_pass), "passphrase leaked");
+    let live_v: Value = serde_json::from_str(stdout_str.trim()).unwrap();
+    assert!(live_exp.status.success(), "{live_v}");
+    assert!(live_backup.exists());
+
+    let _ = export_v2_ca_backup;
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovery_sync_rejects_revoked_and_unsynced_peers_and_ca_import_enforces_standby() {
+    use un_agent_link::v2::{
+        export_v2_ca_backup, import_v2_ca_backup, override_v2_recovery_single_peer,
+        promote_v2_issuer, revoke_v2_target,
+    };
+
+    let now = now_unix();
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let beta_dir = dir.path().join("beta");
+    let gamma_dir = dir.path().join("gamma");
+    let delta_dir = dir.path().join("delta");
+    let backup_path = dir.path().join("ca.ual2");
+
+    let mut init_opts = V2InitOptions::with_node(node("alpha"));
+    init_opts.description = "alpha admin".to_owned();
+    init_opts.fixed_mailboxes = vec!["codex".to_owned()];
+    init_opts.mcp_http_enabled = false;
+    init_opts.mcp_http_port = 0;
+    init_opts.multicast = false;
+    let summary = init_v2_cluster(&alpha_dir, init_opts, now).unwrap();
+    let cluster_id = parse_cluster_id_hex(&summary.cluster_id_hex);
+
+    // beta: recovering member; gamma: revoked peer; delta: unsynced BootstrapSyncRequired peer.
+    enroll_peer_under_admin_ca(
+        &alpha_dir,
+        &beta_dir,
+        "beta",
+        DaemonTrustState::Healthy,
+        free_port(),
+        vec![],
+        vec![],
+        now,
+    );
+    enroll_peer_under_admin_ca(
+        &alpha_dir,
+        &gamma_dir,
+        "gamma",
+        DaemonTrustState::Healthy,
+        free_port(),
+        vec![],
+        vec![],
+        now,
+    );
+    enroll_peer_under_admin_ca(
+        &alpha_dir,
+        &delta_dir,
+        "delta",
+        DaemonTrustState::BootstrapSyncRequired,
+        free_port(),
+        vec![],
+        vec![],
+        now,
+    );
+
+    // Export backup before revoking gamma (so restored standby still needs full sync),
+    // then revoke gamma on alpha.
+    export_v2_ca_backup(
+        &alpha_dir,
+        &backup_path,
+        "recovery-test-passphrase-123",
+        600_000,
+        now,
+    )
+    .unwrap();
+    revoke_v2_target(
+        &alpha_dir,
+        node("gamma"),
+        RevocationScope::Node,
+        "compromised".to_owned(),
+        now,
+    )
+    .unwrap();
+
+    // Wipe beta's DB and external floor so it reopens in RecoverySyncOnly without a local floor.
+    let beta_pdir = V2ProfileDir::new(&beta_dir);
+    let _ = fs::remove_file(beta_pdir.db_path());
+    let _ = fs::remove_file(beta_pdir.floor_path());
+    let (_, _, beta_s) = load_v2_identity_and_store(&beta_dir, now).unwrap();
+    assert_eq!(beta_s.trust_state(), DaemonTrustState::RecoverySyncOnly);
+    drop(beta_s);
+
+    // Importing CA backup while in RecoverySyncOnly MUST keep RecoverySyncOnly AND enforce standby!
+    let imp_val =
+        import_v2_ca_backup(&beta_dir, &backup_path, "recovery-test-passphrase-123", now).unwrap();
+    assert_eq!(imp_val["trust_state"], "recovery_sync_only");
+    assert_eq!(imp_val["can_issue"], false);
+
+    // Case 1: syncing against unsynced peer `delta` MUST NOT exit RecoverySyncOnly.
+    let bus = InMemoryBus::new(cluster_id);
+    let delta_net = Arc::new(
+        bus.register_node(
+            node("delta"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let gamma_net = Arc::new(
+        bus.register_node(
+            node("gamma"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let alpha_net = Arc::new(
+        bus.register_node(
+            node("alpha"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let beta_net = Arc::new(
+        bus.register_node(
+            node("beta"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let opts = V2DaemonOptions {
+        info_publish_interval: Duration::from_secs(60),
+        sync_interval: Duration::from_secs(60),
+        maintenance_interval: Duration::from_secs(60),
+        clock: Arc::new(move || now),
+        ..V2DaemonOptions::default()
+    };
+
+    // Configure beta to only know `delta` (unsynced) first.
+    un_agent_link::v2::save_known_peers(&beta_pdir.known_peers_path(), &[node("delta")]).unwrap();
+    let delta_d = start_v2_daemon_with_in_memory(&delta_dir, delta_net, opts.clone())
+        .await
+        .unwrap();
+    let beta_d = start_v2_daemon_with_in_memory(&beta_dir, beta_net, opts.clone())
+        .await
+        .unwrap();
+    beta_d.sync_peers_once().await;
+    assert_eq!(
+        beta_d.runtime().store.lock().unwrap().trust_state(),
+        DaemonTrustState::RecoverySyncOnly
+    );
+    delta_d.shutdown().await;
+
+    // Case 2: syncing against revoked non-issuer peer `gamma` MUST NOT exit RecoverySyncOnly.
+    un_agent_link::v2::save_known_peers(&beta_pdir.known_peers_path(), &[node("gamma")]).unwrap();
+    let gamma_d = start_v2_daemon_with_in_memory(&gamma_dir, gamma_net, opts.clone())
+        .await
+        .unwrap();
+    beta_d.sync_peers_once().await;
+    assert_eq!(
+        beta_d.runtime().store.lock().unwrap().trust_state(),
+        DaemonTrustState::RecoverySyncOnly
+    );
+    gamma_d.shutdown().await;
+
+    // Case 3: syncing against active healthy issuer `alpha` transitions
+    // RecoverySyncOnly -> RestoredHold (standby, NOT Healthy!) because CA backup set standby.
+    un_agent_link::v2::save_known_peers(&beta_pdir.known_peers_path(), &[node("alpha")]).unwrap();
+    let alpha_d = start_v2_daemon_with_in_memory(&alpha_dir, alpha_net, opts)
+        .await
+        .unwrap();
+    beta_d.sync_peers_once().await;
+    assert_eq!(
+        beta_d.runtime().store.lock().unwrap().trust_state(),
+        DaemonTrustState::RestoredHold
+    );
+    assert!(!beta_d.runtime().store.lock().unwrap().can_issue());
+
+    // Second sync exits RestoredHold -> Healthy standby (`can_issue == false`).
+    beta_d.sync_peers_once().await;
+    assert_eq!(
+        beta_d.runtime().store.lock().unwrap().trust_state(),
+        DaemonTrustState::Healthy
+    );
+    assert!(!beta_d.runtime().store.lock().unwrap().can_issue());
+
+    beta_d.shutdown().await;
+    alpha_d.shutdown().await;
+
+    // Explicit `promote_v2_issuer` succeeds only after Healthy standby is reached.
+    let prom = promote_v2_issuer(&beta_dir, now).unwrap();
+    assert_eq!(prom["can_issue"], true);
+
+    // Also verify `recover-override` from RecoverySyncOnly with CA backup goes to RestoredHold.
+    let _ = fs::remove_file(beta_pdir.db_path());
+    let _ = fs::remove_file(beta_pdir.floor_path());
+    let imp2 =
+        import_v2_ca_backup(&beta_dir, &backup_path, "recovery-test-passphrase-123", now).unwrap();
+    assert_eq!(imp2["trust_state"], "recovery_sync_only");
+    let ov = override_v2_recovery_single_peer(&beta_dir, now).unwrap();
+    assert_eq!(ov["trust_state"], "restoredhold");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unified_issuer_readiness_gates_self_renewal_offline_invite_and_isolation_and_handles_all_unreachable()
+ {
+    use un_agent_link::v2::{call_admin_ipc_invite, revoke_v2_target};
+
+    let real_now = now_unix();
+    let clock_val = Arc::new(AtomicU64::new(real_now));
+    let clock: Arc<dyn Fn() -> u64 + Send + Sync> = {
+        let c = clock_val.clone();
+        Arc::new(move || c.load(Ordering::Relaxed))
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let beta_dir = dir.path().join("beta");
+
+    let mut init_opts = V2InitOptions::with_node(node("alpha"));
+    init_opts.description = "alpha admin".to_owned();
+    init_opts.fixed_mailboxes = vec!["codex".to_owned()];
+    init_opts.mcp_http_enabled = false;
+    init_opts.mcp_http_port = 0;
+    init_opts.multicast = false;
+    let summary = init_v2_cluster(&alpha_dir, init_opts, real_now).unwrap();
+    let cluster_id = parse_cluster_id_hex(&summary.cluster_id_hex);
+
+    // Enroll beta so alpha has an active peer.
+    enroll_peer_under_admin_ca(
+        &alpha_dir,
+        &beta_dir,
+        "beta",
+        DaemonTrustState::Healthy,
+        free_port(),
+        vec![],
+        vec![],
+        real_now,
+    );
+
+    // 1. Offline `v2 invite` MUST reject with `not_ready` when another active peer exists.
+    let bin = env!("CARGO_BIN_EXE_un-agent-link");
+    let off_inv = Command::new(bin)
+        .args([
+            "v2",
+            "invite",
+            "--dir",
+            alpha_dir.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:0",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let off_v: Value = serde_json::from_slice(&off_inv.stdout).unwrap();
+    assert!(!off_inv.status.success(), "{off_v}");
+    assert_eq!(off_v["error"]["code"], "not_ready", "{off_v}");
+
+    // Bump alpha cert epoch so self-renewal would trigger if readiness held.
+    {
+        let (_, id, mut s) = load_v2_identity_and_store(&alpha_dir, real_now).unwrap();
+        let ca = id.ca_key.unwrap();
+        let ce =
+            un_agent_link_protocol::state::CertEpochV2::sign(&ca, cluster_id, 2, real_now).unwrap();
+        s.insert_cert_epoch(ce).unwrap();
+    }
+
+    let bus = InMemoryBus::new(cluster_id);
+    let alpha_net = Arc::new(
+        bus.register_node(
+            node("alpha"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let beta_net = Arc::new(
+        bus.register_node(
+            node("beta"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let d_opts = V2DaemonOptions {
+        info_publish_interval: Duration::from_secs(60),
+        sync_interval: Duration::from_secs(60),
+        maintenance_interval: Duration::from_secs(60),
+        issuer_isolation_timeout_secs: 100,
+        outbox_cfg: OutboxWorkerConfig {
+            rpc_timeout: Duration::from_millis(200),
+            ..OutboxWorkerConfig::default()
+        },
+        clock: clock.clone(),
+    };
+    let alpha_d = start_v2_daemon_with_in_memory(&alpha_dir, alpha_net, d_opts.clone())
+        .await
+        .unwrap();
+
+    // 2. Before initial sync: IPC invite AND self-renewal MUST both be gated.
+    let ipc_path = V2ProfileDir::new(&alpha_dir).ipc_path();
+    let inv_err = call_admin_ipc_invite(&ipc_path, "127.0.0.1:0".to_owned(), 1, 1, |_| {});
+    assert_eq!(inv_err.unwrap_err().0, "not_ready");
+    assert!(!alpha_d.trigger_auto_renewal_once().await.unwrap());
+
+    // 3. With beta offline (all known peers unreachable), one full probe pass enables issuance.
+    alpha_d.sync_peers_once().await;
+    assert!(alpha_d.trigger_auto_renewal_once().await.unwrap());
+
+    // 4. Advance clock past isolation timeout -> readiness expires again.
+    clock_val.store(real_now + 200, Ordering::Relaxed);
+    let inv_err2 = call_admin_ipc_invite(&ipc_path, "127.0.0.1:0".to_owned(), 1, 1, |_| {});
+    assert_eq!(inv_err2.unwrap_err().0, "not_ready");
+
+    // Bring beta online and sync -> readiness recovers with verified IssuerEpochV2.
+    let beta_d = start_v2_daemon_with_in_memory(&beta_dir, beta_net, d_opts)
+        .await
+        .unwrap();
+    alpha_d.sync_peers_once().await;
+    // Queue another cert epoch bump and confirm self-renewal works after sync.
+    {
+        let ca_seed = {
+            let alpha_rt = alpha_d.runtime();
+            let id = alpha_rt.identity.read().unwrap();
+            *id.ca_key.as_ref().unwrap().seed_bytes()
+        };
+        let ca = Ed25519Keypair::from_seed(ca_seed);
+        let ce = un_agent_link_protocol::state::CertEpochV2::sign(
+            &ca,
+            cluster_id,
+            3,
+            clock_val.load(Ordering::Relaxed),
+        )
+        .unwrap();
+        alpha_d
+            .runtime()
+            .store
+            .lock()
+            .unwrap()
+            .insert_cert_epoch(ce)
+            .unwrap();
+    }
+    assert!(alpha_d.trigger_auto_renewal_once().await.unwrap());
+
+    beta_d.shutdown().await;
+    alpha_d.shutdown().await;
+
+    // 5. After revoking the only other peer (beta), offline `v2 invite` is immediately allowed.
+    revoke_v2_target(
+        &alpha_dir,
+        node("beta"),
+        RevocationScope::Node,
+        "decommissioned".to_owned(),
+        clock_val.load(Ordering::Relaxed),
+    )
+    .unwrap();
+    let mut inv_ok = Command::new(bin)
+        .args([
+            "v2",
+            "invite",
+            "--dir",
+            alpha_dir.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:0",
+            "--json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::{BufRead, BufReader};
+    let mut line = String::new();
+    BufReader::new(inv_ok.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let ok_v: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(ok_v["data"]["event"], "listening", "{ok_v}");
+    let _ = inv_ok.kill();
+    let _ = inv_ok.wait();
 }

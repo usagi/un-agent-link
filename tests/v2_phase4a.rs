@@ -1694,6 +1694,7 @@ async fn state_sync_over_16_pages_continuation_backoff_and_healthy_only_bootstra
             ..OutboxWorkerConfig::default()
         },
         clock: Arc::new(move || c.load(Ordering::Relaxed)),
+        ..un_agent_link::v2::V2DaemonOptions::default()
     };
     let a_d =
         un_agent_link::v2::start_v2_daemon_with_in_memory(&alpha_dir, a_net, mk_opts(clk.clone()))

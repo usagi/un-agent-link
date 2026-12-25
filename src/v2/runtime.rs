@@ -1169,7 +1169,11 @@ impl V2DaemonRuntime {
             (done, cid, obs_ie, obs_ce)
         };
         let has_both_epochs = observed_issuer_epoch && observed_cert_epoch;
-        if cycle_converged && (s.trust_state() != DaemonTrustState::RestoredHold || has_both_epochs)
+        if cycle_converged
+            && (!matches!(
+                s.trust_state(),
+                DaemonTrustState::RestoredHold | DaemonTrustState::RecoverySyncOnly
+            ) || has_both_epochs)
         {
             s.mark_verified_sync_completed()?;
         }

@@ -22,6 +22,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use un_agent_link_protocol::crypto::random_bytes;
 use un_agent_link_protocol::identity::to_lower_hex;
+use un_agent_link_protocol::state::RevocationScope;
 use zeroize::Zeroizing;
 
 pub const ADMIN_IPC_VERSION: u32 = 1;
@@ -37,13 +38,42 @@ pub struct AdminIpcEndpoint {
     pub secret_hex: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdminIpcRevokeScope {
+    Node,
+    Pubkey,
+    #[serde(alias = "cert")]
+    Certificate,
+}
+
+impl From<RevocationScope> for AdminIpcRevokeScope {
+    fn from(value: RevocationScope) -> Self {
+        match value {
+            RevocationScope::Node => Self::Node,
+            RevocationScope::Pubkey => Self::Pubkey,
+            RevocationScope::Certificate => Self::Certificate,
+        }
+    }
+}
+
+impl From<AdminIpcRevokeScope> for RevocationScope {
+    fn from(value: AdminIpcRevokeScope) -> Self {
+        match value {
+            AdminIpcRevokeScope::Node => Self::Node,
+            AdminIpcRevokeScope::Pubkey => Self::Pubkey,
+            AdminIpcRevokeScope::Certificate => Self::Certificate,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum AdminIpcCommand {
     Doctor,
     Revoke {
         target_node: String,
-        scope: String,
+        scope: AdminIpcRevokeScope,
         reason: String,
     },
     TokenIssue {
@@ -64,6 +94,11 @@ pub enum AdminIpcCommand {
     },
     TokenList,
     CaPromote,
+    CaExport {
+        out_file: String,
+        passphrase: String,
+        iterations: u32,
+    },
     RecoverOverride,
     InviteRun {
         bind_addr: String,
