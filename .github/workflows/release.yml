@@ -66,11 +66,11 @@ jobs:
           VER="${GITHUB_REF_NAME}"
           if [[ "$MODE" == "windows" ]]; then
             mkdir -p kit
-            curl -fsSL --retry 3 "https://github.com/usagi/un-packagemanager/releases/download/2.7.0/un-packagemanager-2.7.0-windows-x86_64.zip" -o "kit/un-packagemanager-2.7.0-windows-x86_64.zip"
+            curl -fsSL --retry 3 "https://github.com/usagi/un-packagemanager/releases/download/2.7.1/un-packagemanager-2.7.1-windows-x86_64.zip" -o "kit/un-packagemanager-2.7.1-windows-x86_64.zip"
             python scripts/package.py "target/${TARGET}/release" dist --msvc-kit kit
           elif [[ "$MODE" == "linux" ]]; then
             mkdir -p kit
-            curl -fsSL --retry 3 "https://github.com/usagi/un-packagemanager/releases/download/2.7.0/un-packagemanager-2.7.0-linux-x86_64.tar.gz" -o "kit/un-packagemanager-2.7.0-linux-x86_64.tar.gz"
+            curl -fsSL --retry 3 "https://github.com/usagi/un-packagemanager/releases/download/2.7.1/un-packagemanager-2.7.1-linux-x86_64.tar.gz" -o "kit/un-packagemanager-2.7.1-linux-x86_64.tar.gz"
             python3 scripts/package.py "target/${TARGET}/release" dist --linux-kit kit
             python3 scripts/package.py "target/${TARGET}/release" dist
           fi
