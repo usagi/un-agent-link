@@ -544,12 +544,16 @@ impl V2DaemonRuntime {
                 Ok(n) => report.expired_consultations = n,
                 Err(e) => report.errors.push(format!("expire_consultations: {e}")),
             }
-            if let Err(e) = s.reconcile_committed_issuer_renewals() {
-                report
-                    .errors
-                    .push(format!("reconcile_committed_issuer_renewals: {e}"));
-            }
-            if s.trust_state() != DaemonTrustState::RecoverySyncOnly {
+            let reconcile_ok = match s.reconcile_committed_issuer_renewals() {
+                Ok(_) => true,
+                Err(e) => {
+                    report
+                        .errors
+                        .push(format!("reconcile_committed_issuer_renewals: {e}"));
+                    false
+                }
+            };
+            if reconcile_ok && s.trust_state() != DaemonTrustState::RecoverySyncOnly {
                 match s.prune_expired_revocations(now_unix) {
                     Ok(n) => report.pruned_revocations = n,
                     Err(e) => report.errors.push(format!("prune_revocations: {e}")),
@@ -1938,6 +1942,7 @@ impl V2DaemonRuntime {
             sender,
             &old_leaf.ext.initial_pubkey_sha256,
             next_seq,
+            now_unix,
         ) {
             return (AckStatus::Overloaded, AckSubcode::None, Vec::new());
         }

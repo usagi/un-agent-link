@@ -2406,6 +2406,9 @@ impl V2Store {
         } else {
             DaemonTrustState::Healthy
         };
+        if pruned_count > 0 {
+            self.reconcile_committed_issuer_renewals()?;
+        }
         let next_gen = self.next_floor_generation()?;
         let next_digests_hex = Self::collect_rev_digests_hex(&pruned_revs);
         self.stage_pending_floor_with_digests(
@@ -2976,6 +2979,7 @@ impl V2Store {
                 "cannot prune revocations while in recovery_sync_only",
             ));
         }
+        self.reconcile_committed_issuer_renewals()?;
         let mut next_set = self.revocations.clone();
         let pruned = next_set.prune(now_unix, &self.issuances);
         if pruned == 0 {
@@ -4014,6 +4018,7 @@ impl V2Store {
             node_name,
             &issuance_event.initial_pubkey_sha256,
             issuance_event.cert_seq,
+            now_unix,
         ) {
             return Err(V2StoreError::RenewalConflict);
         }
@@ -4297,13 +4302,15 @@ impl V2Store {
         false
     }
 
-    /// Return `true` when the verified issuance set contains a non-revoked certificate for the
-    /// same node lineage at `expected_cert_seq` (e.g., issued by a previous active issuer).
+    /// Return `true` when the verified issuance set (signed events OR authenticated observed
+    /// leaves) contains a non-revoked certificate for the same node lineage at `expected_cert_seq`
+    /// (e.g., issued by a previous active issuer).
     pub fn has_active_untracked_successor_issuance(
         &self,
         node_name: &NodeName,
         initial_pubkey_sha256: &[u8; 32],
         expected_cert_seq: u64,
+        now_unix: u64,
     ) -> bool {
         let mut cursor: Option<[u8; 32]> = None;
         while let Ok((page, has_more)) = self.issuances.page_after(cursor, 64) {
@@ -4330,7 +4337,31 @@ impl V2Store {
                 break;
             }
         }
-        false
+        let probe_serial = match CertSerial::from_bytes([0xFF; 16]) {
+            Ok(s) if !self.issuances.contains_serial(s) => s,
+            _ => match un_agent_link_protocol::state::generate_unique_serial(
+                &self.revocations,
+                &self.issuances,
+            ) {
+                Ok(s) => s,
+                Err(_) => return true,
+            },
+        };
+        let probe = un_agent_link_protocol::cert::VerifiedLeafCert {
+            node_name: node_name.clone(),
+            ed25519_pub: [0xEE; 32],
+            ed25519_pubkey_sha256: [0xEE; 32],
+            serial: probe_serial,
+            not_before: 0,
+            not_after: u64::MAX,
+            ext: un_agent_link_protocol::cert::LeafExtV2 {
+                cert_seq: expected_cert_seq,
+                enc_x25519_pub: [0xDD; 32],
+                initial_pubkey_sha256: *initial_pubkey_sha256,
+            },
+        };
+        self.issuances
+            .is_conflicted_with_leaf(&probe, &self.revocations, now_unix)
     }
 
     /// Return `true` if `issuer_renewals` already holds a committed row matching

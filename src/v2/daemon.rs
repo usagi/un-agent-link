@@ -2180,6 +2180,18 @@ fn compute_acl_inputs(
 }
 
 #[cfg(feature = "zenoh")]
+async fn live_tls_needs_cert_reload(
+    zenoh_mgr: Option<&Arc<tokio::sync::Mutex<ZenohLiveManager>>>,
+    expected_leaf_sha: [u8; 32],
+) -> bool {
+    let Some(mgr_arc) = zenoh_mgr else {
+        return false;
+    };
+    let mgr = mgr_arc.lock().await;
+    mgr.controller.is_none() || mgr.active_fingerprint.leaf_cert_sha256 != expected_leaf_sha
+}
+
+#[cfg(feature = "zenoh")]
 #[allow(clippy::too_many_arguments)]
 async fn sync_live_reload_if_needed(
     mgr_arc: &Arc<tokio::sync::Mutex<ZenohLiveManager>>,
@@ -3954,6 +3966,27 @@ async fn run_auto_renewal_once(
             >= renewal_stage_rank(NodeRenewalStage::CredentialsInstalled)
             || p.new_cert_sha256 == Some(active_sha);
         if !s2_installed {
+            let has_unrevoked_successor = {
+                let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+                old_leaf
+                    .ext
+                    .cert_seq
+                    .checked_add(1)
+                    .is_some_and(|next_seq| {
+                        s.has_active_untracked_successor_issuance(
+                            &local_node,
+                            &old_leaf.ext.initial_pubkey_sha256,
+                            next_seq,
+                            now,
+                        )
+                    })
+            };
+            if has_unrevoked_successor {
+                return Err(V2DaemonError::InvalidConfig(format!(
+                    "promoted issuer has unrevoked successor at cert_seq={}; preserving pending until revoked or committed",
+                    old_leaf.ext.cert_seq.saturating_add(1)
+                )));
+            }
             {
                 let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
                 s.clear_node_renewal_state()?;
@@ -4018,20 +4051,22 @@ async fn run_auto_renewal_once(
                         p.prev_x.as_ref().map(clone_x25519),
                         now,
                     )?;
-                    #[cfg(feature = "zenoh")]
-                    if let Some(mgr) = zenoh_mgr {
-                        sync_live_reload_if_needed(
-                            mgr,
-                            pdir,
-                            runtime,
-                            swappable,
-                            readiness,
-                            bootstrap_peers,
-                            clock,
-                            false,
-                        )
-                        .await?;
-                    }
+                }
+                #[cfg(feature = "zenoh")]
+                if let Some(mgr) = zenoh_mgr
+                    && live_tls_needs_cert_reload(zenoh_mgr, new_cert_sha).await
+                {
+                    sync_live_reload_if_needed(
+                        mgr,
+                        pdir,
+                        runtime,
+                        swappable,
+                        readiness,
+                        bootstrap_peers,
+                        clock,
+                        false,
+                    )
+                    .await?;
                 }
                 {
                     let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -4157,20 +4192,22 @@ async fn run_auto_renewal_once(
                         p.prev_x.as_ref().map(clone_x25519),
                         now,
                     )?;
-                    #[cfg(feature = "zenoh")]
-                    if let Some(mgr) = zenoh_mgr {
-                        sync_live_reload_if_needed(
-                            mgr,
-                            pdir,
-                            runtime,
-                            swappable,
-                            readiness,
-                            bootstrap_peers,
-                            clock,
-                            false,
-                        )
-                        .await?;
-                    }
+                }
+                #[cfg(feature = "zenoh")]
+                if let Some(mgr) = zenoh_mgr
+                    && live_tls_needs_cert_reload(zenoh_mgr, sha).await
+                {
+                    sync_live_reload_if_needed(
+                        mgr,
+                        pdir,
+                        runtime,
+                        swappable,
+                        readiness,
+                        bootstrap_peers,
+                        clock,
+                        false,
+                    )
+                    .await?;
                 }
                 {
                     let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -4305,6 +4342,16 @@ async fn run_auto_renewal_once(
                     .is_ready(&s, &active_now, now)
                 {
                     return Ok(false);
+                }
+                if s.has_active_untracked_successor_issuance(
+                    &local_node,
+                    &old_leaf.ext.initial_pubkey_sha256,
+                    next_seq,
+                    now,
+                ) {
+                    return Err(V2DaemonError::InvalidConfig(format!(
+                        "cannot self-renew cert_seq={next_seq}: active untracked successor certificate already exists for {local_node}"
+                    )));
                 }
                 let new_serial = generate_unique_serial(s.revocations(), s.issuances())?;
                 let ext = LeafExtV2 {
@@ -4755,6 +4802,13 @@ async fn run_auto_renewal_once(
             return Ok(false);
         }
         if !matches!(ack.status, AckStatus::Ok | AckStatus::Duplicate) {
+            push_diagnostic_warning(
+                diagnostic_warnings,
+                format!(
+                    "ca_renew_deferred: admin={admin_node} status={:?} subcode={:?}",
+                    ack.status, ack.subcode
+                ),
+            );
             return Ok(false);
         }
         let renew_resp = RenewResponseV2::decode(&ack.detail_cbor)?;
@@ -4821,50 +4875,6 @@ async fn run_auto_renewal_once(
         st.issued_at,
     )?;
 
-    // Idempotently replay any signed epochs / DB ResponseVerified advance persisted in the
-    // pending file if a previous crash occurred between file write and DB commit.
-    if st.resp_issuer_epoch_cbor.is_some()
-        || st.resp_cert_epoch_cbor.is_some()
-        || db_stage_initial.is_none_or(|ds| {
-            renewal_stage_rank(ds) < renewal_stage_rank(NodeRenewalStage::ResponseVerified)
-        })
-    {
-        let decoded_ie = st
-            .resp_issuer_epoch_cbor
-            .as_deref()
-            .map(|raw| {
-                un_agent_link_protocol::cbor::decode(raw, 4_096)
-                    .and_then(IssuerEpochV2::from_cbor_value)
-            })
-            .transpose()?;
-        let decoded_ce = st
-            .resp_cert_epoch_cbor
-            .as_deref()
-            .map(|raw| {
-                un_agent_link_protocol::cbor::decode(raw, 4_096)
-                    .and_then(CertEpochV2::from_cbor_value)
-            })
-            .transpose()?;
-        let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ie) = decoded_ie {
-            s.insert_issuer_epoch(ie)?;
-        }
-        if let Some(ce) = decoded_ce {
-            s.insert_cert_epoch(ce)?;
-        }
-        s.issuances_mut().observe_leaf(&new_leaf_info);
-        if db_stage_initial.is_none_or(|ds| {
-            renewal_stage_rank(ds) < renewal_stage_rank(NodeRenewalStage::ResponseVerified)
-        }) {
-            s.save_node_renewal_state(
-                st.renewal_id,
-                st.requested_epoch,
-                NodeRenewalStage::ResponseVerified,
-                Some(new_cert_sha),
-                check_now,
-            )?;
-        }
-    }
     let new_cert_revoked = {
         let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
         s.revocations().is_revoked(
@@ -4895,6 +4905,63 @@ async fn run_auto_renewal_once(
         )
         .await?;
         return Ok(false);
+    }
+
+    // Idempotently replay any signed epochs / DB ResponseVerified advance persisted in the
+    // pending file if a previous crash occurred between file write and DB commit.
+    if st.resp_issuer_epoch_cbor.is_some() != st.resp_cert_epoch_cbor.is_some() {
+        return Err(V2DaemonError::InvalidConfig(
+            "pending renewal is missing one of signed issuer/cert epochs".to_owned(),
+        ));
+    }
+    let db_needs_response_verified = db_stage_initial.is_none_or(|ds| {
+        renewal_stage_rank(ds) < renewal_stage_rank(NodeRenewalStage::ResponseVerified)
+    });
+    if db_needs_response_verified
+        && (st.resp_issuer_epoch_cbor.is_none() || st.resp_cert_epoch_cbor.is_none())
+    {
+        return Err(V2DaemonError::InvalidConfig(
+            "pending renewal at ResponseVerified lacks signed epoch proofs required to advance DB"
+                .to_owned(),
+        ));
+    }
+    if st.resp_issuer_epoch_cbor.is_some()
+        || st.resp_cert_epoch_cbor.is_some()
+        || db_needs_response_verified
+    {
+        let decoded_ie = st
+            .resp_issuer_epoch_cbor
+            .as_deref()
+            .map(|raw| {
+                un_agent_link_protocol::cbor::decode(raw, 4_096)
+                    .and_then(IssuerEpochV2::from_cbor_value)
+            })
+            .transpose()?;
+        let decoded_ce = st
+            .resp_cert_epoch_cbor
+            .as_deref()
+            .map(|raw| {
+                un_agent_link_protocol::cbor::decode(raw, 4_096)
+                    .and_then(CertEpochV2::from_cbor_value)
+            })
+            .transpose()?;
+        let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ie) = decoded_ie {
+            s.insert_issuer_epoch(ie)?;
+        }
+        if let Some(ce) = decoded_ce {
+            s.insert_cert_epoch(ce)?;
+        }
+        s.issuances_mut().observe_leaf(&new_leaf_info);
+        if db_needs_response_verified {
+            s.save_node_renewal_state(
+                st.renewal_id,
+                st.requested_epoch,
+                NodeRenewalStage::ResponseVerified,
+                Some(new_cert_sha),
+                check_now,
+            )?;
+        }
     }
 
     // Stage 1 -> 2: Atomically install new credentials (preserving predecessor inside pending file).
@@ -4949,9 +5016,12 @@ async fn run_auto_renewal_once(
     #[cfg(not(feature = "zenoh"))]
     let _ = credentials_reinstalled;
     #[cfg(feature = "zenoh")]
+    let live_tls_mismatch = live_tls_needs_cert_reload(zenoh_mgr, new_cert_sha).await;
+    #[cfg(feature = "zenoh")]
     if let Some(mgr) = zenoh_mgr
         && (renewal_stage_rank(st.stage) < renewal_stage_rank(NodeRenewalStage::CommitPending)
-            || credentials_reinstalled)
+            || credentials_reinstalled
+            || live_tls_mismatch)
     {
         let commit_slot = Arc::new(Mutex::new(None));
         let commit_slot_hook = commit_slot.clone();
