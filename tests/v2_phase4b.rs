@@ -49,6 +49,15 @@ fn mb(name: &str) -> MailboxId {
 }
 
 fn free_port() -> u16 {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT_PORT: AtomicU16 = AtomicU16::new(20_000);
+    for _ in 0..12_000 {
+        let candidate = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+        let port = 20_000 + (candidate.wrapping_sub(20_000) % 12_000);
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
     TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()

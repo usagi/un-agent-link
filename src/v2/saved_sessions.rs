@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -301,7 +301,7 @@ impl SavedSessionsStore {
             .map_err(|e| SavedSessionsError::Io(e.error))?;
         #[cfg(unix)]
         {
-            File::open(parent)?.sync_all()?;
+            fs::File::open(parent)?.sync_all()?;
         }
         Ok(())
     }

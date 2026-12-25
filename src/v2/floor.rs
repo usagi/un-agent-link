@@ -9,7 +9,7 @@
 //! On Windows, serialized JSON is wrapped with user-scoped DPAPI.
 
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 use un_agent_link_protocol::identity::{ClusterId, to_lower_hex};
@@ -355,7 +355,7 @@ pub(super) fn write_private_file_atomic(
     tmp.persist(path).map_err(|e| FloorError::Io(e.error))?;
     #[cfg(unix)]
     {
-        File::open(parent)?.sync_all()?;
+        fs::File::open(parent)?.sync_all()?;
     }
     Ok(())
 }

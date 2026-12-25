@@ -12,7 +12,7 @@ use crate::v2::tokens::TokenStore;
 use serde::de::{Deserializer, Error as DeError, MapAccess, Visitor};
 use serde_json::{Value, json, value::RawValue};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 use toml_edit::DocumentMut;
@@ -549,7 +549,7 @@ fn replace_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), DialectError> {
     tmp.persist(path).map_err(|e| DialectError::Io(e.error))?;
     #[cfg(unix)]
     {
-        File::open(parent)?.sync_all()?;
+        fs::File::open(parent)?.sync_all()?;
     }
     Ok(())
 }

@@ -5,7 +5,7 @@
 
 use crate::v2::store::{ConsultationState, V2Store, V2StoreError};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -489,7 +489,7 @@ pub fn stage_artifact_up_to_rename(
         fs::rename(&temp_path, &final_path)?;
         #[cfg(unix)]
         {
-            File::open(&cfg.root_dir)?.sync_all()?;
+            fs::File::open(&cfg.root_dir)?.sync_all()?;
         }
         store.connection_mut().execute(
             "UPDATE artifacts SET state = 'file_ready'
@@ -704,7 +704,7 @@ pub fn stage_and_commit_artifact_with_outbox_shared(
         renamed_final = true;
         #[cfg(unix)]
         {
-            File::open(&cfg.root_dir)?.sync_all()?;
+            fs::File::open(&cfg.root_dir)?.sync_all()?;
         }
         Ok(())
     })();
