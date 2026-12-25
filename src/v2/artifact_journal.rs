@@ -126,6 +126,17 @@ fn insert_artifact_outbox_tx(
     re_enqueue_failed: bool,
     now_unix: u64,
 ) -> Result<(), V2StoreError> {
+    let parent_ask_failed: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM outbox
+            WHERE kind = 'ask' AND asker_node = ?1 AND request_id = ?2 AND state = 'failed'
+         )",
+        params![asker_node, request_id],
+        |r| r.get(0),
+    )?;
+    if parent_ask_failed {
+        return Err(V2StoreError::UnauthorizedOrClosed);
+    }
     let payload_json = serde_json::json!({
         "sha256_hex": to_lower_hex(sha256_bytes),
     })

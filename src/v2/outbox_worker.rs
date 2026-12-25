@@ -222,6 +222,10 @@ impl OutboxWorkerHandle {
         self.db_errors.load(Ordering::Relaxed)
     }
 
+    pub fn db_error_counter(&self) -> Arc<AtomicU64> {
+        self.db_errors.clone()
+    }
+
     pub fn abort_all(&self) {
         let _ = self.shutdown_tx.send(true);
         for t in &self.tasks {

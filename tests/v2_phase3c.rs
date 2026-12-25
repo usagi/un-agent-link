@@ -270,10 +270,9 @@ async fn multi_node_in_memory_bus_4queue_e2e() {
             .unwrap();
         assert_eq!(step.inserted_revocations, 1);
         assert!(step.hashes_match);
+        let ev = step.verified_sync.expect("expected verified sync evidence");
         let mut s = beta_rt.store.lock().unwrap();
-        let rev_h = s.revocations().set_hash();
-        let iss_h = s.issuances().set_hash();
-        s.complete_bootstrap_sync(rev_h, iss_h).unwrap();
+        s.complete_bootstrap_sync_verified(&ev).unwrap();
         assert_eq!(s.trust_state(), DaemonTrustState::Healthy);
     }
 
@@ -1726,6 +1725,7 @@ fn zstd_compressed_state_sync_multipage_and_startup_renewal_maintenance() {
         id_b,
         ArtifactJournalConfig::new(dir.path().join("art-b")),
     );
+    // rt_b will be moved to Healthy after inserting extra_rev below.
 
     let mut rev_cursor = None;
     let mut iss_cursor = None;
@@ -1796,15 +1796,100 @@ fn zstd_compressed_state_sync_multipage_and_startup_renewal_maintenance() {
     rt_b.store
         .lock()
         .unwrap()
-        .insert_revocation(extra_rev, NOW)
+        .insert_revocation(extra_rev.clone(), NOW)
         .unwrap();
-    let rev_hash_b = rt_b.store.lock().unwrap().revocations().set_hash();
-    let iss_hash_b = rt_b.store.lock().unwrap().issuances().set_hash();
-    rt_b.store
-        .lock()
-        .unwrap()
-        .complete_bootstrap_sync(rev_hash_b, iss_hash_b)
+    {
+        let pd = tempfile::tempdir().unwrap();
+        let mut ps = V2Store::open(
+            pd.path().join("p.sqlite3"),
+            pd.path().join("p-floor.json"),
+            cluster_id(),
+            node("alpha"),
+            ca.keypair.public_bytes(),
+            DaemonTrustState::Healthy,
+        )
         .unwrap();
+        ps.mark_initialized().unwrap();
+        {
+            let bs = rt_b.store.lock().unwrap();
+            let mut cur = None;
+            while let Ok((page, more)) = bs.revocations().page_after(cur, 64) {
+                for r in page {
+                    cur = r.entry_digest().ok();
+                    let _ = ps.insert_revocation(r, NOW);
+                }
+                if !more {
+                    break;
+                }
+            }
+            let mut icur = None;
+            while let Ok((page, more)) = bs.issuances().page_after(icur, 64) {
+                for ev in page {
+                    icur = ev.entry_digest().ok();
+                    let _ = ps.insert_issuance(ev);
+                }
+                if !more {
+                    break;
+                }
+            }
+        }
+        let _ = extra_rev;
+        ps.insert_issuer_epoch(
+            IssuerEpochV2::sign(&ca.keypair, cluster_id(), 1, node("alpha"), NOW).unwrap(),
+        )
+        .unwrap();
+        ps.insert_cert_epoch(CertEpochV2::sign(&ca.keypair, cluster_id(), 1, NOW).unwrap())
+            .unwrap();
+        let pid = make_identity(&ca, "alpha", 250, true);
+        let prt = V2DaemonRuntime::new(ps, pid, ArtifactJournalConfig::new(pd.path().join("art")));
+        let mut b_ev = None;
+        let mut rcur = None;
+        let mut icur = None;
+        for _ in 0..8 {
+            let b_req = rt_b
+                .build_state_sync_request(&node("alpha"), rcur, icur, NOW)
+                .unwrap();
+            let (b_rev_h, b_iss_h) = {
+                let g = rt_b.store.lock().unwrap();
+                (g.revocations().set_hash(), g.issuances().set_hash())
+            };
+            let b_payload = StateSyncReqV2 {
+                rev_after_digest: rcur,
+                rev_max_entries: 64,
+                requester_rev_set_hash: b_rev_h,
+                iss_after_digest: icur,
+                iss_max_entries: 32,
+                requester_iss_set_hash: b_iss_h,
+            };
+            let b_reply = match prt.handle_inbound_query(Purpose::StateSync, &b_req.encoded, NOW) {
+                InboundAction::ReplyBytes(b) => b,
+                InboundAction::SilentDrop => panic!("expected peer reply"),
+            };
+            let b_step = rt_b
+                .apply_state_sync_reply(
+                    &b_reply,
+                    &node("alpha"),
+                    &b_payload,
+                    b_req.envelope.nonce,
+                    NOW,
+                )
+                .unwrap();
+            rcur = b_step.next_rev_cursor;
+            icur = b_step.next_iss_cursor;
+            if b_step.verified_sync.is_some() {
+                b_ev = b_step.verified_sync;
+            }
+            if !b_step.rev_has_more && !b_step.iss_has_more {
+                break;
+            }
+        }
+        let b_ev = b_ev.expect("bootstrap evidence");
+        rt_b.store
+            .lock()
+            .unwrap()
+            .complete_bootstrap_sync_verified(&b_ev)
+            .unwrap();
+    }
     assert_eq!(
         rt_b.store.lock().unwrap().trust_state(),
         DaemonTrustState::Healthy
@@ -1827,6 +1912,7 @@ fn zstd_compressed_state_sync_multipage_and_startup_renewal_maintenance() {
         id_b2,
         ArtifactJournalConfig::new(dir.path().join("art-b")),
     );
+    let mut last_ev = None;
     let mut rev_cursor = None;
     let mut iss_cursor = None;
     for _ in 0..8 {
@@ -1855,16 +1941,20 @@ fn zstd_compressed_state_sync_multipage_and_startup_renewal_maintenance() {
             .unwrap();
         rev_cursor = step.next_rev_cursor;
         iss_cursor = step.next_iss_cursor;
+        if step.verified_sync.is_some() {
+            last_ev = step.verified_sync;
+        }
         if !step.rev_has_more && !step.iss_has_more {
             break;
         }
     }
+    let ev_b2 = last_ev.expect("expected verified sync evidence for superset recovery");
     assert_eq!(
         rt_b2
             .store
             .lock()
             .unwrap()
-            .complete_recovery_sync(false, NOW)
+            .complete_recovery_sync_verified(&ev_b2, NOW)
             .unwrap(),
         un_agent_link::v2::RecoveryCompletion::Recovered
     );
@@ -1986,6 +2076,7 @@ fn state_sync_rejects_skip_and_cursor_discontinuity_convergence() {
         id_b,
         ArtifactJournalConfig::new(dir.path().join("art-b")),
     );
+    // rt_b will be moved to Healthy after inserting extra_rev below.
 
     let seal_req = |req: &StateSyncReqV2, nonce: [u8; 16]| -> Vec<u8> {
         let id = rt_b.identity.read().unwrap();
@@ -2031,13 +2122,7 @@ fn state_sync_rejects_skip_and_cursor_discontinuity_convergence() {
         .apply_state_sync_reply(&skip_reply, &node("alpha"), &skip_req, skip_nonce, NOW)
         .unwrap();
     assert!(!skip_out.hashes_match);
-    assert!(matches!(
-        rt_b.store
-            .lock()
-            .unwrap()
-            .complete_recovery_sync(false, NOW),
-        Err(un_agent_link::v2::V2StoreError::TrustStateViolation(_))
-    ));
+    assert!(skip_out.verified_sync.is_none());
 
     // 2. Cursor discontinuity (skipping from page 1 to a fabricated later cursor) MUST NOT verify.
     let p1_req = StateSyncReqV2 {
@@ -2082,11 +2167,5 @@ fn state_sync_rejects_skip_and_cursor_discontinuity_convergence() {
         .apply_state_sync_reply(&jump_reply, &node("alpha"), &jump_req, jump_nonce, NOW)
         .unwrap();
     assert!(!jump_out.rev_has_more);
-    assert!(matches!(
-        rt_b.store
-            .lock()
-            .unwrap()
-            .complete_recovery_sync(false, NOW),
-        Err(un_agent_link::v2::V2StoreError::TrustStateViolation(_))
-    ));
+    assert!(jump_out.verified_sync.is_none());
 }

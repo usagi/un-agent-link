@@ -2137,11 +2137,55 @@ fn v2_cli_subprocess_init_doctor_token_mcp_dialect_revoke_and_ca_backup() {
     assert!(!ok, "{early_prom}");
     assert_eq!(early_prom["ok"], false);
 
-    // Simulate verified state_sync completing out of restored_hold -> standby Healthy.
+    // Complete verified state_sync out of restored_hold -> standby Healthy.
     {
-        let (_cfg, _id, mut st) = load_v2_identity_and_store(&restored, now).unwrap();
-        st.mark_verified_sync_completed().unwrap();
-        st.complete_restored_sync_to_standby().unwrap();
+        let (_cfg_a, a_id, a_st) = load_v2_identity_and_store(&prof, now).unwrap();
+        let (_cfg_r, r_id, r_st) = load_v2_identity_and_store(&restored, now).unwrap();
+        let prt = un_agent_link::v2::V2DaemonRuntime::new(
+            a_st,
+            a_id,
+            un_agent_link::v2::ArtifactJournalConfig::new(prof.join("art")),
+        );
+        let rrt = un_agent_link::v2::V2DaemonRuntime::new(
+            r_st,
+            r_id,
+            un_agent_link::v2::ArtifactJournalConfig::new(restored.join("art")),
+        );
+        let req_env = rrt
+            .build_state_sync_request(&node("admin-node"), None, None, now)
+            .unwrap();
+        let (rr_h, ri_h) = {
+            let g = rrt.store.lock().unwrap();
+            (g.revocations().set_hash(), g.issuances().set_hash())
+        };
+        let req_payload = un_agent_link_protocol::payloads::StateSyncReqV2 {
+            rev_after_digest: None,
+            rev_max_entries: 64,
+            requester_rev_set_hash: rr_h,
+            iss_after_digest: None,
+            iss_max_entries: 32,
+            requester_iss_set_hash: ri_h,
+        };
+        let reply = match prt.handle_inbound_query(
+            un_agent_link_protocol::Purpose::StateSync,
+            &req_env.encoded,
+            now,
+        ) {
+            un_agent_link::v2::InboundAction::ReplyBytes(b) => b,
+            un_agent_link::v2::InboundAction::SilentDrop => panic!("expected reply"),
+        };
+        let step = rrt
+            .apply_state_sync_reply(
+                &reply,
+                &node("admin-node"),
+                &req_payload,
+                req_env.envelope.nonce,
+                now,
+            )
+            .unwrap();
+        let ev = step.verified_sync.expect("verified sync evidence");
+        let mut st = rrt.store.lock().unwrap();
+        st.complete_restored_sync_verified(&ev).unwrap();
         assert_eq!(st.trust_state(), DaemonTrustState::Healthy);
         assert!(!st.can_issue());
     }
@@ -2654,6 +2698,8 @@ async fn revoke_all_three_scopes_offline_and_live_plus_standby_emergency_revoke(
             target_node: "beta".to_owned(),
             scope: AdminIpcRevokeScope::Certificate,
             reason: "direct ipc cert".to_owned(),
+            cert_serial_hex: None,
+            pubkey_sha256_hex: None,
         },
     )
     .unwrap();
@@ -2668,6 +2714,8 @@ async fn revoke_all_three_scopes_offline_and_live_plus_standby_emergency_revoke(
             target_node: "beta".to_owned(),
             scope: AdminIpcRevokeScope::Node,
             reason: "standby emergency".to_owned(),
+            cert_serial_hex: None,
+            pubkey_sha256_hex: None,
         },
     )
     .unwrap();
@@ -4293,6 +4341,8 @@ async fn invite_concurrent_stalled_probe_and_acl_reload_status_and_override_audi
             target_node: "gamma".to_owned(),
             scope: AdminIpcRevokeScope::Node,
             reason: "acl status check".to_owned(),
+            cert_serial_hex: None,
+            pubkey_sha256_hex: None,
         },
     )
     .unwrap();
@@ -4518,11 +4568,9 @@ async fn non_converged_terminal_sync_resets_cursor_and_renewal_rediscovers_issue
             .unwrap();
     }
     {
-        let (_, _, mut gs) = load_v2_identity_and_store(&gamma_dir, now).unwrap();
-        gs.insert_cert_epoch(ce2).unwrap();
-        gs.mark_verified_sync_completed().unwrap();
-        gs.complete_restored_sync_to_standby().unwrap();
-        gs.promote_active_issuer(ie2).unwrap();
+        complete_standby_and_promote_for_test(
+            &alpha_dir, &gamma_dir, "alpha", "gamma", ce2, ie2, now,
+        );
     }
     let gamma_net = Arc::new(
         bus.register_node(
@@ -5267,15 +5315,49 @@ async fn readiness_separates_unreachable_from_verified_sync_and_enforces_at_issu
     let inv_unsynced = call_admin_ipc_invite(&ipc_path, "127.0.0.1:0".to_owned(), 1, 1, |_| {});
     assert_eq!(inv_unsynced.unwrap_err().0, "not_ready");
 
-    // 4. Issuance-time check on CaRenew: promote beta to Healthy with matching state so it attempts
-    //    CaRenew directly against alpha (whose alpha_net queryable is forced active).
+    // 4. Issuance-time check on CaRenew: sync beta against healthy alpha so beta transitions to
+    //    Healthy via verified sync evidence and attempts CaRenew against alpha (whose readiness is false).
     {
+        let rt_a = alpha_d.runtime();
         let rt_b = beta_d.runtime();
-        let mut s = rt_b.store.lock().unwrap();
-        let rh = s.revocations().set_hash();
-        let ih = s.issuances().set_hash();
-        s.mark_verified_sync_completed().unwrap();
-        s.complete_bootstrap_sync(rh, ih).unwrap();
+        let req_env = rt_b
+            .build_state_sync_request(&node("alpha"), None, None, real_now)
+            .unwrap();
+        let (br_h, bi_h) = {
+            let g = rt_b.store.lock().unwrap();
+            (g.revocations().set_hash(), g.issuances().set_hash())
+        };
+        let req_payload = un_agent_link_protocol::payloads::StateSyncReqV2 {
+            rev_after_digest: None,
+            rev_max_entries: 64,
+            requester_rev_set_hash: br_h,
+            iss_after_digest: None,
+            iss_max_entries: 32,
+            requester_iss_set_hash: bi_h,
+        };
+        let reply = match rt_a.handle_inbound_query(
+            un_agent_link_protocol::Purpose::StateSync,
+            &req_env.encoded,
+            real_now,
+        ) {
+            un_agent_link::v2::InboundAction::ReplyBytes(b) => b,
+            un_agent_link::v2::InboundAction::SilentDrop => panic!("expected reply"),
+        };
+        let step = rt_b
+            .apply_state_sync_reply(
+                &reply,
+                &node("alpha"),
+                &req_payload,
+                req_env.envelope.nonce,
+                real_now,
+            )
+            .unwrap();
+        let ev = step.verified_sync.expect("expected bootstrap evidence");
+        rt_b.store
+            .lock()
+            .unwrap()
+            .complete_bootstrap_sync_verified(&ev)
+            .unwrap();
     }
     let _ = beta_d.trigger_auto_renewal_once().await;
     let beta_still_has_old_epoch = beta_d.runtime().store.lock().unwrap().applied_cert_epoch() < 2;
@@ -5923,19 +6005,24 @@ async fn renewal_not_active_issuer_updates_admin_node_and_commit_timeout_redisco
     )
     .unwrap();
 
+    // Promote gamma to active issuer epoch 2 BEFORE inserting ie2 into alpha,
+    // so gamma's initial state_sync sees epoch 1 and can then promote to epoch 2.
+    {
+        complete_standby_and_promote_for_test(
+            &alpha_dir,
+            &gamma_dir,
+            "alpha",
+            "gamma",
+            ce2.clone(),
+            ie2.clone(),
+            now,
+        );
+    }
     // Demote alpha to standby with epoch 2 so it responds NotActiveIssuer with ie2.
     {
         let (_, _, mut a_s) = load_v2_identity_and_store(&alpha_dir, now).unwrap();
         a_s.insert_issuer_epoch(ie2.clone()).unwrap();
         a_s.insert_cert_epoch(ce2.clone()).unwrap();
-    }
-    // Promote gamma to active issuer epoch 2.
-    {
-        let (_, _, mut g_s) = load_v2_identity_and_store(&gamma_dir, now).unwrap();
-        g_s.insert_cert_epoch(ce2.clone()).unwrap();
-        g_s.mark_verified_sync_completed().unwrap();
-        g_s.complete_restored_sync_to_standby().unwrap();
-        g_s.promote_active_issuer(ie2.clone()).unwrap();
     }
     // Bump beta's cert_epoch to 2 (still thinking alpha is issuer).
     {
@@ -6161,4 +6248,564 @@ async fn renewal_not_active_issuer_updates_admin_node_and_commit_timeout_redisco
     delta_d.shutdown().await;
     gamma_d.shutdown().await;
     beta_d.shutdown().await;
+}
+
+fn complete_standby_and_promote_for_test(
+    peer_dir: &std::path::Path,
+    target_dir: &std::path::Path,
+    peer_name: &str,
+    target_name: &str,
+    ce: un_agent_link_protocol::state::CertEpochV2,
+    ie: un_agent_link_protocol::state::IssuerEpochV2,
+    now: u64,
+) {
+    let (_, p_id, mut p_s) = load_v2_identity_and_store(peer_dir, now).unwrap();
+    let _ = p_s.insert_cert_epoch(ce.clone());
+    let (_, t_id, mut t_s) = load_v2_identity_and_store(target_dir, now).unwrap();
+    t_s.insert_cert_epoch(ce).unwrap();
+    let prt = un_agent_link::v2::V2DaemonRuntime::new(
+        p_s,
+        p_id,
+        un_agent_link::v2::ArtifactJournalConfig::new(peer_dir.join("art")),
+    );
+    let td = tempfile::tempdir().unwrap();
+    let ph1 = V2Store::open(
+        td.path().join("p1.sqlite3"),
+        td.path().join("p1-floor.json"),
+        t_id.cluster_id,
+        node(target_name),
+        t_id.ca_pub,
+        DaemonTrustState::RestoredHold,
+    )
+    .unwrap();
+    let trt = un_agent_link::v2::V2DaemonRuntime::new(
+        ph1,
+        t_id,
+        un_agent_link::v2::ArtifactJournalConfig::new(target_dir.join("art")),
+    );
+    *trt.store.lock().unwrap() = t_s;
+    let req_env = trt
+        .build_state_sync_request(&node(peer_name), None, None, now)
+        .unwrap();
+    let (tr_h, ti_h) = {
+        let g = trt.store.lock().unwrap();
+        (g.revocations().set_hash(), g.issuances().set_hash())
+    };
+    let req_payload = un_agent_link_protocol::payloads::StateSyncReqV2 {
+        rev_after_digest: None,
+        rev_max_entries: 64,
+        requester_rev_set_hash: tr_h,
+        iss_after_digest: None,
+        iss_max_entries: 32,
+        requester_iss_set_hash: ti_h,
+    };
+    let reply = match prt.handle_inbound_query(
+        un_agent_link_protocol::Purpose::StateSync,
+        &req_env.encoded,
+        now,
+    ) {
+        un_agent_link::v2::InboundAction::ReplyBytes(b) => b,
+        un_agent_link::v2::InboundAction::SilentDrop => panic!("expected peer reply"),
+    };
+    let step = trt
+        .apply_state_sync_reply(
+            &reply,
+            &node(peer_name),
+            &req_payload,
+            req_env.envelope.nonce,
+            now,
+        )
+        .unwrap();
+    let ev = step.verified_sync.expect("expected verified sync evidence");
+    let mut gs = trt.store.lock().unwrap();
+    gs.complete_restored_sync_verified(&ev).unwrap();
+    gs.promote_active_issuer(ie).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoke_multi_generation_requires_explicit_serial_and_pubkey_hash_selector() {
+    use un_agent_link::v2::{AdminIpcCommand, AdminIpcRevokeScope, call_admin_ipc};
+
+    let now = now_unix();
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let beta_dir = dir.path().join("beta");
+
+    let mut init_opts = V2InitOptions::with_node(node("alpha"));
+    init_opts.mcp_http_enabled = false;
+    init_opts.mcp_http_port = 0;
+    init_opts.multicast = false;
+    let summary = init_v2_cluster(&alpha_dir, init_opts, now).unwrap();
+    let cluster_id = parse_cluster_id_hex(&summary.cluster_id_hex);
+
+    enroll_peer_under_admin_ca(
+        &alpha_dir,
+        &beta_dir,
+        "beta",
+        DaemonTrustState::Healthy,
+        free_port(),
+        vec![],
+        vec![],
+        now,
+    );
+
+    // Add a second active certificate & distinct pubkey for beta.
+    let (ser1_hex, ser2_hex, pk1_hex, pk2_hex) = {
+        let (_, a_id, mut a_s) = load_v2_identity_and_store(&alpha_dir, now).unwrap();
+        let (_, b_id, _) = load_v2_identity_and_store(&beta_dir, now).unwrap();
+        let b_leaf1 = un_agent_link_protocol::cert::verify_leaf_cert(
+            &a_id.ca_cert_der,
+            &b_id.leaf_cert_der,
+            &node("beta"),
+            now,
+        )
+        .unwrap();
+        let ca_key = Ed25519Keypair::from_seed(*a_id.ca_key.as_ref().unwrap().seed_bytes());
+        let ed2 = Ed25519Keypair::generate().unwrap();
+        let pk2 = pubkey_sha256(&ed2.public_bytes());
+        let ser2 = generate_unique_serial(a_s.revocations(), a_s.issuances()).unwrap();
+        let ev2 = IssuanceEventV2::sign(
+            &ca_key,
+            cluster_id,
+            node("beta"),
+            b_leaf1.ext.initial_pubkey_sha256,
+            pk2,
+            ser2,
+            1,
+            IssuanceKind::Renew,
+            now + 90 * 86_400,
+            node("alpha"),
+            1,
+            now,
+        )
+        .unwrap();
+        a_s.insert_issuance(ev2).unwrap();
+        (
+            un_agent_link_protocol::identity::to_lower_hex(b_leaf1.serial.as_bytes()),
+            un_agent_link_protocol::identity::to_lower_hex(ser2.as_bytes()),
+            un_agent_link_protocol::identity::to_lower_hex(&b_leaf1.ed25519_pubkey_sha256),
+            un_agent_link_protocol::identity::to_lower_hex(&pk2),
+        )
+    };
+
+    // Offline CLI without --serial or --pubkey-hash MUST refuse ambiguity.
+    let bin = env!("CARGO_BIN_EXE_un-agent-link");
+    let amb_cert = Command::new(bin)
+        .args([
+            "v2",
+            "revoke",
+            "beta",
+            "--dir",
+            alpha_dir.to_str().unwrap(),
+            "--scope",
+            "cert",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let v_ac: Value = serde_json::from_slice(&amb_cert.stdout).unwrap();
+    assert!(!amb_cert.status.success(), "{v_ac}");
+    assert!(
+        v_ac["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&ser1_hex)
+            && v_ac["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&ser2_hex),
+        "{v_ac}"
+    );
+
+    let amb_pk = Command::new(bin)
+        .args([
+            "v2",
+            "revoke",
+            "beta",
+            "--dir",
+            alpha_dir.to_str().unwrap(),
+            "--scope",
+            "pubkey",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let v_ap: Value = serde_json::from_slice(&amb_pk.stdout).unwrap();
+    assert!(!amb_pk.status.success(), "{v_ap}");
+    assert!(
+        v_ap["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&pk1_hex)
+            && v_ap["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&pk2_hex),
+        "{v_ap}"
+    );
+
+    // Offline CLI with explicit --serial revokes only ser1.
+    let ok_cert = Command::new(bin)
+        .args([
+            "v2",
+            "revoke",
+            "beta",
+            "--dir",
+            alpha_dir.to_str().unwrap(),
+            "--scope",
+            "cert",
+            "--serial",
+            &ser1_hex,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let v_oc: Value = serde_json::from_slice(&ok_cert.stdout).unwrap();
+    assert!(ok_cert.status.success(), "{v_oc}");
+    assert_eq!(v_oc["data"]["cert_serial_hex"], ser1_hex);
+
+    // Live IPC with explicit --pubkey-hash revokes pk2 cleanly.
+    let bus = InMemoryBus::new(cluster_id);
+    let alpha_net = Arc::new(
+        bus.register_node(
+            node("alpha"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let alpha_d = start_v2_daemon_with_in_memory(
+        &alpha_dir,
+        alpha_net,
+        V2DaemonOptions {
+            clock: Arc::new(move || now),
+            ..V2DaemonOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let ipc_ok = call_admin_ipc(
+        &V2ProfileDir::new(&alpha_dir).ipc_path(),
+        AdminIpcCommand::Revoke {
+            target_node: "beta".to_owned(),
+            scope: AdminIpcRevokeScope::Pubkey,
+            reason: "explicit pk2".to_owned(),
+            cert_serial_hex: None,
+            pubkey_sha256_hex: Some(pk2_hex.clone()),
+        },
+    )
+    .unwrap();
+    assert_eq!(ipc_ok["pubkey_sha256_hex"], pk2_hex);
+    alpha_d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ipc_ca_export_cwd_debug_redaction_minutes_cap_and_sync_evidence_single_use() {
+    use un_agent_link::v2::{
+        AdminIpcCommand, AdminIpcRequest, call_admin_ipc, call_admin_ipc_invite,
+    };
+
+    // 1. Debug output MUST redact passphrase and secret_hex.
+    let cmd = AdminIpcCommand::CaExport {
+        out_file: "backup.bin".to_owned(),
+        passphrase: "super-secret-passphrase".to_owned(),
+        iterations: 600_000,
+    };
+    let req = AdminIpcRequest {
+        secret_hex: "deadbeefcafebabe".to_owned(),
+        command: cmd.clone(),
+    };
+    let dbg_cmd = format!("{cmd:?}");
+    let dbg_req = format!("{req:?}");
+    assert!(!dbg_cmd.contains("super-secret-passphrase"), "{dbg_cmd}");
+    assert!(dbg_cmd.contains("<redacted>"), "{dbg_cmd}");
+    assert!(!dbg_req.contains("deadbeefcafebabe"), "{dbg_req}");
+    assert!(!dbg_req.contains("super-secret-passphrase"), "{dbg_req}");
+
+    let now = now_unix();
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let cli_cwd = dir.path().join("cli-cwd");
+    fs::create_dir_all(&cli_cwd).unwrap();
+
+    let mut init_opts = V2InitOptions::with_node(node("alpha"));
+    init_opts.mcp_http_enabled = false;
+    init_opts.mcp_http_port = 0;
+    init_opts.multicast = false;
+    let summary = init_v2_cluster(&alpha_dir, init_opts, now).unwrap();
+    let cluster_id = parse_cluster_id_hex(&summary.cluster_id_hex);
+
+    let bus = InMemoryBus::new(cluster_id);
+    let alpha_net = Arc::new(
+        bus.register_node(
+            node("alpha"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let alpha_d = start_v2_daemon_with_in_memory(
+        &alpha_dir,
+        alpha_net,
+        V2DaemonOptions {
+            clock: Arc::new(move || now),
+            ..V2DaemonOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let ipc_path = V2ProfileDir::new(&alpha_dir).ipc_path();
+
+    // 2. Extreme --minutes MUST fail cleanly with invalid_minutes (no panic).
+    let err_zero = call_admin_ipc_invite(&ipc_path, "127.0.0.1:0".to_owned(), 0, 1, |_| {});
+    assert_eq!(err_zero.unwrap_err().0, "invalid_minutes");
+    let err_max = call_admin_ipc_invite(&ipc_path, "127.0.0.1:0".to_owned(), u64::MAX, 1, |_| {});
+    assert_eq!(err_max.unwrap_err().0, "invalid_minutes");
+
+    // 3. Relative path on live `v2 ca export` MUST resolve against CLI cwd, not daemon cwd.
+    let bin = env!("CARGO_BIN_EXE_un-agent-link");
+    let exp_out = tokio::task::spawn_blocking({
+        let alpha_dir = alpha_dir.clone();
+        let cli_cwd = cli_cwd.clone();
+        move || {
+            Command::new(bin)
+                .current_dir(&cli_cwd)
+                .env("TEST_CA_PASS", "relative-export-pass-1234")
+                .args([
+                    "v2",
+                    "ca",
+                    "export",
+                    "rel-backup.bin",
+                    "--dir",
+                    alpha_dir.to_str().unwrap(),
+                    "--passphrase-env",
+                    "TEST_CA_PASS",
+                    "--iterations",
+                    "600000",
+                    "--json",
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    let ev: Value = serde_json::from_slice(&exp_out.stdout).unwrap();
+    assert!(exp_out.status.success(), "{ev}");
+    assert!(
+        cli_cwd.join("rel-backup.bin").exists(),
+        "live ca export must write relative path under CLI cwd"
+    );
+
+    // 4. IPC doctor report matches handle doctor_report() fields.
+    let ipc_doc = call_admin_ipc(&ipc_path, AdminIpcCommand::Doctor).unwrap();
+    let handle_doc = serde_json::to_value(alpha_d.doctor_report()).unwrap();
+    assert_eq!(ipc_doc["trust_state"], handle_doc["trust_state"]);
+    assert_eq!(ipc_doc["warnings"], handle_doc["warnings"]);
+
+    alpha_d.shutdown().await;
+
+    // 5. VerifiedSyncEvidence cannot be reused or applied to a different store.
+    let beta_dir = dir.path().join("beta");
+    let gamma_dir = dir.path().join("gamma");
+    enroll_peer_under_admin_ca(
+        &alpha_dir,
+        &beta_dir,
+        "beta",
+        DaemonTrustState::BootstrapSyncRequired,
+        free_port(),
+        vec![],
+        vec![],
+        now,
+    );
+    enroll_peer_under_admin_ca(
+        &alpha_dir,
+        &gamma_dir,
+        "gamma",
+        DaemonTrustState::BootstrapSyncRequired,
+        free_port(),
+        vec![],
+        vec![],
+        now,
+    );
+    let (_, a_id, a_s) = load_v2_identity_and_store(&alpha_dir, now).unwrap();
+    let a_rt = un_agent_link::v2::V2DaemonRuntime::new(
+        a_s,
+        a_id,
+        un_agent_link::v2::ArtifactJournalConfig::new(alpha_dir.join("art")),
+    );
+    let (_, b_id, b_s) = load_v2_identity_and_store(&beta_dir, now).unwrap();
+    let b_rt = un_agent_link::v2::V2DaemonRuntime::new(
+        b_s,
+        b_id,
+        un_agent_link::v2::ArtifactJournalConfig::new(beta_dir.join("art")),
+    );
+    let mut ev_b = None;
+    let mut rcur = None;
+    let mut icur = None;
+    for _ in 0..4 {
+        let req_env = b_rt
+            .build_state_sync_request(&node("alpha"), rcur, icur, now)
+            .unwrap();
+        let (b2r_h, b2i_h) = {
+            let g = b_rt.store.lock().unwrap();
+            (g.revocations().set_hash(), g.issuances().set_hash())
+        };
+        let req_payload = un_agent_link_protocol::payloads::StateSyncReqV2 {
+            rev_after_digest: rcur,
+            rev_max_entries: 64,
+            requester_rev_set_hash: b2r_h,
+            iss_after_digest: icur,
+            iss_max_entries: 32,
+            requester_iss_set_hash: b2i_h,
+        };
+        let reply = match a_rt.handle_inbound_query(
+            un_agent_link_protocol::Purpose::StateSync,
+            &req_env.encoded,
+            now,
+        ) {
+            un_agent_link::v2::InboundAction::ReplyBytes(b) => b,
+            un_agent_link::v2::InboundAction::SilentDrop => panic!("expected reply"),
+        };
+        let step = b_rt
+            .apply_state_sync_reply(
+                &reply,
+                &node("alpha"),
+                &req_payload,
+                req_env.envelope.nonce,
+                now,
+            )
+            .unwrap();
+        if let Some(ev) = step.verified_sync {
+            ev_b = Some(ev);
+            break;
+        }
+        rcur = if step.rev_has_more {
+            step.next_rev_cursor
+        } else {
+            None
+        };
+        icur = if step.iss_has_more {
+            step.next_iss_cursor
+        } else {
+            None
+        };
+    }
+    let ev_b = ev_b.expect("evidence for beta");
+    // Wrong target store (gamma) MUST reject beta's evidence.
+    let (_, _, mut g_s) = load_v2_identity_and_store(&gamma_dir, now).unwrap();
+    assert!(matches!(
+        g_s.complete_bootstrap_sync_verified(&ev_b),
+        Err(un_agent_link::v2::V2StoreError::TrustStateViolation(_))
+    ));
+    // Valid first consumption succeeds; second replay MUST fail.
+    b_rt.store
+        .lock()
+        .unwrap()
+        .complete_bootstrap_sync_verified(&ev_b)
+        .unwrap();
+    assert!(matches!(
+        b_rt.store
+            .lock()
+            .unwrap()
+            .complete_bootstrap_sync_verified(&ev_b),
+        Err(un_agent_link::v2::V2StoreError::TrustStateViolation(_))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_announce_serializes_memory_and_disk_persistence() {
+    use un_agent_link::v2::{SavedSessionsStore, TokenStore};
+
+    let now = now_unix();
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let mut init_opts = V2InitOptions::with_node(node("alpha"));
+    init_opts.mcp_http_enabled = true;
+    init_opts.mcp_http_port = free_port();
+    init_opts.multicast = false;
+    let _ = init_v2_cluster(&alpha_dir, init_opts, now).unwrap();
+
+    let pdir = V2ProfileDir::new(&alpha_dir);
+    let cfg = V2NodeConfig::load(&pdir.config_path()).unwrap();
+    let (_, _, store) = load_v2_identity_and_store(&alpha_dir, now).unwrap();
+    let mut tstore = TokenStore::open(pdir.tokens_path()).unwrap();
+    let (_, tok_val) = tstore
+        .issue_token("default", "cursor", cfg.mcp_http_port, now)
+        .unwrap();
+    drop(tstore);
+    let _ = store.trust_state();
+
+    let mut mcp_cfg =
+        un_agent_link::v2::McpHttpConfig::loopback_default("default", pdir.artifacts_dir());
+    mcp_cfg.port = cfg.mcp_http_port;
+    mcp_cfg.enforce_bound_port = true;
+    let mut mcp = un_agent_link::v2::McpHttpServer::bind(
+        mcp_cfg,
+        Arc::new(std::sync::Mutex::new(store)),
+        Arc::new(std::sync::Mutex::new(
+            TokenStore::open(pdir.tokens_path()).unwrap(),
+        )),
+        Arc::new(std::sync::Mutex::new(
+            SavedSessionsStore::open(pdir.saved_sessions_path()).unwrap(),
+        )),
+        Arc::new(move || now),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let port = mcp.local_addr().port();
+    let tok_s = tok_val.as_str().to_owned();
+    let sid = init_mcp_session(port, "/mcp", &tok_s).await;
+
+    let mut tasks = Vec::new();
+    for i in 0..8u32 {
+        let t = tok_s.clone();
+        let s = sid.clone();
+        tasks.push(tokio::spawn(async move {
+            let resp = send_post(
+                port,
+                "/mcp",
+                &t,
+                Some(&s),
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": i + 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "announce",
+                        "arguments": {
+                            "thread_id": "conc-thread",
+                            "banner": format!("banner-{i}")
+                        }
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(resp.status, 200, "{}", resp.body);
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+
+    let claims = mcp.active_session_claims(now);
+    let mem_banner = claims
+        .iter()
+        .find_map(|c| (!c.banner.is_empty()).then_some(c.banner.as_str()))
+        .expect("expected active banner in memory");
+    let saved = SavedSessionsStore::open(pdir.saved_sessions_path()).unwrap();
+    let disk_banner = saved
+        .restore_banner("default", "cursor", Some("conc-thread"), None, now)
+        .expect("expected persisted banner on disk");
+    assert_eq!(
+        mem_banner, disk_banner,
+        "serialized announce must keep memory and disk banners identical"
+    );
+    mcp.shutdown();
 }

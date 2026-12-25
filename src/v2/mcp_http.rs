@@ -303,6 +303,7 @@ struct SharedState {
     runtime: Option<Arc<V2DaemonRuntime>>,
     outbound_tx: Option<mpsc::UnboundedSender<OutboundMcpEvent>>,
     sessions: Mutex<SessionRegistry>,
+    announce_lock: Mutex<()>,
     conn_limit: Arc<Semaphore>,
     unauth_conn_limit: Arc<Semaphore>,
     sse_conn_limit: Arc<Semaphore>,
@@ -711,6 +712,7 @@ impl McpHttpServer {
             runtime,
             outbound_tx,
             sessions: Mutex::new(SessionRegistry::new()),
+            announce_lock: Mutex::new(()),
             conn_limit,
             unauth_conn_limit,
             sse_conn_limit,
@@ -1989,6 +1991,11 @@ fn tool_announce(
     args: &Value,
     now: u64,
 ) -> Value {
+    // Serialize memory mutation, disk persistence, and rollback across concurrent announces.
+    let _announce_guard = shared
+        .announce_lock
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let banner_arg = args.get("banner").and_then(Value::as_str);
     let restore_requested = args
         .get("restore_banner")

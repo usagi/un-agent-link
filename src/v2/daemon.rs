@@ -37,7 +37,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -586,9 +586,13 @@ pub fn save_known_peers(path: &Path, peers: &[NodeName]) -> Result<(), V2DaemonE
     write_private_atomic(path, &bytes)
 }
 
-fn merge_known_peers(path: &Path, local_node: &NodeName, discovered: &[NodeName]) {
+fn merge_known_peers_checked(
+    path: &Path,
+    local_node: &NodeName,
+    discovered: &[NodeName],
+) -> Result<(), V2DaemonError> {
     if discovered.is_empty() {
-        return;
+        return Ok(());
     }
     let existing = load_known_peers(path);
     let mut set: BTreeSet<NodeName> = existing.into_iter().collect();
@@ -600,8 +604,13 @@ fn merge_known_peers(path: &Path, local_node: &NodeName, discovered: &[NodeName]
     }
     if set.len() > before {
         let merged: Vec<NodeName> = set.into_iter().collect();
-        let _ = save_known_peers(path, &merged);
+        save_known_peers(path, &merged)?;
     }
+    Ok(())
+}
+
+fn merge_known_peers(path: &Path, local_node: &NodeName, discovered: &[NodeName]) {
+    let _ = merge_known_peers_checked(path, local_node, discovered);
 }
 
 /// Persist active and optional grace-window previous X25519 decryption keys with `0o600`.
@@ -1096,12 +1105,16 @@ fn write_active_identity_bundle(
     // Single atomic rename commits cert + Ed25519 + X25519 together as the authoritative source.
     write_private_atomic(&pdir.active_identity_path(), &bytes)?;
 
-    // Best-effort refresh of legacy split mirror files for external inspection.
+    // Best-effort refresh of cert/key mirror files; fail loudly if purging expired previous_x25519 fails.
     let cert_pem = encode_pem("CERTIFICATE", cert_der);
     let key_pem = Zeroizing::new(encode_pem("PRIVATE KEY", &ed_der));
     let _ = write_private_atomic(&pdir.node_cert_path(), cert_pem.as_bytes());
     let _ = write_private_atomic(&pdir.node_key_path(), key_pem.as_bytes());
-    let _ = save_x25519_keys(&pdir.x25519_path(), active_x, previous_x);
+    if previous_x.is_none() {
+        save_x25519_keys(&pdir.x25519_path(), active_x, None)?;
+    } else {
+        let _ = save_x25519_keys(&pdir.x25519_path(), active_x, previous_x);
+    }
     Ok(())
 }
 
@@ -1288,15 +1301,12 @@ fn collect_all_issuances(store: &V2Store) -> Result<Vec<IssuanceEventV2>, V2Daem
 }
 
 #[allow(clippy::too_many_arguments)]
-fn export_v2_ca_backup_from_state(
+fn snapshot_ca_backup_plaintext(
     pdir: &V2ProfileDir,
     cluster_id: ClusterId,
     ca_key: &Ed25519Keypair,
     store: &V2Store,
-    out_file: &Path,
-    passphrase: &str,
-    iterations: u32,
-) -> Result<Value, V2DaemonError> {
+) -> Result<CaBackupPlaintextV2, V2DaemonError> {
     let issuer_epoch = store
         .issuer_epochs()
         .current_active()
@@ -1309,7 +1319,7 @@ fn export_v2_ca_backup_from_state(
     let issuance_events = collect_all_issuances(store)?;
     let revocation_entries = collect_all_revocations(store)?;
     let ca_pem = fs::read(pdir.ca_cert_path())?;
-    let plain = CaBackupPlaintextV2 {
+    Ok(CaBackupPlaintextV2 {
         cluster_id,
         ca_pem,
         ca_key_pkcs8: ca_key.to_pkcs8_der().to_vec(),
@@ -1317,8 +1327,16 @@ fn export_v2_ca_backup_from_state(
         cert_epoch,
         issuance_events,
         revocation_entries,
-    };
-    let sealed = CaBackupV2::seal(&plain, passphrase, iterations)?;
+    })
+}
+
+fn seal_and_write_ca_backup(
+    plain: &CaBackupPlaintextV2,
+    out_file: &Path,
+    passphrase: &str,
+    iterations: u32,
+) -> Result<Value, V2DaemonError> {
+    let sealed = CaBackupV2::seal(plain, passphrase, iterations)?;
     write_new_private_file(out_file, &sealed)?;
     Ok(json!({
         "file": out_file.display().to_string(),
@@ -1327,6 +1345,19 @@ fn export_v2_ca_backup_from_state(
         "issuances": plain.issuance_events.len(),
         "revocations": plain.revocation_entries.len(),
     }))
+}
+
+fn export_v2_ca_backup_from_state(
+    pdir: &V2ProfileDir,
+    cluster_id: ClusterId,
+    ca_key: &Ed25519Keypair,
+    store: &V2Store,
+    out_file: &Path,
+    passphrase: &str,
+    iterations: u32,
+) -> Result<Value, V2DaemonError> {
+    let plain = snapshot_ca_backup_plaintext(pdir, cluster_id, ca_key, store)?;
+    seal_and_write_ca_backup(&plain, out_file, passphrase, iterations)
 }
 
 /// Export an encrypted `CaBackupV2` container without overwriting an existing file.
@@ -1462,11 +1493,30 @@ pub fn promote_v2_issuer(dir: &Path, now_unix: u64) -> Result<Value, V2DaemonErr
 /// Explicit operator single-peer recovery override to exit `RecoverySyncOnly` with warning.
 pub fn override_v2_recovery_single_peer(dir: &Path, now_unix: u64) -> Result<Value, V2DaemonError> {
     let (_cfg, _id, mut store) = load_v2_identity_and_store(dir, now_unix)?;
-    let completion = store.complete_recovery_sync(true, now_unix)?;
+    let completion = store.override_recovery_single_peer(now_unix)?;
     Ok(json!({
         "completion": format!("{completion:?}"),
         "trust_state": format!("{:?}", store.trust_state()).to_lowercase(),
     }))
+}
+
+pub const MAX_INVITE_MINUTES: u64 = 10_080;
+
+fn collect_issuances_for_node(store: &V2Store, target: &NodeName) -> Vec<IssuanceEventV2> {
+    let mut out = Vec::new();
+    let mut cursor = None;
+    while let Ok((page, has_more)) = store.issuances().page_after(cursor, 64) {
+        for ev in page {
+            cursor = ev.entry_digest().ok();
+            if &ev.node_name == target {
+                out.push(ev);
+            }
+        }
+        if !has_more {
+            break;
+        }
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1478,26 +1528,141 @@ fn sign_and_insert_revocation(
     target_node: NodeName,
     scope: RevocationScope,
     reason: String,
+    cert_serial_override: Option<CertSerial>,
+    pubkey_sha256_override: Option<[u8; 32]>,
     now_unix: u64,
 ) -> Result<Value, V2DaemonError> {
     let (pubkey_hash, cert_serial, cert_not_after) = match scope {
-        RevocationScope::Node => (None, None, 0),
+        RevocationScope::Node => {
+            if cert_serial_override.is_some() || pubkey_sha256_override.is_some() {
+                return Err(V2DaemonError::InvalidConfig(
+                    "--serial and --pubkey-hash cannot be used with scope=node".to_owned(),
+                ));
+            }
+            (None, None, 0)
+        }
         RevocationScope::Pubkey => {
-            let ev = find_latest_issuance(store, &target_node).ok_or_else(|| {
-                V2DaemonError::InvalidConfig(format!(
+            if cert_serial_override.is_some() {
+                return Err(V2DaemonError::InvalidConfig(
+                    "--serial cannot be used with scope=pubkey; use --pubkey-hash".to_owned(),
+                ));
+            }
+            let events = collect_issuances_for_node(store, &target_node);
+            if events.is_empty() {
+                return Err(V2DaemonError::InvalidConfig(format!(
                     "no issuance record found for node '{target_node}'"
-                ))
-            })?;
+                )));
+            }
+            let mut distinct: Vec<[u8; 32]> = Vec::new();
+            let mut active: Vec<[u8; 32]> = Vec::new();
+            for ev in &events {
+                if !distinct.contains(&ev.current_pubkey_sha256) {
+                    distinct.push(ev.current_pubkey_sha256);
+                }
+                let is_rev = store.revocations().is_revoked(
+                    &target_node,
+                    &ev.current_pubkey_sha256,
+                    ev.cert_serial,
+                );
+                if !is_rev && !active.contains(&ev.current_pubkey_sha256) {
+                    active.push(ev.current_pubkey_sha256);
+                }
+            }
+            let chosen = if let Some(pk) = pubkey_sha256_override {
+                if !distinct.contains(&pk) {
+                    return Err(V2DaemonError::InvalidConfig(format!(
+                        "specified pubkey hash not found in issuance records for node '{target_node}'"
+                    )));
+                }
+                pk
+            } else if active.len() == 1 {
+                active[0]
+            } else if active.len() > 1 {
+                let list: Vec<String> = active.iter().map(|h| to_lower_hex(h)).collect();
+                return Err(V2DaemonError::InvalidConfig(format!(
+                    "multiple active public keys exist for '{target_node}'; specify --pubkey-hash <64-hex> from: {}",
+                    list.join(", ")
+                )));
+            } else if distinct.len() == 1 {
+                distinct[0]
+            } else {
+                let list: Vec<String> = distinct.iter().map(|h| to_lower_hex(h)).collect();
+                return Err(V2DaemonError::InvalidConfig(format!(
+                    "multiple public keys exist for '{target_node}'; specify --pubkey-hash <64-hex> from: {}",
+                    list.join(", ")
+                )));
+            };
             // protocol §6.4: cert_not_after MUST be 0 when scope != Certificate.
-            (Some(ev.current_pubkey_sha256), None, 0)
+            (Some(chosen), None, 0)
         }
         RevocationScope::Certificate => {
-            let ev = find_latest_issuance(store, &target_node).ok_or_else(|| {
-                V2DaemonError::InvalidConfig(format!(
+            if pubkey_sha256_override.is_some() {
+                return Err(V2DaemonError::InvalidConfig(
+                    "--pubkey-hash cannot be used with scope=certificate; use --serial".to_owned(),
+                ));
+            }
+            let events = collect_issuances_for_node(store, &target_node);
+            if events.is_empty() {
+                return Err(V2DaemonError::InvalidConfig(format!(
                     "no issuance record found for node '{target_node}'"
-                ))
-            })?;
-            (None, Some(ev.cert_serial), ev.not_after)
+                )));
+            }
+            let active: Vec<&IssuanceEventV2> = events
+                .iter()
+                .filter(|ev| {
+                    !store.revocations().is_revoked(
+                        &target_node,
+                        &ev.current_pubkey_sha256,
+                        ev.cert_serial,
+                    )
+                })
+                .collect();
+            let chosen = if let Some(ser) = cert_serial_override {
+                events
+                    .iter()
+                    .find(|ev| ev.cert_serial == ser)
+                    .ok_or_else(|| {
+                        V2DaemonError::InvalidConfig(format!(
+                            "certificate serial {} not found for node '{target_node}'",
+                            to_lower_hex(ser.as_bytes())
+                        ))
+                    })?
+            } else if active.len() == 1 {
+                active[0]
+            } else if active.len() > 1 {
+                let list: Vec<String> = active
+                    .iter()
+                    .map(|ev| {
+                        format!(
+                            "{}(seq={})",
+                            to_lower_hex(ev.cert_serial.as_bytes()),
+                            ev.cert_seq
+                        )
+                    })
+                    .collect();
+                return Err(V2DaemonError::InvalidConfig(format!(
+                    "multiple active certificates exist for '{target_node}'; specify --serial <32-hex> from: {}",
+                    list.join(", ")
+                )));
+            } else if events.len() == 1 {
+                &events[0]
+            } else {
+                let list: Vec<String> = events
+                    .iter()
+                    .map(|ev| {
+                        format!(
+                            "{}(seq={})",
+                            to_lower_hex(ev.cert_serial.as_bytes()),
+                            ev.cert_seq
+                        )
+                    })
+                    .collect();
+                return Err(V2DaemonError::InvalidConfig(format!(
+                    "multiple certificates exist for '{target_node}'; specify --serial <32-hex> from: {}",
+                    list.join(", ")
+                )));
+            };
+            (None, Some(chosen.cert_serial), chosen.not_after)
         }
     };
     let entry = RevocationEntryV2::sign(
@@ -1517,6 +1682,8 @@ fn sign_and_insert_revocation(
     Ok(json!({
         "target_node": target_node.as_str(),
         "scope": format!("{scope:?}").to_lowercase(),
+        "cert_serial_hex": cert_serial.map(|s| to_lower_hex(s.as_bytes())),
+        "pubkey_sha256_hex": pubkey_hash.map(|h| to_lower_hex(&h)),
         "reason": reason,
         "entry_digest_hex": digest,
         "result": format!("{result:?}"),
@@ -1530,6 +1697,19 @@ pub fn revoke_v2_target(
     target_node: NodeName,
     scope: RevocationScope,
     reason: String,
+    now_unix: u64,
+) -> Result<Value, V2DaemonError> {
+    revoke_v2_target_with_selector(dir, target_node, scope, reason, None, None, now_unix)
+}
+
+/// Variant of `revoke_v2_target` allowing explicit certificate serial or pubkey hash selection.
+pub fn revoke_v2_target_with_selector(
+    dir: &Path,
+    target_node: NodeName,
+    scope: RevocationScope,
+    reason: String,
+    cert_serial_override: Option<CertSerial>,
+    pubkey_sha256_override: Option<[u8; 32]>,
     now_unix: u64,
 ) -> Result<Value, V2DaemonError> {
     let (_cfg, id, mut store) = load_v2_identity_and_store(dir, now_unix)?;
@@ -1546,25 +1726,10 @@ pub fn revoke_v2_target(
         target_node,
         scope,
         reason,
+        cert_serial_override,
+        pubkey_sha256_override,
         now_unix,
     )
-}
-
-fn find_latest_issuance(store: &V2Store, target: &NodeName) -> Option<IssuanceEventV2> {
-    let mut best: Option<IssuanceEventV2> = None;
-    let mut cursor = None;
-    while let Ok((page, has_more)) = store.issuances().page_after(cursor, 64) {
-        for ev in page {
-            cursor = ev.entry_digest().ok();
-            if &ev.node_name == target && best.as_ref().is_none_or(|b| ev.cert_seq >= b.cert_seq) {
-                best = Some(ev);
-            }
-        }
-        if !has_more {
-            break;
-        }
-    }
-    best
 }
 
 /// Runtime options for launching a Protocol v2 daemon instance.
@@ -1603,6 +1768,7 @@ struct SyncPassOutcome {
     synced_any: bool,
     synced_issuer_epoch: bool,
     peer_probes: Vec<(NodeName, PeerProbeStatus, u64)>,
+    persist_errors: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1913,6 +2079,7 @@ struct ZenohLiveManager {
     base_mode: un_agent_link_zenoh::ConnectionMode,
     active_fingerprint: AclFingerprint,
     degraded_reason: Option<String>,
+    last_backoff_save_error: Option<String>,
 }
 
 #[cfg(feature = "zenoh")]
@@ -2113,7 +2280,10 @@ where
                 mgr.controller = Some(new_ctrl);
                 mgr.degraded_reason = None;
                 let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = crate::v2::reload::save_reload_backoff(&mut s, &mgr.backoff);
+                mgr.last_backoff_save_error =
+                    crate::v2::reload::save_reload_backoff(&mut s, &mgr.backoff)
+                        .err()
+                        .map(|e| e.to_string());
                 drop(s);
                 if let Err(e) = hook_res {
                     return Err(V2DaemonError::Transport(e));
@@ -2125,7 +2295,10 @@ where
                 mgr.backoff.record_failure(now_ms);
                 mgr.degraded_reason = Some(e.to_string());
                 let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = crate::v2::reload::save_reload_backoff(&mut s, &mgr.backoff);
+                mgr.last_backoff_save_error =
+                    crate::v2::reload::save_reload_backoff(&mut s, &mgr.backoff)
+                        .err()
+                        .map(|e| e.to_string());
                 return Err(V2DaemonError::Transport(e));
             }
         }
@@ -2160,7 +2333,10 @@ where
             mgr.degraded_reason = None;
             {
                 let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = crate::v2::reload::save_reload_backoff(&mut s, &mgr.backoff);
+                mgr.last_backoff_save_error =
+                    crate::v2::reload::save_reload_backoff(&mut s, &mgr.backoff)
+                        .err()
+                        .map(|e| e.to_string());
             }
             Ok(true)
         }
@@ -2184,7 +2360,10 @@ where
             }
             {
                 let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = crate::v2::reload::save_reload_backoff(&mut s, &mgr.backoff);
+                mgr.last_backoff_save_error =
+                    crate::v2::reload::save_reload_backoff(&mut s, &mgr.backoff)
+                        .err()
+                        .map(|e| e.to_string());
             }
             Err(V2DaemonError::Transport(err.source))
         }
@@ -2273,54 +2452,98 @@ impl V2DaemonHandle {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+}
 
-    pub fn doctor_report(&self) -> DoctorV2Report {
-        #[cfg(feature = "zenoh")]
-        let (transport_diag, degraded_warning) =
-            match self.zenoh_mgr.as_ref().and_then(|m| m.try_lock().ok()) {
-                Some(g) => {
-                    let diag = g.controller.as_ref().map(|c| c.diagnostics().into());
-                    let warn = if g.controller.is_none() {
-                        Some(format!(
-                            "transport_degraded: {}",
-                            g.degraded_reason.as_deref().unwrap_or("controller stopped")
-                        ))
-                    } else {
-                        g.degraded_reason
-                            .as_deref()
-                            .map(|r| format!("transport_degraded: {r}"))
-                    };
-                    (diag, warn)
-                }
-                None => (None, None),
-            };
-        #[cfg(not(feature = "zenoh"))]
-        let (transport_diag, degraded_warning): (_, Option<String>) = (None, None);
-        let s = self.runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-        let mut rep = build_doctor_v2_report(&s, self.mcp_addr(), transport_diag);
-        drop(s);
-        if let Some(w) = degraded_warning {
-            rep.warnings.push(w);
-        }
-        if let Some(m) = self.latest_maintenance() {
-            for err in m.errors {
-                rep.warnings.push(format!("maintenance_error: {err}"));
+#[allow(clippy::too_many_arguments)]
+fn build_live_doctor_report(
+    runtime: &V2DaemonRuntime,
+    #[cfg(feature = "zenoh")] zenoh_mgr: Option<&Arc<tokio::sync::Mutex<ZenohLiveManager>>>,
+    mcp_addr: Option<SocketAddr>,
+    latest_maintenance: &Arc<Mutex<Option<MaintenanceReport>>>,
+    outbox_db_errors: &Arc<AtomicU64>,
+    diagnostic_warnings: &Arc<Mutex<Vec<String>>>,
+) -> DoctorV2Report {
+    #[cfg(feature = "zenoh")]
+    let (transport_diag, degraded_warning, backoff_save_warning) = match zenoh_mgr {
+        None => (None, None, None),
+        Some(m) => match m.try_lock() {
+            Ok(g) => {
+                let diag = g.controller.as_ref().map(|c| c.diagnostics().into());
+                let warn = if g.controller.is_none() {
+                    Some(format!(
+                        "transport_degraded: {}",
+                        g.degraded_reason.as_deref().unwrap_or("controller stopped")
+                    ))
+                } else {
+                    g.degraded_reason
+                        .as_deref()
+                        .map(|r| format!("transport_degraded: {r}"))
+                };
+                let b_warn = g
+                    .last_backoff_save_error
+                    .as_deref()
+                    .map(|r| format!("reload_backoff_save_error: {r}"));
+                (diag, warn, b_warn)
             }
+            Err(_) => (None, Some("transport_reloading".to_owned()), None),
+        },
+    };
+    #[cfg(not(feature = "zenoh"))]
+    let (transport_diag, degraded_warning, backoff_save_warning): (
+        _,
+        Option<String>,
+        Option<String>,
+    ) = (None, None, None);
+    let (mut rep, floorless_warn) = {
+        let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            build_doctor_v2_report(&s, mcp_addr, transport_diag),
+            s.floorless_recovery_warning(),
+        )
+    };
+    if let Some(w) = floorless_warn {
+        rep.warnings.push(w.to_owned());
+    }
+    if let Some(w) = degraded_warning {
+        rep.warnings.push(w);
+    }
+    if let Some(w) = backoff_save_warning {
+        rep.warnings.push(w);
+    }
+    if let Some(m) = latest_maintenance
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        for err in m.errors {
+            rep.warnings.push(format!("maintenance_error: {err}"));
         }
-        let outbox_db_errs = self.outbox_worker.db_error_count();
-        if outbox_db_errs > 0 {
-            rep.warnings
-                .push(format!("outbox_db_errors: {outbox_db_errs}"));
-        }
-        for w in self
-            .diagnostic_warnings
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-        {
-            rep.warnings.push(w.clone());
-        }
-        rep
+    }
+    let db_errs = outbox_db_errors.load(Ordering::Relaxed);
+    if db_errs > 0 {
+        rep.warnings.push(format!("outbox_db_errors: {db_errs}"));
+    }
+    for w in diagnostic_warnings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+    {
+        rep.warnings.push(w.clone());
+    }
+    rep
+}
+
+impl V2DaemonHandle {
+    pub fn doctor_report(&self) -> DoctorV2Report {
+        build_live_doctor_report(
+            &self.runtime,
+            #[cfg(feature = "zenoh")]
+            self.zenoh_mgr.as_ref(),
+            self.mcp_addr(),
+            &self.latest_maintenance,
+            &self.outbox_worker.db_error_counter(),
+            &self.diagnostic_warnings,
+        )
     }
 
     /// Explicitly attempt live TLS/ACL reload or reopen a degraded Zenoh transport.
@@ -2819,49 +3042,69 @@ async fn sync_with_known_peers_once(
             .push((peer.clone(), probe_status, now_end));
         let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
         if converged_this_peer {
-            let _ = s.reset_peer_sync_cursors(&peer, now_end);
+            if let Err(e) = s.reset_peer_sync_cursors(&peer, now_end) {
+                outcome
+                    .persist_errors
+                    .push(format!("reset_peer_sync_cursors({peer}): {e}"));
+            }
         } else if failed_this_peer {
             consecutive_failures = consecutive_failures.saturating_add(1);
             let exp = consecutive_failures.min(8) as u32;
             let delay = (1u64 << exp).min(300);
-            let _ = s.save_peer_sync_state(&PeerSyncRecord {
-                peer_node: peer,
+            if let Err(e) = s.save_peer_sync_state(&PeerSyncRecord {
+                peer_node: peer.clone(),
                 cycle_id: 0,
                 rev_cursor: None,
                 iss_cursor: None,
                 consecutive_failures,
                 next_retry_at: now_end.saturating_add(delay),
                 updated_at: now_end,
-            });
+            }) {
+                outcome
+                    .persist_errors
+                    .push(format!("save_peer_sync_state({peer}): {e}"));
+            }
         } else if hit_page_cap {
             // Persist continuation cursors so the next sync tick resumes instead of restarting at page 1.
-            let _ = s.save_peer_sync_state(&PeerSyncRecord {
-                peer_node: peer,
+            if let Err(e) = s.save_peer_sync_state(&PeerSyncRecord {
+                peer_node: peer.clone(),
                 cycle_id,
                 rev_cursor,
                 iss_cursor,
                 consecutive_failures: 0,
                 next_retry_at: 0,
                 updated_at: now_end,
-            });
+            }) {
+                outcome
+                    .persist_errors
+                    .push(format!("save_peer_sync_state({peer}): {e}"));
+            }
         } else {
             // Terminal non-converged scan: clear cycle & cursors and apply backoff so next pass restarts cleanly.
             runtime.clear_sync_cycle(&peer);
             consecutive_failures = consecutive_failures.saturating_add(1);
             let exp = consecutive_failures.min(8) as u32;
             let delay = (1u64 << exp).min(300);
-            let _ = s.save_peer_sync_state(&PeerSyncRecord {
-                peer_node: peer,
+            if let Err(e) = s.save_peer_sync_state(&PeerSyncRecord {
+                peer_node: peer.clone(),
                 cycle_id: 0,
                 rev_cursor: None,
                 iss_cursor: None,
                 consecutive_failures,
                 next_retry_at: now_end.saturating_add(delay),
                 updated_at: now_end,
-            });
+            }) {
+                outcome
+                    .persist_errors
+                    .push(format!("save_peer_sync_state({peer}): {e}"));
+            }
         }
     }
-    merge_known_peers(known_peers_path, &local_node, &synced_peers);
+    if let Err(e) = merge_known_peers_checked(known_peers_path, &local_node, &synced_peers) {
+        outcome
+            .persist_errors
+            .push(format!("merge_known_peers: {e}"));
+    }
     outcome
 }
 
@@ -4479,6 +4722,7 @@ fn build_admin_ipc_handler(
     mcp_handle: Arc<Mutex<Option<McpHttpHandle>>>,
     mcp_addr: Option<SocketAddr>,
     latest_maintenance: Arc<Mutex<Option<MaintenanceReport>>>,
+    outbox_db_errors: Arc<AtomicU64>,
     diagnostic_warnings: Arc<Mutex<Vec<String>>>,
     bootstrap_peers: Vec<NodeName>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
@@ -4493,6 +4737,7 @@ fn build_admin_ipc_handler(
         let readiness = readiness.clone();
         let mcp_handle = mcp_handle.clone();
         let latest_maintenance = latest_maintenance.clone();
+        let outbox_db_errors = outbox_db_errors.clone();
         let diagnostic_warnings = diagnostic_warnings.clone();
         let bootstrap_peers = bootstrap_peers.clone();
         let clock = clock.clone();
@@ -4502,55 +4747,15 @@ fn build_admin_ipc_handler(
             let now = clock();
             match cmd {
                 AdminIpcCommand::Doctor => {
-                    #[cfg(feature = "zenoh")]
-                    let (transport_diag, degraded_warning) = match zenoh_mgr
-                        .as_ref()
-                        .and_then(|m| m.try_lock().ok())
-                    {
-                        Some(g) => {
-                            let diag = g.controller.as_ref().map(|c| c.diagnostics().into());
-                            let warn = if g.controller.is_none() {
-                                Some(format!(
-                                    "transport_degraded: {}",
-                                    g.degraded_reason.as_deref().unwrap_or("controller stopped")
-                                ))
-                            } else {
-                                g.degraded_reason
-                                    .as_deref()
-                                    .map(|r| format!("transport_degraded: {r}"))
-                            };
-                            (diag, warn)
-                        }
-                        None => (None, None),
-                    };
-                    #[cfg(not(feature = "zenoh"))]
-                    let (transport_diag, degraded_warning): (
-                        _,
-                        Option<String>,
-                    ) = (None, None);
-                    let mut rep = {
-                        let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-                        build_doctor_v2_report(&s, mcp_addr, transport_diag)
-                    };
-                    if let Some(w) = degraded_warning {
-                        rep.warnings.push(w);
-                    }
-                    if let Some(m) = latest_maintenance
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .clone()
-                    {
-                        for e in m.errors {
-                            rep.warnings.push(format!("maintenance_error: {e}"));
-                        }
-                    }
-                    for w in diagnostic_warnings
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .iter()
-                    {
-                        rep.warnings.push(w.clone());
-                    }
+                    let rep = build_live_doctor_report(
+                        &runtime,
+                        #[cfg(feature = "zenoh")]
+                        zenoh_mgr.as_ref(),
+                        mcp_addr,
+                        &latest_maintenance,
+                        &outbox_db_errors,
+                        &diagnostic_warnings,
+                    );
                     let val = serde_json::to_value(rep).unwrap_or(Value::Null);
                     let _ = sink.send(&AdminIpcResponse::ok(val)).await;
                 }
@@ -4558,6 +4763,8 @@ fn build_admin_ipc_handler(
                     target_node,
                     scope,
                     reason,
+                    cert_serial_hex,
+                    pubkey_sha256_hex,
                 } => {
                     let target = match NodeName::parse(&target_node) {
                         Ok(n) => n,
@@ -4567,6 +4774,35 @@ fn build_admin_ipc_handler(
                                 .await;
                             return;
                         }
+                    };
+                    let cert_serial_override = match cert_serial_hex {
+                        Some(h) => match decode_hex_fixed::<16>(&h).and_then(|b| {
+                            CertSerial::from_bytes(b).map_err(V2DaemonError::Protocol)
+                        }) {
+                            Ok(s) => Some(s),
+                            Err(e) => {
+                                let _ = sink
+                                    .send(&AdminIpcResponse::err("invalid_serial", e.to_string()))
+                                    .await;
+                                return;
+                            }
+                        },
+                        None => None,
+                    };
+                    let pubkey_sha256_override = match pubkey_sha256_hex {
+                        Some(h) => match decode_hex_fixed::<32>(&h) {
+                            Ok(b) => Some(b),
+                            Err(e) => {
+                                let _ = sink
+                                    .send(&AdminIpcResponse::err(
+                                        "invalid_pubkey_hash",
+                                        e.to_string(),
+                                    ))
+                                    .await;
+                                return;
+                            }
+                        },
+                        None => None,
                     };
                     let scope_val = RevocationScope::from(scope);
                     let ca_seed = {
@@ -4591,7 +4827,15 @@ fn build_admin_ipc_handler(
                     let res = {
                         let mut store = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
                         sign_and_insert_revocation(
-                            &mut store, &ca_key, cluster_id, local_node, target, scope_val, reason,
+                            &mut store,
+                            &ca_key,
+                            cluster_id,
+                            local_node,
+                            target,
+                            scope_val,
+                            reason,
+                            cert_serial_override,
+                            pubkey_sha256_override,
                             now,
                         )
                     };
@@ -4890,18 +5134,29 @@ fn build_admin_ipc_handler(
                         return;
                     };
                     let ca_key = Ed25519Keypair::from_seed(seed);
-                    let res = {
+                    let plain_res = {
                         let store = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-                        export_v2_ca_backup_from_state(
-                            &pdir,
-                            cluster_id,
-                            &ca_key,
-                            &store,
-                            Path::new(&out_file),
-                            &pass,
-                            iterations,
-                        )
+                        snapshot_ca_backup_plaintext(&pdir, cluster_id, &ca_key, &store)
                     };
+                    let plain = match plain_res {
+                        Ok(p) => p,
+                        Err(e) => {
+                            let _ = sink
+                                .send(&AdminIpcResponse::err("ca_export_failed", e.to_string()))
+                                .await;
+                            return;
+                        }
+                    };
+                    let out_path = PathBuf::from(out_file);
+                    let res = tokio::task::spawn_blocking(move || {
+                        seal_and_write_ca_backup(&plain, &out_path, &pass, iterations)
+                    })
+                    .await
+                    .unwrap_or_else(|e| {
+                        Err(V2DaemonError::InvalidConfig(format!(
+                            "ca export worker failed: {e}"
+                        )))
+                    });
                     match res {
                         Ok(val) => {
                             let _ = sink.send(&AdminIpcResponse::ok(val)).await;
@@ -4916,7 +5171,7 @@ fn build_admin_ipc_handler(
                 AdminIpcCommand::RecoverOverride => {
                     let res = {
                         let mut store = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-                        store.complete_recovery_sync(true, now).map(|c| {
+                        store.override_recovery_single_peer(now).map(|c| {
                             json!({
                                 "completion": format!("{c:?}"),
                                 "trust_state": format!("{:?}", store.trust_state()).to_lowercase(),
@@ -4968,6 +5223,15 @@ fn build_admin_ipc_handler(
                     minutes,
                     uses,
                 } => {
+                    if minutes == 0 || minutes > MAX_INVITE_MINUTES {
+                        let _ = sink
+                            .send(&AdminIpcResponse::err(
+                                "invalid_minutes",
+                                format!("--minutes must be in 1..={MAX_INVITE_MINUTES}"),
+                            ))
+                            .await;
+                        return;
+                    }
                     let (ca_seed, ca_der, ca_pem) = {
                         let id = runtime.identity.read().unwrap_or_else(|e| e.into_inner());
                         (
@@ -5104,8 +5368,17 @@ fn build_admin_ipc_handler(
                         tokio::task::JoinSet::new();
                     let mut accepted = Vec::new();
                     let mut acl_reload_failures: Vec<String> = Vec::new();
-                    let deadline = tokio::time::Instant::now()
-                        + Duration::from_secs(minutes.max(1).saturating_mul(60));
+                    let Some(deadline) =
+                        tokio::time::Instant::now().checked_add(Duration::from_secs(minutes * 60))
+                    else {
+                        let _ = sink
+                            .send(&AdminIpcResponse::err(
+                                "invalid_minutes",
+                                "invite deadline overflow".to_owned(),
+                            ))
+                            .await;
+                        return;
+                    };
                     let mut client_disconnected = false;
                     while accepted.len() < max_uses as usize {
                         tokio::select! {
@@ -5417,6 +5690,7 @@ async fn start_v2_daemon_core(
         mcp_handle.clone(),
         mcp_addr,
         latest_maintenance.clone(),
+        outbox_worker.db_error_counter(),
         diagnostic_warnings.clone(),
         bootstrap_peers.clone(),
         opts.clock.clone(),
@@ -5505,6 +5779,9 @@ async fn start_v2_daemon_core(
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .record_sync_pass(&s, &active_peers, &outcome, now_s);
+                        }
+                        for e in outcome.persist_errors {
+                            push_diagnostic_warning(&diag_c, e);
                         }
                         #[cfg(feature = "zenoh")]
                         if let Some(ref mgr) = mgr_c {
@@ -5817,6 +6094,7 @@ pub async fn start_v2_daemon(
         base_mode: mode,
         active_fingerprint: initial_fp,
         degraded_reason: None,
+        last_backoff_save_error: None,
     }));
     start_v2_daemon_core(
         pdir,

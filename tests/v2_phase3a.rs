@@ -55,6 +55,153 @@ fn serial(n: u8) -> CertSerial {
     CertSerial::from_bytes(b).unwrap()
 }
 
+fn sync_evidence_from_ca_peer(
+    gen_ca: &un_agent_link_protocol::cert::GeneratedCa,
+    local_name: &str,
+    target_store: &mut V2Store,
+    revs: &[RevocationEntryV2],
+    iss: &[IssuanceEventV2],
+    now: u64,
+) -> un_agent_link::v2::VerifiedSyncEvidence {
+    use un_agent_link::v2::{DaemonIdentity, InboundAction, V2DaemonRuntime};
+    use un_agent_link_protocol::Purpose;
+    use un_agent_link_protocol::cert::{LeafExtV2, LeafIssueParams, issue_leaf_cert};
+    use un_agent_link_protocol::crypto::X25519Secret;
+    use un_agent_link_protocol::identity::pubkey_sha256;
+    use un_agent_link_protocol::payloads::StateSyncReqV2;
+
+    let make_id = |name: &str, ser_byte: u8, has_ca: bool| {
+        let ed = Ed25519Keypair::generate().unwrap();
+        let x = X25519Secret::generate().unwrap();
+        let ext = LeafExtV2 {
+            cert_seq: 0,
+            enc_x25519_pub: x.public_bytes(),
+            initial_pubkey_sha256: pubkey_sha256(&ed.public_bytes()),
+        };
+        let leaf = issue_leaf_cert(LeafIssueParams {
+            ca_cert_der: &gen_ca.cert_der,
+            ca_key: &gen_ca.keypair,
+            node_name: &node(name),
+            leaf_ed25519_pub: &ed.public_bytes(),
+            ext: &ext,
+            serial: serial(ser_byte),
+            not_before_unix: now - 3_600,
+            not_after_unix: now + 86_400,
+        })
+        .unwrap();
+        DaemonIdentity {
+            cluster_id: cluster_id(),
+            local_node: node(name),
+            ca_cert_der: gen_ca.cert_der.clone(),
+            ca_pub: gen_ca.keypair.public_bytes(),
+            ca_key: has_ca.then(|| Ed25519Keypair::from_seed(*gen_ca.keypair.seed_bytes())),
+            leaf_cert_der: leaf,
+            ed25519_key: ed,
+            active_x25519: x,
+            previous_x25519: None,
+            node_description: name.to_owned(),
+            tags: Vec::new(),
+            fixed_mailboxes: vec![mb("codex")],
+        }
+    };
+
+    let pd = tempfile::tempdir().unwrap();
+    let mut ps = V2Store::open(
+        pd.path().join("p.sqlite3"),
+        pd.path().join("p-floor.json"),
+        cluster_id(),
+        node("sync-peer"),
+        gen_ca.keypair.public_bytes(),
+        DaemonTrustState::Healthy,
+    )
+    .unwrap();
+    ps.mark_initialized().unwrap();
+    for r in revs {
+        let _ = ps.insert_revocation(r.clone(), now);
+    }
+    for e in iss {
+        let _ = ps.insert_issuance(e.clone());
+    }
+    let ie = IssuerEpochV2::sign(&gen_ca.keypair, cluster_id(), 1, node("sync-peer"), now).unwrap();
+    let ce = CertEpochV2::sign(&gen_ca.keypair, cluster_id(), 1, now).unwrap();
+    ps.insert_issuer_epoch(ie).unwrap();
+    ps.insert_cert_epoch(ce).unwrap();
+    let prt = V2DaemonRuntime::new(
+        ps,
+        make_id("sync-peer", 240, true),
+        ArtifactJournalConfig::new(pd.path().join("art-p")),
+    );
+
+    let td = tempfile::tempdir().unwrap();
+    let dummy_s = V2Store::open(
+        td.path().join("d.sqlite3"),
+        td.path().join("d-floor.json"),
+        cluster_id(),
+        node(local_name),
+        gen_ca.keypair.public_bytes(),
+        DaemonTrustState::BootstrapSyncRequired,
+    )
+    .unwrap();
+    let trt = V2DaemonRuntime::new(
+        dummy_s,
+        make_id(local_name, 241, false),
+        ArtifactJournalConfig::new(td.path().join("art-t")),
+    );
+    let placeholder = V2Store::open(
+        td.path().join("ph.sqlite3"),
+        td.path().join("ph-floor.json"),
+        cluster_id(),
+        node(local_name),
+        gen_ca.keypair.public_bytes(),
+        DaemonTrustState::BootstrapSyncRequired,
+    )
+    .unwrap();
+    let orig = std::mem::replace(target_store, placeholder);
+    *trt.store.lock().unwrap() = orig;
+    let req_env = trt
+        .build_state_sync_request(&node("sync-peer"), None, None, now)
+        .unwrap();
+    let (rev_h, iss_h) = {
+        let g = trt.store.lock().unwrap();
+        (g.revocations().set_hash(), g.issuances().set_hash())
+    };
+    let req_payload = StateSyncReqV2 {
+        rev_after_digest: None,
+        rev_max_entries: 64,
+        requester_rev_set_hash: rev_h,
+        iss_after_digest: None,
+        iss_max_entries: 32,
+        requester_iss_set_hash: iss_h,
+    };
+    let reply = match prt.handle_inbound_query(Purpose::StateSync, &req_env.encoded, now) {
+        InboundAction::ReplyBytes(b) => b,
+        InboundAction::SilentDrop => panic!("expected StateSync reply"),
+    };
+    let step = trt
+        .apply_state_sync_reply(
+            &reply,
+            &node("sync-peer"),
+            &req_payload,
+            req_env.envelope.nonce,
+            now,
+        )
+        .unwrap();
+    let restored = std::mem::replace(
+        &mut *trt.store.lock().unwrap(),
+        V2Store::open(
+            td.path().join("ph2.sqlite3"),
+            td.path().join("ph2-floor.json"),
+            cluster_id(),
+            node(local_name),
+            gen_ca.keypair.public_bytes(),
+            DaemonTrustState::BootstrapSyncRequired,
+        )
+        .unwrap(),
+    );
+    *target_store = restored;
+    step.verified_sync.expect("expected verified sync evidence")
+}
+
 fn make_issuance(
     ca: &Ed25519Keypair,
     target: &str,
@@ -184,12 +331,15 @@ fn v1_and_v2_databases_are_mutually_incompatible() {
 #[test]
 fn external_floor_detects_db_deletion_and_rollback() {
     let dir = tempfile::tempdir().unwrap();
-    let ca = Ed25519Keypair::generate().unwrap();
     let db = dir.path().join("ual-v2.sqlite3");
     let floor = dir.path().join("trust-floor.json");
     let backup_db = dir.path().join("backup-eq-count.sqlite3");
 
     // 1. Initialize with one node revocation (A).
+    let gen_ca =
+        un_agent_link_protocol::cert::generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400)
+            .unwrap();
+    let ca = Ed25519Keypair::from_seed(*gen_ca.keypair.seed_bytes());
     let rev_a = make_node_rev(&ca, "node-a");
     let rev_b = make_node_rev(&ca, "node-b");
     {
@@ -270,21 +420,19 @@ fn external_floor_detects_db_deletion_and_rollback() {
         .unwrap();
         assert_eq!(s.trust_state(), DaemonTrustState::RecoverySyncOnly);
         assert_eq!(s.revocation_floor(), 2);
-        // Recovery cannot complete while below floor or without verified sync flag.
-        assert!(matches!(
-            s.complete_recovery_sync(false, NOW),
-            Err(V2StoreError::TrustStateViolation(_))
-        ));
-        // Inserting both entries satisfies floor; without verified sync it still refuses.
+        // Recovery cannot complete while below floor or without verified sync evidence.
         s.insert_revocation(rev_a.clone(), NOW).unwrap();
         s.insert_revocation(rev_b.clone(), NOW).unwrap();
-        assert!(matches!(
-            s.complete_recovery_sync(false, NOW),
-            Err(V2StoreError::TrustStateViolation(_))
-        ));
-        s.mark_verified_sync_completed().unwrap();
+        let ev = sync_evidence_from_ca_peer(
+            &gen_ca,
+            "alpha",
+            &mut s,
+            &[rev_a.clone(), rev_b.clone()],
+            &[],
+            NOW,
+        );
         assert_eq!(
-            s.complete_recovery_sync(false, NOW).unwrap(),
+            s.complete_recovery_sync_verified(&ev, NOW).unwrap(),
             RecoveryCompletion::Recovered
         );
         assert_eq!(s.trust_state(), DaemonTrustState::Healthy);
@@ -448,7 +596,10 @@ fn legitimate_scope3_pruning_updates_floor_and_reopens_healthy() {
 #[test]
 fn restored_hold_and_bootstrap_sync_transitions() {
     let dir = tempfile::tempdir().unwrap();
-    let ca = Ed25519Keypair::generate().unwrap();
+    let gen_ca =
+        un_agent_link_protocol::cert::generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400)
+            .unwrap();
+    let ca = Ed25519Keypair::from_seed(*gen_ca.keypair.seed_bytes());
     let db = dir.path().join("restored.sqlite3");
     let floor = dir.path().join("restored-floor.json");
     let epoch1 = IssuerEpochV2::sign(&ca, cluster_id(), 1, node("alpha"), NOW).unwrap();
@@ -489,13 +640,8 @@ fn restored_hold_and_bootstrap_sync_transitions() {
         .unwrap();
         assert_eq!(s.trust_state(), DaemonTrustState::RestoredHold);
         assert!(s.is_standby());
-        // Cannot exit RestoredHold without verified peer sync.
-        assert!(matches!(
-            s.complete_restored_sync_to_standby(),
-            Err(V2StoreError::TrustStateViolation(_))
-        ));
-        s.mark_verified_sync_completed().unwrap();
-        s.complete_restored_sync_to_standby().unwrap();
+        let ev = sync_evidence_from_ca_peer(&gen_ca, "alpha", &mut s, &[], &[], NOW);
+        s.complete_restored_sync_verified(&ev).unwrap();
         assert_eq!(s.trust_state(), DaemonTrustState::Healthy);
         assert!(s.is_standby());
         assert!(!s.can_issue());
@@ -510,7 +656,7 @@ fn restored_hold_and_bootstrap_sync_transitions() {
         assert!(s.can_issue());
     }
 
-    // BootstrapSyncRequired transitions to Healthy only when hashes match.
+    // BootstrapSyncRequired transitions to Healthy only when verified hashes match.
     let bdir = tempfile::tempdir().unwrap();
     let mut bs = open_fresh(
         &bdir,
@@ -519,12 +665,8 @@ fn restored_hold_and_bootstrap_sync_transitions() {
         DaemonTrustState::BootstrapSyncRequired,
     );
     assert_eq!(bs.trust_state(), DaemonTrustState::BootstrapSyncRequired);
-    assert!(matches!(
-        bs.complete_bootstrap_sync([0xAA; 32], bs.issuances().set_hash()),
-        Err(V2StoreError::TrustStateViolation(_))
-    ));
-    bs.complete_bootstrap_sync(bs.revocations().set_hash(), bs.issuances().set_hash())
-        .unwrap();
+    let b_ev = sync_evidence_from_ca_peer(&gen_ca, "node-b", &mut bs, &[], &[], NOW);
+    bs.complete_bootstrap_sync_verified(&b_ev).unwrap();
     assert_eq!(bs.trust_state(), DaemonTrustState::Healthy);
 }
 
@@ -1271,10 +1413,6 @@ fn pre_prune_backup_rollback_and_missing_floor_enter_recovery() {
         ));
         assert!(matches!(
             s.enter_restored_hold(),
-            Err(V2StoreError::TrustStateViolation(_))
-        ));
-        assert!(matches!(
-            s.complete_recovery_sync(false, NOW),
             Err(V2StoreError::TrustStateViolation(_))
         ));
     }

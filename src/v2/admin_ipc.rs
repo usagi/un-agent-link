@@ -69,7 +69,7 @@ impl From<AdminIpcRevokeScope> for RevocationScope {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum AdminIpcCommand {
     Doctor,
@@ -77,6 +77,10 @@ pub enum AdminIpcCommand {
         target_node: String,
         scope: AdminIpcRevokeScope,
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cert_serial_hex: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pubkey_sha256_hex: Option<String>,
     },
     TokenIssue {
         profile: String,
@@ -109,10 +113,96 @@ pub enum AdminIpcCommand {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl std::fmt::Debug for AdminIpcCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Doctor => f.write_str("Doctor"),
+            Self::Revoke {
+                target_node,
+                scope,
+                reason,
+                cert_serial_hex,
+                pubkey_sha256_hex,
+            } => f
+                .debug_struct("Revoke")
+                .field("target_node", target_node)
+                .field("scope", scope)
+                .field("reason", reason)
+                .field("cert_serial_hex", cert_serial_hex)
+                .field("pubkey_sha256_hex", pubkey_sha256_hex)
+                .finish(),
+            Self::TokenIssue {
+                profile,
+                agent,
+                port,
+            } => f
+                .debug_struct("TokenIssue")
+                .field("profile", profile)
+                .field("agent", agent)
+                .field("port", port)
+                .finish(),
+            Self::TokenRotate {
+                profile,
+                agent,
+                port,
+                grace_secs,
+            } => f
+                .debug_struct("TokenRotate")
+                .field("profile", profile)
+                .field("agent", agent)
+                .field("port", port)
+                .field("grace_secs", grace_secs)
+                .finish(),
+            Self::TokenRevoke {
+                token_id,
+                profile,
+                agent,
+            } => f
+                .debug_struct("TokenRevoke")
+                .field("token_id", token_id)
+                .field("profile", profile)
+                .field("agent", agent)
+                .finish(),
+            Self::TokenList => f.write_str("TokenList"),
+            Self::CaPromote => f.write_str("CaPromote"),
+            Self::CaExport {
+                out_file,
+                passphrase: _,
+                iterations,
+            } => f
+                .debug_struct("CaExport")
+                .field("out_file", out_file)
+                .field("passphrase", &"<redacted>")
+                .field("iterations", iterations)
+                .finish(),
+            Self::RecoverOverride => f.write_str("RecoverOverride"),
+            Self::InviteRun {
+                bind_addr,
+                minutes,
+                uses,
+            } => f
+                .debug_struct("InviteRun")
+                .field("bind_addr", bind_addr)
+                .field("minutes", minutes)
+                .field("uses", uses)
+                .finish(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AdminIpcRequest {
     pub secret_hex: String,
     pub command: AdminIpcCommand,
+}
+
+impl std::fmt::Debug for AdminIpcRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdminIpcRequest")
+            .field("secret_hex", &"<redacted>")
+            .field("command", &self.command)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

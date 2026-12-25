@@ -1190,6 +1190,7 @@ impl V2DaemonRuntime {
             }
             (done, cid, obs_ie, obs_ce)
         };
+        let trust_gen = s.trust_generation();
         let has_both_epochs = observed_issuer_epoch && observed_cert_epoch;
         if cycle_converged
             && (!matches!(
@@ -1207,12 +1208,16 @@ impl V2DaemonRuntime {
         });
         let verified_sync = if cycle_converged && validated.page_error.is_none() {
             Some(VerifiedSyncEvidence::new(
+                cluster_id,
+                local_node.clone(),
+                trust_gen,
                 expected_peer.clone(),
                 cycle_id,
                 expected_nonce,
                 bundle.rev_set_hash,
                 bundle.iss_set_hash,
-                hashes_match || pruned_hashes_match,
+                hashes_match,
+                pruned_hashes_match,
                 observed_issuer_epoch,
                 observed_cert_epoch,
             ))

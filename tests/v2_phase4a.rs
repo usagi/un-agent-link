@@ -16,10 +16,10 @@ use std::time::Duration;
 use un_agent_link::v2::{
     ArtifactJournalConfig, ArtifactStoreOutcome, AskRetryRequest, ConsultationState,
     DEFAULT_OUTBOX_IN_FLIGHT_LEASE_SECS, DaemonIdentity, DeliveryState, ExternalFloorMarker,
-    MAX_PENDING_OUTBOX_ROWS, OutboxKind, OutboxState, OutboxWorkerConfig, V2DaemonRuntime, V2Store,
-    V2StoreError, process_due_outbox_once, read_floor, reconcile_stale_artifacts_periodic,
-    spawn_in_memory_workers, spawn_outbox_worker, stage_and_commit_artifact_with_outbox_shared,
-    write_floor_atomic,
+    InboundAction, MAX_PENDING_OUTBOX_ROWS, OutboxKind, OutboxState, OutboxWorkerConfig,
+    V2DaemonRuntime, V2Store, V2StoreError, process_due_outbox_once, read_floor,
+    reconcile_stale_artifacts_periodic, spawn_in_memory_workers, spawn_outbox_worker,
+    stage_and_commit_artifact_with_outbox_shared, write_floor_atomic,
 };
 use un_agent_link_protocol::cert::{LeafExtV2, LeafIssueParams, generate_ca, issue_leaf_cert};
 use un_agent_link_protocol::crypto::{Ed25519Keypair, X25519Secret, sha256};
@@ -27,7 +27,9 @@ use un_agent_link_protocol::identity::{
     CertSerial, ClusterId, MailboxId, NodeName, RequestId, SafeFilename, pubkey_sha256,
 };
 use un_agent_link_protocol::payloads::ArtifactV2;
-use un_agent_link_protocol::state::{DaemonTrustState, IssuanceEventV2, IssuanceKind};
+use un_agent_link_protocol::state::{
+    DaemonTrustState, IssuanceEventV2, IssuanceKind, IssuerEpochV2,
+};
 use un_agent_link_protocol::{HPKE_KEY_GRACE_SECS, Purpose};
 use un_agent_link_zenoh::{
     FaultAction, FaultPlan, InMemoryBus, InboundQueuesConfig, OutboundSchedulerConfig,
@@ -984,12 +986,12 @@ fn periodic_stale_artifact_reconciliation_and_issuance_floor_recovery() {
         )
         .unwrap();
         s.mark_initialized().unwrap();
-        s.insert_issuance(iss2).unwrap();
-        s.insert_issuance(iss3).unwrap();
+        s.insert_issuance(iss2.clone()).unwrap();
+        s.insert_issuance(iss3.clone()).unwrap();
     }
     write_floor_atomic(&ffloor, &saved_marker).unwrap();
 
-    let mut recovered = V2Store::open(
+    let recovered = V2Store::open(
         &fdb,
         &ffloor,
         cluster_id(),
@@ -999,19 +1001,124 @@ fn periodic_stale_artifact_reconciliation_and_issuance_floor_recovery() {
     )
     .unwrap();
     assert_eq!(recovered.trust_state(), DaemonTrustState::RecoverySyncOnly);
-    recovered.mark_verified_sync_completed().unwrap();
-    assert!(matches!(
-        recovered.complete_recovery_sync(false, NOW),
-        Err(V2StoreError::TrustStateViolation(_))
-    ));
-
-    // Once iss1 is synced, recovery succeeds cleanly.
-    recovered.insert_issuance(iss1).unwrap();
-    assert_eq!(
-        recovered.complete_recovery_sync(false, NOW).unwrap(),
-        un_agent_link::v2::RecoveryCompletion::Recovered
-    );
-    assert_eq!(recovered.trust_state(), DaemonTrustState::Healthy);
+    // Sync against a peer holding {iss2, iss3} (missing iss1) MUST fail recovery floor inclusion.
+    let ev_missing = {
+        let pd = tempfile::tempdir().unwrap();
+        let mut ps = V2Store::open(
+            pd.path().join("p.sqlite3"),
+            pd.path().join("p-floor.json"),
+            cluster_id(),
+            node("peer"),
+            ca.keypair.public_bytes(),
+            DaemonTrustState::Healthy,
+        )
+        .unwrap();
+        ps.mark_initialized().unwrap();
+        ps.insert_issuance(iss2.clone()).unwrap();
+        ps.insert_issuance(iss3.clone()).unwrap();
+        ps.insert_issuer_epoch(
+            IssuerEpochV2::sign(&ca.keypair, cluster_id(), 1, node("peer"), NOW).unwrap(),
+        )
+        .unwrap();
+        ps.insert_cert_epoch(
+            un_agent_link_protocol::state::CertEpochV2::sign(&ca.keypair, cluster_id(), 1, NOW)
+                .unwrap(),
+        )
+        .unwrap();
+        let prt = make_runtime(&pd, "peer", make_identity(&ca, "peer", 90));
+        *prt.store.lock().unwrap() = ps;
+        let rec_rt = make_runtime(&forged_store_dir, "alpha", make_identity(&ca, "alpha", 91));
+        *rec_rt.store.lock().unwrap() = recovered;
+        let req_env = rec_rt
+            .build_state_sync_request(&node("peer"), None, None, NOW)
+            .unwrap();
+        let (r_h1, i_h1) = {
+            let g = rec_rt.store.lock().unwrap();
+            (g.revocations().set_hash(), g.issuances().set_hash())
+        };
+        let req_payload = un_agent_link_protocol::payloads::StateSyncReqV2 {
+            rev_after_digest: None,
+            rev_max_entries: 64,
+            requester_rev_set_hash: r_h1,
+            iss_after_digest: None,
+            iss_max_entries: 32,
+            requester_iss_set_hash: i_h1,
+        };
+        let reply = match prt.handle_inbound_query(Purpose::StateSync, &req_env.encoded, NOW) {
+            InboundAction::ReplyBytes(b) => b,
+            InboundAction::SilentDrop => panic!("expected peer reply"),
+        };
+        let step = rec_rt
+            .apply_state_sync_reply(
+                &reply,
+                &node("peer"),
+                &req_payload,
+                req_env.envelope.nonce,
+                NOW,
+            )
+            .unwrap();
+        let ev = step.verified_sync.expect("expected sync evidence");
+        assert!(matches!(
+            rec_rt
+                .store
+                .lock()
+                .unwrap()
+                .complete_recovery_sync_verified(&ev, NOW),
+            Err(V2StoreError::TrustStateViolation(_))
+        ));
+        // Once iss1 is synced, a fresh verified sync succeeds cleanly.
+        rec_rt
+            .store
+            .lock()
+            .unwrap()
+            .insert_issuance(iss1.clone())
+            .unwrap();
+        prt.store.lock().unwrap().insert_issuance(iss1).unwrap();
+        let req_env2 = rec_rt
+            .build_state_sync_request(&node("peer"), None, None, NOW)
+            .unwrap();
+        let (r_h2, i_h2) = {
+            let g = rec_rt.store.lock().unwrap();
+            (g.revocations().set_hash(), g.issuances().set_hash())
+        };
+        let req_payload2 = un_agent_link_protocol::payloads::StateSyncReqV2 {
+            rev_after_digest: None,
+            rev_max_entries: 64,
+            requester_rev_set_hash: r_h2,
+            iss_after_digest: None,
+            iss_max_entries: 32,
+            requester_iss_set_hash: i_h2,
+        };
+        let reply2 = match prt.handle_inbound_query(Purpose::StateSync, &req_env2.encoded, NOW) {
+            InboundAction::ReplyBytes(b) => b,
+            InboundAction::SilentDrop => panic!("expected peer reply 2"),
+        };
+        let step2 = rec_rt
+            .apply_state_sync_reply(
+                &reply2,
+                &node("peer"),
+                &req_payload2,
+                req_env2.envelope.nonce,
+                NOW,
+            )
+            .unwrap();
+        let ev2 = step2.verified_sync.expect("expected sync evidence 2");
+        assert_eq!(
+            rec_rt
+                .store
+                .lock()
+                .unwrap()
+                .complete_recovery_sync_verified(&ev2, NOW)
+                .unwrap(),
+            un_agent_link::v2::RecoveryCompletion::Recovered
+        );
+        assert_eq!(
+            rec_rt.store.lock().unwrap().trust_state(),
+            DaemonTrustState::Healthy
+        );
+        ev2
+    };
+    let _ = ev_missing;
     let _ = &mut forged_store_dir;
 }
 
@@ -2366,4 +2473,131 @@ async fn outbox_persistent_joinset_does_not_stall_healthy_peer_behind_slow_peer(
         "fast peer delivery must NOT wait behind stalled slow peer"
     );
     worker.shutdown(Duration::from_millis(200)).await;
+}
+
+#[test]
+fn delayed_artifact_after_failed_local_ask_is_rejected_while_reverse_artifact_allowed() {
+    use un_agent_link::v2::{AskRetryRequest, stage_and_commit_artifact_with_outbox_shared};
+    use un_agent_link_protocol::identity::SafeFilename;
+    use un_agent_link_protocol::payloads::ArtifactV2;
+
+    let ca = generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_rt = make_runtime(&dir, "alpha", make_identity(&ca, "alpha", 41));
+    let beta_rt = make_runtime(&dir, "beta", make_identity(&ca, "beta", 42));
+
+    let local_rid = rid("00000000000000000000000000000f01");
+    let target_beta = node("beta");
+    let from_mb = mb("codex");
+    let to_mb = mb("codex");
+    let created = alpha_rt
+        .store
+        .lock()
+        .unwrap()
+        .create_local_ask_with_retry(AskRetryRequest {
+            profile: "default",
+            agent: "codex",
+            retry_key: Some("delay-art-key"),
+            request_id: &local_rid,
+            transfer_id: [0x11; 16],
+            target_node: &target_beta,
+            from_mailbox_id: &from_mb,
+            to_mailbox_id: &to_mb,
+            body_utf8: "body",
+            from_banner: None,
+            ttl_secs: 3_600,
+            now_unix: NOW,
+        })
+        .unwrap();
+    assert!(matches!(
+        created,
+        un_agent_link::v2::RetryOutcome::Created { .. }
+    ));
+    let claimed = alpha_rt
+        .store
+        .lock()
+        .unwrap()
+        .claim_due_outbox(1, NOW)
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    let ask_row_id = claimed[0].id;
+    let ask_attempts = claimed[0].attempts;
+    assert!(
+        alpha_rt
+            .store
+            .lock()
+            .unwrap()
+            .mark_outbox_failed(ask_row_id, ask_attempts, NOW + 1)
+            .unwrap()
+    );
+
+    // Delayed local artifact referencing the already-failed ask MUST be rejected.
+    let art = ArtifactV2 {
+        request_id: local_rid.clone(),
+        safe_filename: SafeFilename::parse("late.txt").unwrap(),
+        sha256: sha256(b"late"),
+        content: b"late".to_vec(),
+    };
+    let delayed_res = stage_and_commit_artifact_with_outbox_shared(
+        &alpha_rt.store,
+        &alpha_rt.artifact_cfg,
+        &node("alpha"),
+        &node("alpha"),
+        &art,
+        Some(&target_beta),
+        NOW + 2,
+    );
+    assert!(
+        matches!(delayed_res, Err(V2StoreError::UnauthorizedOrClosed)),
+        "expected UnauthorizedOrClosed, got {delayed_res:?}"
+    );
+    let after_rows = alpha_rt
+        .store
+        .lock()
+        .unwrap()
+        .list_outbox_for_request(&node("alpha"), &local_rid)
+        .unwrap();
+    assert_eq!(after_rows.len(), 1, "no pending artifact row may linger");
+
+    // Reverse artifact (responder has no local `kind='ask'` row) MUST remain allowed.
+    let rev_rid = rid("00000000000000000000000000000f02");
+    let deliver_env = un_agent_link_protocol::payloads::DeliverV2 {
+        kind: un_agent_link_protocol::payloads::DeliverKind::Ask,
+        transfer_id: [0x22; 16],
+        request_id: rev_rid.clone(),
+        from_mailbox_id: from_mb.clone(),
+        to_mailbox_id: to_mb.clone(),
+        body_utf8: "body".to_owned(),
+        consultation_expires_at: NOW + 3_600,
+        from_banner: None,
+    };
+    let allowed_mbs: std::collections::BTreeSet<String> =
+        ["codex".to_owned()].into_iter().collect();
+    let _ = beta_rt.store.lock().unwrap().apply_inbound_deliver(
+        &node("alpha"),
+        &node("beta"),
+        &deliver_env,
+        &allowed_mbs,
+        NOW,
+        NOW,
+    );
+    let rev_art = ArtifactV2 {
+        request_id: rev_rid,
+        safe_filename: SafeFilename::parse("reply.txt").unwrap(),
+        sha256: sha256(b"reply"),
+        content: b"reply".to_vec(),
+    };
+    let rev_res = stage_and_commit_artifact_with_outbox_shared(
+        &beta_rt.store,
+        &beta_rt.artifact_cfg,
+        &node("beta"),
+        &node("alpha"),
+        &rev_art,
+        Some(&node("alpha")),
+        NOW + 3,
+    );
+    assert!(
+        rev_res.is_ok(),
+        "reverse artifact must remain allowed: {rev_res:?}"
+    );
 }

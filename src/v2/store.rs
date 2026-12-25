@@ -472,12 +472,16 @@ fn inspect_or_init_schema(db: &Connection) -> Result<bool> {
 /// Fields are private so only verified runtime sync handlers can construct instances.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedSyncEvidence {
+    target_cluster_id: ClusterId,
+    target_local_node: NodeName,
+    trust_generation: u64,
     peer: NodeName,
     cycle_id: u64,
     last_req_nonce: [u8; 16],
     peer_rev_set_hash: [u8; 32],
     peer_iss_set_hash: [u8; 32],
-    hashes_match: bool,
+    raw_hashes_match: bool,
+    pruned_hashes_match: bool,
     has_issuer_epoch: bool,
     has_cert_epoch: bool,
 }
@@ -485,25 +489,37 @@ pub struct VerifiedSyncEvidence {
 impl VerifiedSyncEvidence {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
+        target_cluster_id: ClusterId,
+        target_local_node: NodeName,
+        trust_generation: u64,
         peer: NodeName,
         cycle_id: u64,
         last_req_nonce: [u8; 16],
         peer_rev_set_hash: [u8; 32],
         peer_iss_set_hash: [u8; 32],
-        hashes_match: bool,
+        raw_hashes_match: bool,
+        pruned_hashes_match: bool,
         has_issuer_epoch: bool,
         has_cert_epoch: bool,
     ) -> Self {
         Self {
+            target_cluster_id,
+            target_local_node,
+            trust_generation,
             peer,
             cycle_id,
             last_req_nonce,
             peer_rev_set_hash,
             peer_iss_set_hash,
-            hashes_match,
+            raw_hashes_match,
+            pruned_hashes_match,
             has_issuer_epoch,
             has_cert_epoch,
         }
+    }
+
+    pub const fn trust_generation(&self) -> u64 {
+        self.trust_generation
     }
 
     pub fn peer(&self) -> &NodeName {
@@ -526,8 +542,16 @@ impl VerifiedSyncEvidence {
         self.peer_iss_set_hash
     }
 
+    pub const fn raw_hashes_match(&self) -> bool {
+        self.raw_hashes_match
+    }
+
+    pub const fn pruned_hashes_match(&self) -> bool {
+        self.pruned_hashes_match
+    }
+
     pub const fn hashes_match(&self) -> bool {
-        self.hashes_match
+        self.raw_hashes_match || self.pruned_hashes_match
     }
 
     pub const fn has_issuer_epoch(&self) -> bool {
@@ -865,6 +889,9 @@ pub struct V2Store {
     recovery_reason: Option<String>,
     recovery_sync_verified: bool,
     restored_sync_verified: bool,
+    trust_generation: u64,
+    consumed_sync_evidence: BTreeSet<(NodeName, u64, [u8; 16])>,
+    floorless_recovery_completed: bool,
     revocations: RevocationSet,
     issuances: IssuanceSet,
     issuer_epochs: IssuerEpochStore,
@@ -1392,6 +1419,9 @@ impl V2Store {
             recovery_reason,
             recovery_sync_verified,
             restored_sync_verified,
+            trust_generation: 0,
+            consumed_sync_evidence: BTreeSet::new(),
+            floorless_recovery_completed: false,
             revocations,
             issuances,
             issuer_epochs,
@@ -1796,15 +1826,57 @@ impl V2Store {
         self.save_peer_sync_state(&rec)
     }
 
+    pub const fn trust_generation(&self) -> u64 {
+        self.trust_generation
+    }
+
+    pub fn floorless_recovery_warning(&self) -> Option<&'static str> {
+        self.floorless_recovery_completed.then_some(
+            "floorless_recovery_completed: recovered without local floor by trusting active issuer; verify cluster epoch and revocations",
+        )
+    }
+
+    fn verify_and_consume_sync_evidence(&mut self, evidence: &VerifiedSyncEvidence) -> Result<()> {
+        if evidence.target_cluster_id != self.cluster_id
+            || evidence.target_local_node != self.local_node
+        {
+            return Err(V2StoreError::TrustStateViolation(
+                "sync evidence does not belong to this store",
+            ));
+        }
+        if evidence.trust_generation != self.trust_generation {
+            return Err(V2StoreError::TrustStateViolation(
+                "stale sync evidence for current trust generation",
+            ));
+        }
+        let key = (
+            evidence.peer.clone(),
+            evidence.cycle_id,
+            evidence.last_req_nonce,
+        );
+        if !self.consumed_sync_evidence.insert(key) {
+            return Err(V2StoreError::TrustStateViolation(
+                "sync evidence already consumed",
+            ));
+        }
+        Ok(())
+    }
+
+    fn advance_trust_generation(&mut self) {
+        self.trust_generation = self.trust_generation.wrapping_add(1);
+        self.consumed_sync_evidence.clear();
+    }
+
     /// Transition `BootstrapSyncRequired -> Healthy` using verified peer sync evidence
     /// including both `IssuerEpochV2` and `CertEpochV2` from a `Healthy` peer.
     pub fn complete_bootstrap_sync_verified(
         &mut self,
         evidence: &VerifiedSyncEvidence,
     ) -> Result<()> {
-        if !evidence.hashes_match || !evidence.has_issuer_epoch || !evidence.has_cert_epoch {
+        self.verify_and_consume_sync_evidence(evidence)?;
+        if !evidence.raw_hashes_match || !evidence.has_issuer_epoch || !evidence.has_cert_epoch {
             return Err(V2StoreError::TrustStateViolation(
-                "bootstrap completion requires matching hashes and verified epochs from a healthy peer",
+                "bootstrap completion requires exact matching hashes and verified epochs from a healthy peer",
             ));
         }
         self.complete_bootstrap_sync(evidence.peer_rev_set_hash, evidence.peer_iss_set_hash)
@@ -1816,6 +1888,7 @@ impl V2Store {
         &mut self,
         evidence: &VerifiedSyncEvidence,
     ) -> Result<()> {
+        self.verify_and_consume_sync_evidence(evidence)?;
         if !evidence.has_issuer_epoch || !evidence.has_cert_epoch {
             return Err(V2StoreError::TrustStateViolation(
                 "restored_hold exit requires verified issuer and cert epochs from a healthy peer",
@@ -1826,8 +1899,7 @@ impl V2Store {
     }
 
     /// Record that a verified `StateSyncBundleV2` from a peer converged with local state.
-    #[doc(hidden)]
-    pub fn mark_verified_sync_completed(&mut self) -> Result<()> {
+    pub(crate) fn mark_verified_sync_completed(&mut self) -> Result<()> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1856,7 +1928,7 @@ impl V2Store {
     }
 
     /// Transition `BootstrapSyncRequired -> Healthy` once both set hashes match.
-    pub fn complete_bootstrap_sync(
+    pub(crate) fn complete_bootstrap_sync(
         &mut self,
         expected_rev_hash: [u8; 32],
         expected_iss_hash: [u8; 32],
@@ -1904,6 +1976,7 @@ impl V2Store {
         tx.commit()?;
         self.initialized = true;
         self.trust_state = DaemonTrustState::Healthy;
+        self.advance_trust_generation();
         self.floor_generation = next_gen;
         self.revocation_floor = rev_floor;
         self.issuance_floor = iss_floor;
@@ -1927,6 +2000,7 @@ impl V2Store {
         evidence: &VerifiedSyncEvidence,
         now_unix: u64,
     ) -> Result<RecoveryCompletion> {
+        self.verify_and_consume_sync_evidence(evidence)?;
         if self.trust_state != DaemonTrustState::RecoverySyncOnly {
             return Err(V2StoreError::TrustStateViolation(
                 "not in recovery_sync_only state",
@@ -1971,20 +2045,29 @@ impl V2Store {
                 .ok()
                 .flatten()
                 .is_some_and(|e| e.active_issuer_node == evidence.peer);
-            if !evidence.hashes_match || !synced_active_issuer {
+            if !evidence.raw_hashes_match || !synced_active_issuer {
                 return Err(V2StoreError::TrustStateViolation(
-                    "floorless recovery requires verified sync with the current active issuer or explicit recover-override",
+                    "floorless recovery requires exact raw hash match with the current active issuer or explicit recover-override",
                 ));
             }
         }
-        self.complete_recovery_sync(false, now_unix)
+        let completion = self.complete_recovery_sync(false, now_unix)?;
+        if !has_local_floor {
+            self.floorless_recovery_completed = true;
+        }
+        Ok(completion)
+    }
+
+    /// Explicit operator single-peer recovery override to exit `RecoverySyncOnly`.
+    pub fn override_recovery_single_peer(&mut self, now_unix: u64) -> Result<RecoveryCompletion> {
+        self.complete_recovery_sync(true, now_unix)
     }
 
     /// Exit `RecoverySyncOnly` once a verified sync completed and recovered union satisfies
     /// required floor inclusion/hashes (or explicit operator single-peer override with warning).
     /// Performs legitimate pruning of expired `scope = 3` entries and writes the updated floor
     /// via the two-phase external marker protocol.
-    pub fn complete_recovery_sync(
+    pub(crate) fn complete_recovery_sync(
         &mut self,
         allow_single_peer_override: bool,
         now_unix: u64,
@@ -2125,6 +2208,7 @@ impl V2Store {
         self.revocations = pruned_revs;
         self.initialized = true;
         self.trust_state = next_state;
+        self.advance_trust_generation();
         if next_state == DaemonTrustState::RestoredHold {
             self.restored_sync_verified = false;
             self.issuer_epochs.mark_restored_standby();
@@ -2201,6 +2285,7 @@ impl V2Store {
             tx.commit()?;
             self.standby_until_promoted = true;
             self.restored_sync_verified = false;
+            self.advance_trust_generation();
             self.issuer_epochs.mark_restored_standby();
             return Ok(());
         }
@@ -2229,13 +2314,14 @@ impl V2Store {
         self.trust_state = DaemonTrustState::RestoredHold;
         self.standby_until_promoted = true;
         self.restored_sync_verified = false;
+        self.advance_trust_generation();
         self.issuer_epochs.mark_restored_standby();
         Ok(())
     }
 
     /// Exit `RestoredHold` to `Healthy` while remaining standby (`can_issue() == false`).
     /// Requires a verified peer sync to have completed.
-    pub fn complete_restored_sync_to_standby(&mut self) -> Result<()> {
+    pub(crate) fn complete_restored_sync_to_standby(&mut self) -> Result<()> {
         if self.trust_state != DaemonTrustState::RestoredHold {
             return Err(V2StoreError::TrustStateViolation(
                 "not in restored_hold state",
@@ -2282,6 +2368,7 @@ impl V2Store {
         self.trust_state = DaemonTrustState::Healthy;
         self.standby_until_promoted = true;
         self.restored_sync_verified = false;
+        self.advance_trust_generation();
         self.floor_generation = next_gen;
         self.revocation_floor = rev_count;
         self.issuance_floor = iss_count;

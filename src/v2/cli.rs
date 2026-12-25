@@ -8,10 +8,11 @@ use crate::v2::admin_ipc::{
 };
 use crate::v2::cli_contract::{WorkerJsonResponse, build_doctor_v2_report};
 use crate::v2::daemon::{
-    DEFAULT_CA_BACKUP_ITERATIONS, ProfileAccess, V2InitOptions, V2NodeConfig, V2ProfileDir,
-    acquire_profile_access, decode_pem, default_v2_dir, export_v2_ca_backup, import_v2_ca_backup,
-    init_v2_cluster, load_known_peers, load_v2_identity_and_store,
-    override_v2_recovery_single_peer, promote_v2_issuer, revoke_v2_target, save_enrolled_v2_node,
+    DEFAULT_CA_BACKUP_ITERATIONS, MAX_INVITE_MINUTES, ProfileAccess, V2InitOptions, V2NodeConfig,
+    V2ProfileDir, acquire_profile_access, decode_pem, default_v2_dir, export_v2_ca_backup,
+    import_v2_ca_backup, init_v2_cluster, load_known_peers, load_v2_identity_and_store,
+    override_v2_recovery_single_peer, promote_v2_issuer, revoke_v2_target_with_selector,
+    save_enrolled_v2_node,
 };
 use crate::v2::mcp_dialects::{
     ClientDialect, EditOp, EditOptions, TransportSpec, edit_client_config,
@@ -193,6 +194,8 @@ struct CliFlags {
     bearer_env: Option<String>,
     allow_git_tracked: bool,
     scope: Option<String>,
+    serial: Option<String>,
+    pubkey_hash: Option<String>,
     reason: Option<String>,
     passphrase_env: Option<String>,
     iterations: u32,
@@ -322,6 +325,18 @@ fn parse_flags(args: &[&str]) -> Result<CliFlags, String> {
                 f.scope = Some(v.to_owned());
                 rest = t;
             }
+            "--serial" => {
+                let (&v, t) = tail.split_first().ok_or("missing value for --serial")?;
+                f.serial = Some(v.to_owned());
+                rest = t;
+            }
+            "--pubkey-hash" => {
+                let (&v, t) = tail
+                    .split_first()
+                    .ok_or("missing value for --pubkey-hash")?;
+                f.pubkey_hash = Some(v.to_owned());
+                rest = t;
+            }
             "--reason" => {
                 let (&v, t) = tail.split_first().ok_or("missing value for --reason")?;
                 f.reason = Some(v.to_owned());
@@ -364,7 +379,7 @@ fn v2_usage() -> &'static str {
   v2 doctor [--dir DIR] [--json]\n\
   v2 token issue|rotate|revoke|list [--dir DIR] [--profile PROFILE] [--agent AGENT] [--port PORT] [--token-id ID] [--grace-secs N] [--json]\n\
   v2 mcp APP diff|apply|remove FILE [--dir DIR] [--profile PROFILE] [--agent AGENT] [--url URL] [--bearer-env VAR] [--allow-git-tracked] [--json]\n\
-  v2 revoke NODE [--dir DIR] [--scope node|pubkey|cert] [--reason TEXT] [--json]\n\
+  v2 revoke NODE [--dir DIR] [--scope node|pubkey|cert] [--serial HEX] [--pubkey-hash HEX] [--reason TEXT] [--json]\n\
   v2 ca export FILE [--dir DIR] [--passphrase-env VAR] [--iterations N] [--json]\n\
   v2 ca import FILE --dir DIR [--passphrase-env VAR] [--json]\n\
   v2 ca promote --dir DIR [--json]\n\
@@ -537,7 +552,14 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
             let code =
                 normalize_invite_code(&raw_code).map_err(|e| err("code_failed", e.to_string()))?;
             let max_uses = flags.uses.max(1);
-            let expires_at = now.saturating_add(flags.minutes.max(1).saturating_mul(60));
+            if flags.minutes == 0 || flags.minutes > MAX_INVITE_MINUTES {
+                return Err(err(
+                    "invalid_minutes",
+                    format!("--minutes must be in 1..={MAX_INVITE_MINUTES}"),
+                ));
+            }
+            let minutes = flags.minutes;
+            let expires_at = now.saturating_add(minutes.saturating_mul(60));
             let shared_store = Arc::new(Mutex::new(store));
             shared_store
                 .lock()
@@ -545,7 +567,6 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                 .create_invite(invite_id, &code, expires_at, u64::from(max_uses), now)
                 .map_err(|e| err("store_error", e.to_string()))?;
             let rt = build_rt().map_err(|e| err("runtime_error", e))?;
-            let minutes = flags.minutes.max(1);
             let joined = rt
                 .block_on(async move {
                     let listener = TcpListener::bind(bind_addr)
@@ -580,7 +601,8 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                     > = tokio::task::JoinSet::new();
                     let mut accepted = Vec::new();
                     let deadline = tokio::time::Instant::now()
-                        + Duration::from_secs(minutes.saturating_mul(60));
+                        .checked_add(Duration::from_secs(minutes * 60))
+                        .ok_or_else(|| "invite deadline overflow".to_owned())?;
                     while accepted.len() < max_uses as usize {
                         tokio::select! {
                             done = join_set.join_next(), if !join_set.is_empty() => {
@@ -1343,6 +1365,28 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
             let target =
                 NodeName::parse(target_raw).map_err(|e| err("invalid_node", e.to_string()))?;
             let scope = parse_scope(flags.scope.as_deref()).map_err(|e| err("invalid_scope", e))?;
+            let cert_serial_override = match flags.serial.as_deref() {
+                Some(h) => {
+                    let b = decode_hex_bytes(h).map_err(|e| err("invalid_serial", e))?;
+                    let arr: [u8; 16] = b.as_slice().try_into().map_err(|_| {
+                        err(
+                            "invalid_serial",
+                            "expected 32 hex chars for --serial".to_owned(),
+                        )
+                    })?;
+                    let ser = un_agent_link_protocol::identity::CertSerial::from_bytes(arr)
+                        .map_err(|e| err("invalid_serial", e.to_string()))?;
+                    Some((h.to_owned(), ser))
+                }
+                None => None,
+            };
+            let pubkey_override = match flags.pubkey_hash.as_deref() {
+                Some(h) => {
+                    let arr = parse_hex32(h).map_err(|e| err("invalid_pubkey_hash", e))?;
+                    Some((h.to_owned(), arr))
+                }
+                None => None,
+            };
             let dir = resolve_dir(flags.dir).map_err(|e| err("invalid_dir", e))?;
             let pdir = V2ProfileDir::new(&dir);
             let reason = flags
@@ -1358,6 +1402,8 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                             target_node: target.as_str().to_owned(),
                             scope: AdminIpcRevokeScope::from(scope),
                             reason,
+                            cert_serial_hex: cert_serial_override.as_ref().map(|(h, _)| h.clone()),
+                            pubkey_sha256_hex: pubkey_override.as_ref().map(|(h, _)| h.clone()),
                         },
                     )
                     .map_err(|(c, m)| err(&c, m))?;
@@ -1366,8 +1412,16 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                 }
                 ProfileAccess::Offline(lock) => lock,
             };
-            let out = revoke_v2_target(&dir, target, scope, reason, now)
-                .map_err(|e| err("revoke_failed", e.to_string()))?;
+            let out = revoke_v2_target_with_selector(
+                &dir,
+                target,
+                scope,
+                reason,
+                cert_serial_override.map(|(_, s)| s),
+                pubkey_override.map(|(_, h)| h),
+                now,
+            )
+            .map_err(|e| err("revoke_failed", e.to_string()))?;
             print_ok(cmd_name, out, as_json);
             Ok(())
         }
@@ -1376,7 +1430,14 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
             let pdir = V2ProfileDir::new(&dir);
             match flags.positional.first().map(String::as_str) {
                 Some("export") if flags.positional.len() == 2 => {
-                    let file = Path::new(&flags.positional[1]);
+                    let raw_file = PathBuf::from(&flags.positional[1]);
+                    let abs_file = if raw_file.is_absolute() {
+                        raw_file
+                    } else {
+                        std::env::current_dir()
+                            .map_err(|e| err("io_error", e.to_string()))?
+                            .join(raw_file)
+                    };
                     let pass =
                         read_passphrase(flags.passphrase_env.as_deref(), "CA backup passphrase: ")
                             .map_err(|e| err("passphrase_error", e))?;
@@ -1387,7 +1448,7 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                             let out = call_admin_ipc(
                                 &pdir.ipc_path(),
                                 AdminIpcCommand::CaExport {
-                                    out_file: file.display().to_string(),
+                                    out_file: abs_file.display().to_string(),
                                     passphrase: (*pass).clone(),
                                     iterations: flags.iterations,
                                 },
@@ -1398,7 +1459,7 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                         }
                         ProfileAccess::Offline(lock) => lock,
                     };
-                    let out = export_v2_ca_backup(&dir, file, &pass, flags.iterations, now)
+                    let out = export_v2_ca_backup(&dir, &abs_file, &pass, flags.iterations, now)
                         .map_err(|e| err("ca_export_failed", e.to_string()))?;
                     print_ok(cmd_name, out, as_json);
                     Ok(())

@@ -39,13 +39,14 @@ pub use cli_contract::{
 #[cfg(feature = "zenoh")]
 pub use daemon::start_v2_daemon;
 pub use daemon::{
-    DEFAULT_CA_BACKUP_ITERATIONS, ProfileAccess, ProfileLock, V2_CONFIG_VERSION, V2_X25519_VERSION,
-    V2DaemonError, V2DaemonHandle, V2DaemonOptions, V2InitOptions, V2InitSummary, V2NodeConfig,
-    V2ProfileDir, acquire_profile_access, decode_pem, default_v2_dir, encode_pem,
-    export_v2_ca_backup, import_v2_ca_backup, init_v2_cluster, is_profile_daemon_running,
-    load_known_peers, load_v2_identity_and_store, load_x25519_keys,
-    override_v2_recovery_single_peer, promote_v2_issuer, revoke_v2_target, save_enrolled_v2_node,
-    save_known_peers, save_x25519_keys, start_v2_daemon_with_in_memory, try_acquire_profile_lock,
+    DEFAULT_CA_BACKUP_ITERATIONS, MAX_INVITE_MINUTES, ProfileAccess, ProfileLock,
+    V2_CONFIG_VERSION, V2_X25519_VERSION, V2DaemonError, V2DaemonHandle, V2DaemonOptions,
+    V2InitOptions, V2InitSummary, V2NodeConfig, V2ProfileDir, acquire_profile_access, decode_pem,
+    default_v2_dir, encode_pem, export_v2_ca_backup, import_v2_ca_backup, init_v2_cluster,
+    is_profile_daemon_running, load_known_peers, load_v2_identity_and_store, load_x25519_keys,
+    override_v2_recovery_single_peer, promote_v2_issuer, revoke_v2_target,
+    revoke_v2_target_with_selector, save_enrolled_v2_node, save_known_peers, save_x25519_keys,
+    start_v2_daemon_with_in_memory, try_acquire_profile_lock,
 };
 pub use floor::{
     ExternalFloorMarker, FLOOR_MARKER_VERSION, FloorError, FloorMatch, MAX_FLOOR_DIGESTS,
