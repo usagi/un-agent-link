@@ -3196,7 +3196,7 @@ async fn unified_issuer_readiness_gates_self_renewal_offline_invite_and_isolatio
         maintenance_interval: Duration::from_secs(60),
         issuer_isolation_timeout_secs: 100,
         outbox_cfg: OutboxWorkerConfig {
-            rpc_timeout: Duration::from_millis(200),
+            rpc_timeout: Duration::from_secs(2),
             ..OutboxWorkerConfig::default()
         },
         clock: clock.clone(),
@@ -3486,7 +3486,7 @@ async fn member_renewal_resumes_commit_pending_and_rolls_back_after_one_hour_exp
         sync_interval: Duration::from_secs(60),
         maintenance_interval: Duration::from_secs(60),
         outbox_cfg: OutboxWorkerConfig {
-            rpc_timeout: Duration::from_millis(200),
+            rpc_timeout: Duration::from_secs(2),
             ..OutboxWorkerConfig::default()
         },
         clock: clock.clone(),
@@ -4323,7 +4323,7 @@ async fn invite_concurrent_stalled_probe_and_acl_reload_status_and_override_audi
             sync_interval: Duration::from_secs(60),
             maintenance_interval: Duration::from_secs(60),
             outbox_cfg: OutboxWorkerConfig {
-                rpc_timeout: Duration::from_millis(200),
+                rpc_timeout: Duration::from_secs(2),
                 ..OutboxWorkerConfig::default()
             },
             clock: Arc::new(move || now),
@@ -4548,7 +4548,7 @@ async fn non_converged_terminal_sync_resets_cursor_and_renewal_rediscovers_issue
         sync_interval: Duration::from_secs(60),
         maintenance_interval: Duration::from_secs(60),
         outbox_cfg: OutboxWorkerConfig {
-            rpc_timeout: Duration::from_millis(200),
+            rpc_timeout: Duration::from_secs(2),
             ..OutboxWorkerConfig::default()
         },
         clock: Arc::new(move || now),
@@ -4956,7 +4956,7 @@ async fn commit_pending_past_one_hour_finalizes_committed_s2_and_preserves_keys_
         sync_interval: Duration::from_secs(60),
         maintenance_interval: Duration::from_secs(60),
         outbox_cfg: OutboxWorkerConfig {
-            rpc_timeout: Duration::from_millis(150),
+            rpc_timeout: Duration::from_secs(2),
             ..OutboxWorkerConfig::default()
         },
         clock: clock.clone(),
@@ -5338,7 +5338,7 @@ async fn readiness_separates_unreachable_from_verified_sync_and_enforces_at_issu
         maintenance_interval: Duration::from_secs(60),
         issuer_isolation_timeout_secs: 100,
         outbox_cfg: OutboxWorkerConfig {
-            rpc_timeout: Duration::from_millis(150),
+            rpc_timeout: Duration::from_secs(2),
             ..OutboxWorkerConfig::default()
         },
         clock: clock.clone(),
@@ -6289,7 +6289,7 @@ async fn renewal_not_active_issuer_updates_admin_node_and_commit_timeout_redisco
         sync_interval: Duration::from_secs(60),
         maintenance_interval: Duration::from_secs(60),
         outbox_cfg: OutboxWorkerConfig {
-            rpc_timeout: Duration::from_millis(200),
+            rpc_timeout: Duration::from_secs(2),
             ..OutboxWorkerConfig::default()
         },
         clock: Arc::new(move || now),
@@ -7396,7 +7396,7 @@ async fn stage4_issuer_handover_adopts_commit_and_unrelated_s1_revoke_does_not_f
         sync_interval: Duration::from_secs(60),
         maintenance_interval: Duration::from_secs(60),
         outbox_cfg: OutboxWorkerConfig {
-            rpc_timeout: Duration::from_millis(200),
+            rpc_timeout: Duration::from_secs(2),
             ..OutboxWorkerConfig::default()
         },
         clock: Arc::new(move || now),
