@@ -32,6 +32,7 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -744,20 +745,81 @@ pub struct V2InitSummary {
     pub mcp_http_port: u16,
 }
 
-/// Initialize a brand-new isolated Protocol v2 admin cluster in `dir`.
-pub fn init_v2_cluster(
-    dir: &Path,
-    opts: V2InitOptions,
-    now_unix: u64,
-) -> Result<V2InitSummary, V2DaemonError> {
-    let pdir = V2ProfileDir::new(dir);
+struct StagingCleanupGuard(Option<PathBuf>);
+
+impl StagingCleanupGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StagingCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+fn prepare_staging_dir(target: &Path) -> Result<(PathBuf, StagingCleanupGuard), V2DaemonError> {
+    let pdir = V2ProfileDir::new(target);
     pdir.ensure_isolated_from_v1()?;
     if pdir.is_v2_dir() {
         return Err(V2DaemonError::AlreadyInitialized(
             "v2 profile already initialized",
         ));
     }
-    fs::create_dir_all(pdir.root())?;
+    if target.exists() {
+        let mut rd = fs::read_dir(target)?;
+        if rd.next().is_some() {
+            return Err(V2DaemonError::AlreadyInitialized(
+                "target directory is not empty",
+            ));
+        }
+    }
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let nonce = random_bytes::<8>()?;
+    let staging = parent.join(format!(".v2-staging-{}", to_lower_hex(&nonce)));
+    fs::create_dir(&staging)?;
+    Ok((staging.clone(), StagingCleanupGuard(Some(staging))))
+}
+
+fn commit_staging_dir(
+    staging: &Path,
+    target: &Path,
+    guard: &mut StagingCleanupGuard,
+) -> Result<(), V2DaemonError> {
+    if target.exists() {
+        if fs::remove_dir(target).is_ok() && fs::rename(staging, target).is_ok() {
+            guard.disarm();
+            return Ok(());
+        }
+        fs::create_dir_all(target)?;
+        for entry in fs::read_dir(staging)? {
+            let entry = entry?;
+            fs::rename(entry.path(), target.join(entry.file_name()))?;
+        }
+        let _ = fs::remove_dir(staging);
+        guard.disarm();
+        return Ok(());
+    }
+    fs::rename(staging, target)?;
+    guard.disarm();
+    Ok(())
+}
+
+/// Initialize a brand-new isolated Protocol v2 admin cluster in `dir` via atomic staging.
+pub fn init_v2_cluster(
+    dir: &Path,
+    opts: V2InitOptions,
+    now_unix: u64,
+) -> Result<V2InitSummary, V2DaemonError> {
+    let (staging, mut staging_guard) = prepare_staging_dir(dir)?;
+    let pdir = V2ProfileDir::new(&staging);
     fs::create_dir_all(pdir.artifacts_dir())?;
 
     let cluster_id = ClusterId(random_bytes::<16>()?);
@@ -855,9 +917,10 @@ pub fn init_v2_cluster(
         bootstrap_peers: Vec::new(),
     };
     cfg.save(&pdir.config_path())?;
+    commit_staging_dir(&staging, dir, &mut staging_guard)?;
 
     Ok(V2InitSummary {
-        dir: pdir.root().display().to_string(),
+        dir: dir.display().to_string(),
         cluster_id_hex: cluster_id.to_hex(),
         ca_pubkey_hash_hex: to_lower_hex(&pubkey_sha256(&ca.keypair.public_bytes())),
         node_name: opts.node_name.as_str().to_owned(),
@@ -868,7 +931,7 @@ pub fn init_v2_cluster(
     })
 }
 
-/// Persist a newly joined member node profile in `BootstrapSyncRequired` state.
+/// Persist a newly joined member node profile in `BootstrapSyncRequired` state via atomic staging.
 pub fn save_enrolled_v2_node(
     dir: &Path,
     enrolled: &EnrolledNodeArtifacts,
@@ -876,14 +939,8 @@ pub fn save_enrolled_v2_node(
     x25519_key: &X25519Secret,
     opts: V2InitOptions,
 ) -> Result<V2InitSummary, V2DaemonError> {
-    let pdir = V2ProfileDir::new(dir);
-    pdir.ensure_isolated_from_v1()?;
-    if pdir.is_v2_dir() {
-        return Err(V2DaemonError::AlreadyInitialized(
-            "v2 profile already initialized",
-        ));
-    }
-    fs::create_dir_all(pdir.root())?;
+    let (staging, mut staging_guard) = prepare_staging_dir(dir)?;
+    let pdir = V2ProfileDir::new(&staging);
     fs::create_dir_all(pdir.artifacts_dir())?;
 
     let mut store = V2Store::open(
@@ -937,9 +994,10 @@ pub fn save_enrolled_v2_node(
         bootstrap_peers: vec![enrolled.admin_node.as_str().to_owned()],
     };
     cfg.save(&pdir.config_path())?;
+    commit_staging_dir(&staging, dir, &mut staging_guard)?;
 
     Ok(V2InitSummary {
-        dir: pdir.root().display().to_string(),
+        dir: dir.display().to_string(),
         cluster_id_hex: enrolled.cluster_id.to_hex(),
         ca_pubkey_hash_hex: to_lower_hex(&pubkey_sha256(&enrolled.verified.ca_pubkey)),
         node_name: opts.node_name.as_str().to_owned(),
@@ -1543,6 +1601,8 @@ pub struct V2DaemonHandle {
     info_notify: Arc<Notify>,
     latest_maintenance: Arc<Mutex<Option<MaintenanceReport>>>,
     rpc_timeout: Duration,
+    in_flight_lease_secs: u64,
+    pending_x25519_flush: Arc<AtomicBool>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     pdir: V2ProfileDir,
     bootstrap_peers: Vec<NodeName>,
@@ -1676,10 +1736,9 @@ impl V2DaemonHandle {
             .unwrap_or_else(|e| e.into_inner())
             .previous_x25519
             .is_some();
-        let rep = self.runtime.run_periodic_maintenance(now);
-        if !rep.errors.is_empty() {
-            eprintln!("v2 maintenance errors: {:?}", rep.errors);
-        }
+        let mut rep = self
+            .runtime
+            .run_periodic_maintenance_with_lease(now, self.in_flight_lease_secs);
         let prev_now = self
             .runtime
             .identity
@@ -1687,13 +1746,25 @@ impl V2DaemonHandle {
             .unwrap_or_else(|e| e.into_inner())
             .previous_x25519
             .is_some();
-        if prev_existed && !prev_now {
-            let id = self
-                .runtime
-                .identity
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            let _ = save_x25519_keys(&self.pdir.x25519_path(), &id.active_x25519, None);
+        if (prev_existed && !prev_now) || self.pending_x25519_flush.load(Ordering::Acquire) {
+            let save_res = {
+                let id = self
+                    .runtime
+                    .identity
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                save_x25519_keys(&self.pdir.x25519_path(), &id.active_x25519, None)
+            };
+            match save_res {
+                Ok(()) => self.pending_x25519_flush.store(false, Ordering::Release),
+                Err(e) => {
+                    self.pending_x25519_flush.store(true, Ordering::Release);
+                    rep.errors.push(format!("save_x25519_keys: {e}"));
+                }
+            }
+        }
+        if !rep.errors.is_empty() {
+            eprintln!("v2 maintenance errors: {:?}", rep.errors);
         }
         if let Some(ref mcp) = *self.mcp_handle.lock().unwrap_or_else(|e| e.into_inner()) {
             let _ = mcp.retire_completed_or_expired();
@@ -1705,29 +1776,53 @@ impl V2DaemonHandle {
         rep
     }
 
-    /// Gracefully stop admin IPC, background tasks, MCP HTTP server, workers, and Zenoh transport.
+    /// Gracefully stop local servers, coordinator, outbox worker, Zenoh transport, and
+    /// in-flight inbound blocking tasks with finite timeouts.
     pub async fn shutdown(mut self) {
         if let Some(mut ipc) = self.admin_ipc.take() {
             ipc.shutdown().await;
         }
-        let _ = self.coordinator_shutdown.send(true);
-        if let Some(task) = self.coordinator_task.take() {
-            task.abort();
-        }
-        self.outbox_worker.abort_all();
-        if let Some(w) = self.workers.take() {
-            w.abort_all();
-        }
         if let Some(ref mut mcp) = *self.mcp_handle.lock().unwrap_or_else(|e| e.into_inner()) {
             mcp.shutdown();
         }
+        let _ = self.coordinator_shutdown.send(true);
+        if let Some(mut task) = self.coordinator_task.take()
+            && tokio::time::timeout(Duration::from_secs(2), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+        }
+        self.outbox_worker.shutdown(Duration::from_secs(2)).await;
         #[cfg(feature = "zenoh")]
         if let Some(mgr) = self.zenoh_mgr.take() {
             let mut g = mgr.lock().await;
-            g.workers.abort_all();
             if let Some(ctrl) = g.controller.take() {
                 let _ = ctrl.drain_and_close(Duration::from_secs(2)).await;
             }
+            let workers = std::mem::replace(
+                &mut g.workers,
+                crate::v2::runtime::spawn_in_memory_workers(
+                    Arc::new(
+                        un_agent_link_zenoh::InMemoryBus::new(ClusterId([0; 16]))
+                            .register_node(
+                                NodeName::parse("drain").expect("valid node"),
+                                false,
+                                &un_agent_link_zenoh::InboundQueuesConfig::default(),
+                                un_agent_link_zenoh::PreAuthRateLimitConfig::default(),
+                                un_agent_link_zenoh::OutboundSchedulerConfig::default(),
+                            )
+                            .expect("dummy node"),
+                    ),
+                    self.runtime.clone(),
+                    self.clock.clone(),
+                ),
+            );
+            workers.shutdown(Duration::from_secs(2)).await;
+            g.workers.abort_all();
+        }
+        if let Some(w) = self.workers.take() {
+            w.shutdown(Duration::from_secs(2)).await;
         }
     }
 }
@@ -2517,6 +2612,8 @@ fn build_admin_ipc_handler(
         let bootstrap_peers = bootstrap_peers.clone();
         let clock = clock.clone();
         Box::pin(async move {
+            #[cfg(not(feature = "zenoh"))]
+            let _ = (&pdir, &swappable, &bootstrap_peers);
             let now = clock();
             match cmd {
                 AdminIpcCommand::Doctor => {
@@ -3030,19 +3127,25 @@ fn build_admin_ipc_handler(
                             return;
                         }
                     };
+                    let ca_key = Ed25519Keypair::from_seed(seed);
+                    let ca_pin_hex = to_lower_hex(&pubkey_sha256(&ca_key.public_bytes()));
+                    let invite_uri =
+                        format!("ual2://join?host={addr}&code={code}&ca_pin={ca_pin_hex}");
                     let _ = sink
                         .send(&AdminIpcResponse::event(
                             "listening",
                             json!({
+                                "event": "listening",
                                 "invite_id_hex": to_lower_hex(&invite_id),
                                 "invite_code": code,
+                                "ca_pubkey_hash_hex": ca_pin_hex,
+                                "invite_uri": invite_uri,
                                 "listen": addr.to_string(),
                                 "expires_at": expires_at,
                                 "max_uses": max_uses,
                             }),
                         ))
                         .await;
-                    let ca_key = Ed25519Keypair::from_seed(seed);
                     let limiter = Arc::new(Mutex::new(InviteAttemptLimiter::new(invite_id, 5)));
                     let mut accepted = Vec::new();
                     let deadline = tokio::time::Instant::now()
@@ -3090,7 +3193,10 @@ fn build_admin_ipc_handler(
                         }
                     }
                     let _ = sink
-                        .send(&AdminIpcResponse::ok(json!({ "joined": accepted })))
+                        .send(&AdminIpcResponse::ok(json!({
+                            "event": "completed",
+                            "joined": accepted,
+                        })))
                         .await;
                 }
             }
@@ -3182,6 +3288,8 @@ async fn start_v2_daemon_core(
 
     let (coordinator_shutdown, mut shutdown_rx) = watch::channel(false);
     let info_notify = Arc::new(Notify::new());
+    let pending_x25519_flush = Arc::new(AtomicBool::new(false));
+    let in_flight_lease_secs = opts.outbox_cfg.in_flight_lease_secs;
     let coord_task = {
         let r = runtime.clone();
         let t = transport.clone();
@@ -3193,6 +3301,7 @@ async fn start_v2_daemon_core(
         let kp_path = known_peers_path.clone();
         let bp = bootstrap_peers.clone();
         let mcp_c = mcp_handle.clone();
+        let flush_x = pending_x25519_flush.clone();
         #[cfg(feature = "zenoh")]
         let mgr_c = zenoh_mgr.clone();
         let info_iv = opts.info_publish_interval.max(Duration::from_millis(50));
@@ -3250,14 +3359,23 @@ async fn start_v2_daemon_core(
                     _ = maint_tick.tick() => {
                         let now_m = clk();
                         let prev_before = r.identity.read().unwrap_or_else(|e| e.into_inner()).previous_x25519.is_some();
-                        let rep = r.run_periodic_maintenance(now_m);
+                        let mut rep = r.run_periodic_maintenance_with_lease(now_m, in_flight_lease_secs);
+                        let prev_after = r.identity.read().unwrap_or_else(|e| e.into_inner()).previous_x25519.is_some();
+                        if (prev_before && !prev_after) || flush_x.load(Ordering::Acquire) {
+                            let save_res = {
+                                let id = r.identity.read().unwrap_or_else(|e| e.into_inner());
+                                save_x25519_keys(&pdir_c.x25519_path(), &id.active_x25519, None)
+                            };
+                            match save_res {
+                                Ok(()) => flush_x.store(false, Ordering::Release),
+                                Err(e) => {
+                                    flush_x.store(true, Ordering::Release);
+                                    rep.errors.push(format!("save_x25519_keys: {e}"));
+                                }
+                            }
+                        }
                         if !rep.errors.is_empty() {
                             eprintln!("v2 maintenance errors: {:?}", rep.errors);
-                        }
-                        let prev_after = r.identity.read().unwrap_or_else(|e| e.into_inner()).previous_x25519.is_some();
-                        if prev_before && !prev_after {
-                            let id = r.identity.read().unwrap_or_else(|e| e.into_inner());
-                            let _ = save_x25519_keys(&pdir_c.x25519_path(), &id.active_x25519, None);
                         }
                         *maint_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(rep);
                         let _ = run_auto_renewal_once(
@@ -3298,6 +3416,8 @@ async fn start_v2_daemon_core(
         info_notify,
         latest_maintenance,
         rpc_timeout: opts.outbox_cfg.rpc_timeout,
+        in_flight_lease_secs,
+        pending_x25519_flush,
         clock: opts.clock,
         pdir,
         bootstrap_peers,
@@ -3457,6 +3577,12 @@ pub async fn start_v2_daemon(
         .flatten()
         .unwrap_or_else(|| ReloadBackoffState::new(initial_fp.leaf_cert_sha256, 1_000, 60_000));
 
+    if !cfg.multicast && cfg.listen.is_empty() && cfg.connect.is_empty() {
+        return Err(V2DaemonError::InvalidConfig(
+            "multicast is disabled and neither listen nor connect endpoints are configured"
+                .to_owned(),
+        ));
+    }
     let mode = match (cfg.listen.is_empty(), cfg.connect.is_empty()) {
         (true, true) => ConnectionMode::Auto {
             multicast_address: cfg.multicast_address.clone(),

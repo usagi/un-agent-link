@@ -229,12 +229,13 @@ impl SavedSessionsStore {
         }
         let mut candidate = self.file.clone();
         candidate.entries.retain(|e| e.expires_at > now_unix);
-        if let Some(existing) = candidate.entries.iter_mut().find(|e| {
-            e.profile == profile
-                && e.agent == agent
-                && e.slot_hint.as_deref() == slot_hint
-                && e.thread_id.as_deref() == thread_id
-        }) {
+        if let Some(existing) = candidate
+            .entries
+            .iter_mut()
+            .find(|e| entry_matches_lookup(e, profile, agent, thread_id, slot_hint))
+        {
+            existing.slot_hint = slot_hint.map(str::to_owned);
+            existing.thread_id = thread_id.map(str::to_owned);
             existing.banner = banner.to_owned();
             existing.updated_at = now_unix;
             existing.expires_at = now_unix.saturating_add(DEFAULT_SAVED_SESSION_TTL_SECS);

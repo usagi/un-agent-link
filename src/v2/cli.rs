@@ -16,8 +16,7 @@ use crate::v2::mcp_dialects::{
 };
 use crate::v2::mcp_http::system_now_unix;
 use crate::v2::onboarding::{
-    InviteIssuerParams, InviteJoinerParams, run_invite_issuer_tcp,
-    run_invite_joiner_tcp_with_artifacts,
+    InviteIssuerParams, InviteJoinerParams, run_invite_issuer_tcp, run_invite_joiner_tcp_with_hook,
 };
 use crate::v2::tokens::TokenStore;
 use serde_json::{Value, json};
@@ -25,9 +24,10 @@ use std::env;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use un_agent_link_protocol::crypto::{Ed25519Keypair, X25519Secret, random_bytes};
-use un_agent_link_protocol::identity::{NodeName, to_lower_hex};
+use un_agent_link_protocol::identity::{NodeName, pubkey_sha256, to_lower_hex};
 use un_agent_link_protocol::onboarding::{InviteAttemptLimiter, InviteMode, normalize_invite_code};
 use un_agent_link_protocol::state::RevocationScope;
 use zeroize::Zeroizing;
@@ -320,7 +320,7 @@ fn parse_flags(args: &[&str]) -> Result<CliFlags, String> {
 fn v2_usage() -> &'static str {
     "un-agent-link v2 init|invite|join|start|doctor|token|mcp|revoke|ca [OPTIONS]\n\
   v2 init [--dir DIR] [--name NODE] [--description TEXT] [--tag TAG ...] [--listen EP ...] [--connect EP ...] [--no-multicast] [--mcp-port PORT] [--json]\n\
-  v2 invite [--dir DIR] [--bind IP:PORT] [--minutes N] [--uses N] [--json]\n\
+  v2 invite [--dir DIR] [--bind IP:PORT] [--minutes N] [--uses N] [--json]  (NDJSON: listening, then completed; includes ca_pubkey_hash_hex for --uses > 1)\n\
   v2 join CODE --host IP:PORT [--dir DIR] [--name NODE] [--ca-pin HEX] [--listen EP ...] [--connect EP ...] [--no-multicast] [--mcp-port PORT] [--json]\n\
   v2 start [--dir DIR] [--json]\n\
   v2 doctor [--dir DIR] [--json]\n\
@@ -343,20 +343,34 @@ fn build_rt() -> Result<tokio::runtime::Runtime, String> {
 
 /// Entrypoint for all isolated `un-agent-link v2 ...` CLI commands.
 pub fn run_v2_cli(args: &[&str]) -> Result<(), String> {
+    let as_json = args.contains(&"--json");
     let Some((&sub, rest)) = args.split_first() else {
-        return Err(v2_usage().to_owned());
+        return Err(format_err(
+            "v2",
+            "missing_command",
+            v2_usage().to_owned(),
+            as_json,
+        ));
     };
+    if sub == "--json" {
+        return Err(format_err(
+            "v2",
+            "missing_command",
+            v2_usage().to_owned(),
+            true,
+        ));
+    }
     if matches!(sub, "--help" | "-h" | "help") {
         println!("{}", v2_usage());
         return Ok(());
     }
-    let flags = parse_flags(rest)?;
     let cmd_name = format!("v2 {sub}");
-    let res = dispatch_v2(&cmd_name, sub, flags);
-    match res {
-        Ok(()) => Ok(()),
-        Err(e) => Err(e),
+    let mut flags =
+        parse_flags(rest).map_err(|e| format_err(&cmd_name, "invalid_args", e, as_json))?;
+    if as_json {
+        flags.as_json = true;
     }
+    dispatch_v2(&cmd_name, sub, flags)
 }
 
 fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String> {
@@ -433,17 +447,24 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                 .create_invite(invite_id, &code, expires_at, u64::from(max_uses), now)
                 .map_err(|e| err("store_error", e.to_string()))?;
             let rt = build_rt().map_err(|e| err("runtime_error", e))?;
+            let minutes = flags.minutes.max(1);
             let joined = rt
                 .block_on(async move {
                     let listener = TcpListener::bind(bind_addr)
                         .await
                         .map_err(|e| e.to_string())?;
                     let addr = listener.local_addr().map_err(|e| e.to_string())?;
+                    let ca_pin_hex = to_lower_hex(&pubkey_sha256(&ca_key.public_bytes()));
+                    let invite_uri =
+                        format!("ual2://join?host={addr}&code={code}&ca_pin={ca_pin_hex}");
                     print_ok(
                         "v2 invite",
                         json!({
+                            "event": "listening",
                             "invite_id_hex": to_lower_hex(&invite_id),
                             "invite_code": code,
+                            "ca_pubkey_hash_hex": ca_pin_hex,
+                            "invite_uri": invite_uri,
                             "listen": addr.to_string(),
                             "expires_at": expires_at,
                             "max_uses": max_uses,
@@ -452,9 +473,14 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                     );
                     let limiter = Arc::new(Mutex::new(InviteAttemptLimiter::new(invite_id, 5)));
                     let mut accepted = Vec::new();
-                    for _ in 0..max_uses {
-                        let (mut sock, _) = listener.accept().await.map_err(|e| e.to_string())?;
-                        let name = run_invite_issuer_tcp(
+                    let deadline = tokio::time::Instant::now()
+                        + Duration::from_secs(minutes.saturating_mul(60));
+                    while accepted.len() < max_uses as usize {
+                        let accept_res = tokio::time::timeout_at(deadline, listener.accept()).await;
+                        let Ok(Ok((mut sock, _))) = accept_res else {
+                            break;
+                        };
+                        if let Ok(name) = run_invite_issuer_tcp(
                             &mut sock,
                             shared_store.clone(),
                             limiter.clone(),
@@ -468,13 +494,18 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                             },
                         )
                         .await
-                        .map_err(|e| e.to_string())?;
-                        accepted.push(name.as_str().to_owned());
+                        {
+                            accepted.push(name.as_str().to_owned());
+                        }
                     }
                     Ok::<Vec<String>, String>(accepted)
                 })
                 .map_err(|e| err("invite_failed", e))?;
-            print_ok(cmd_name, json!({ "joined": joined }), as_json);
+            print_ok(
+                cmd_name,
+                json!({ "event": "completed", "joined": joined }),
+                as_json,
+            );
             Ok(())
         }
         "join" => {
@@ -485,42 +516,33 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                 return Err(err("missing_host", "--host IP:PORT is required".to_owned()));
             };
             let dir = resolve_dir(flags.dir).map_err(|e| err("invalid_dir", e))?;
+            let target_pdir = V2ProfileDir::new(&dir);
+            target_pdir
+                .ensure_isolated_from_v1()
+                .map_err(|e| err("invalid_dir", e.to_string()))?;
+            if target_pdir.is_v2_dir() {
+                return Err(err(
+                    "already_initialized",
+                    "v2 profile already initialized".to_owned(),
+                ));
+            }
+            if dir.exists()
+                && std::fs::read_dir(&dir)
+                    .map_err(|e| err("invalid_dir", e.to_string()))?
+                    .next()
+                    .is_some()
+            {
+                return Err(err(
+                    "invalid_dir",
+                    "target directory is not empty".to_owned(),
+                ));
+            }
             let node = parse_node_name(flags.name).map_err(|e| err("invalid_node", e))?;
             let ca_pin = match flags.ca_pin.as_deref() {
                 Some(h) => Some(parse_hex32(h).map_err(|e| err("invalid_ca_pin", e))?),
                 None => None,
             };
-            let ed_key =
-                Ed25519Keypair::generate().map_err(|e| err("keygen_failed", e.to_string()))?;
-            let x_key =
-                X25519Secret::generate().map_err(|e| err("keygen_failed", e.to_string()))?;
-            let x_pub = x_key.public_bytes();
-            let node_c = node.clone();
-            let code_c = code.clone();
-            let rt = build_rt().map_err(|e| err("runtime_error", e))?;
-            let enrolled = rt
-                .block_on(async move {
-                    let mut sock = TcpStream::connect(host).await.map_err(|e| e.to_string())?;
-                    run_invite_joiner_tcp_with_artifacts(
-                        &mut sock,
-                        InviteJoinerParams {
-                            invite_id: None,
-                            mode: InviteMode::SingleUse {
-                                ca_pubkey_hash: ca_pin,
-                            },
-                            code: &code_c,
-                            joiner_node: node_c,
-                            joiner_ed_key: &ed_key,
-                            joiner_enc_x25519_pub: x_pub,
-                            now_unix: now,
-                        },
-                    )
-                    .await
-                    .map_err(|e| e.to_string())
-                    .map(|e| (e, ed_key, x_key))
-                })
-                .map_err(|e| err("join_failed", e))?;
-            let mut opts = V2InitOptions::with_node(node);
+            let mut opts = V2InitOptions::with_node(node.clone());
             opts.profile = flags.profile;
             if let Some(desc) = flags.description {
                 opts.description = desc;
@@ -532,8 +554,85 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
             if let Some(p) = flags.mcp_port {
                 opts.mcp_http_port = p;
             }
-            let summary = save_enrolled_v2_node(&dir, &enrolled.0, &enrolled.1, &enrolled.2, opts)
-                .map_err(|e| err("save_failed", e.to_string()))?;
+            let ed_key =
+                Ed25519Keypair::generate().map_err(|e| err("keygen_failed", e.to_string()))?;
+            let x_key =
+                X25519Secret::generate().map_err(|e| err("keygen_failed", e.to_string()))?;
+            let x_pub = x_key.public_bytes();
+            let parent = dir
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            std::fs::create_dir_all(parent).map_err(|e| err("save_failed", e.to_string()))?;
+            let stage_nonce = random_bytes::<8>().map_err(|e| err("rng_failed", e.to_string()))?;
+            let staging_dir = parent.join(format!(".v2-join-{}", to_lower_hex(&stage_nonce)));
+            let staging_for_hook = staging_dir.clone();
+            let opts_for_hook = opts.clone();
+            let node_c = node.clone();
+            let code_c = code.clone();
+            let rt = build_rt().map_err(|e| err("runtime_error", e))?;
+            let summary_res = rt.block_on(async move {
+                let mut sock = TcpStream::connect(host).await.map_err(|e| e.to_string())?;
+                let mut saved_summary = None;
+                run_invite_joiner_tcp_with_hook(
+                    &mut sock,
+                    InviteJoinerParams {
+                        invite_id: None,
+                        mode: InviteMode::SingleUse {
+                            ca_pubkey_hash: ca_pin,
+                        },
+                        code: &code_c,
+                        joiner_node: node_c,
+                        joiner_ed_key: &ed_key,
+                        joiner_enc_x25519_pub: x_pub,
+                        now_unix: now,
+                    },
+                    |enrolled| {
+                        let s = save_enrolled_v2_node(
+                            &staging_for_hook,
+                            enrolled,
+                            &ed_key,
+                            &x_key,
+                            opts_for_hook,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        saved_summary = Some(s);
+                        Ok(())
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                saved_summary.ok_or_else(|| "missing staged enrollment summary".to_owned())
+            });
+            let mut summary = match summary_res {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&staging_dir);
+                    return Err(err("join_failed", e));
+                }
+            };
+            let move_res = (|| -> std::io::Result<()> {
+                if dir.exists() {
+                    if std::fs::remove_dir(&dir).is_ok()
+                        && std::fs::rename(&staging_dir, &dir).is_ok()
+                    {
+                        return Ok(());
+                    }
+                    std::fs::create_dir_all(&dir)?;
+                    for entry in std::fs::read_dir(&staging_dir)? {
+                        let entry = entry?;
+                        std::fs::rename(entry.path(), dir.join(entry.file_name()))?;
+                    }
+                    let _ = std::fs::remove_dir(&staging_dir);
+                    return Ok(());
+                }
+                std::fs::rename(&staging_dir, &dir)
+            })();
+            if let Err(e) = move_res {
+                let _ = std::fs::remove_dir_all(&staging_dir);
+                return Err(err("save_failed", e.to_string()));
+            }
+            summary.dir = dir.display().to_string();
             let val =
                 serde_json::to_value(summary).map_err(|e| err("encode_failed", e.to_string()))?;
             print_ok(cmd_name, val, as_json);
@@ -555,7 +654,20 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                     let val = serde_json::to_value(&report)
                         .map_err(|e| err("encode_failed", e.to_string()))?;
                     print_ok("v2 start", val, as_json);
-                    let _ = tokio::signal::ctrl_c().await;
+                    #[cfg(unix)]
+                    {
+                        use tokio::signal::unix::{SignalKind, signal};
+                        let mut sigterm = signal(SignalKind::terminate())
+                            .map_err(|e| err("signal_error", e.to_string()))?;
+                        tokio::select! {
+                            _ = tokio::signal::ctrl_c() => {}
+                            _ = sigterm.recv() => {}
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = tokio::signal::ctrl_c().await;
+                    }
                     handle.shutdown().await;
                     Ok(())
                 })
@@ -783,16 +895,13 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                 .map_err(|e| err("config_error", e.to_string()))?;
             let agent = flags.agent.as_deref().unwrap_or(dialect.as_str());
             let token_store = TokenStore::open(pdir.tokens_path()).ok();
-            let spec = if dialect == ClientDialect::ClaudeDesktop {
-                TransportSpec::Stdio {
-                    command: "un-agent-link".to_owned(),
-                    args: vec![
-                        "--dir".to_owned(),
-                        dir.display().to_string(),
-                        "mcp".to_owned(),
-                    ],
-                }
-            } else {
+            if dialect == ClientDialect::ClaudeDesktop {
+                return Err(err(
+                    "unsupported_dialect",
+                    "claude-desktop requires a v2 stdio bridge which is not yet available; use an HTTP MCP client dialect".to_owned(),
+                ));
+            }
+            let spec = {
                 let url = flags.url.clone().unwrap_or_else(|| {
                     format!(
                         "http://{}:{}/mcp/{agent}",

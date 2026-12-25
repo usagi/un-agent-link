@@ -15,7 +15,7 @@ use crate::v2::store::{
     ReplayCheckResult, V2Store, V2StoreError, VerifiedSyncEvidence,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
@@ -498,6 +498,15 @@ impl V2DaemonRuntime {
     /// Run periodic background maintenance independently (HPKE key expiry, consultation expiry,
     /// revocation pruning, replay cache, retention pruning, and overdue renewal revocations).
     pub fn run_periodic_maintenance(&self, now_unix: u64) -> MaintenanceReport {
+        self.run_periodic_maintenance_with_lease(now_unix, DEFAULT_OUTBOX_IN_FLIGHT_LEASE_SECS)
+    }
+
+    /// Run periodic maintenance with a caller-configured outbox in-flight lease timeout.
+    pub fn run_periodic_maintenance_with_lease(
+        &self,
+        now_unix: u64,
+        in_flight_lease_secs: u64,
+    ) -> MaintenanceReport {
         let mut report = MaintenanceReport::default();
         self.identity
             .write()
@@ -516,7 +525,7 @@ impl V2DaemonRuntime {
                     .errors
                     .push(format!("reconcile_stale_artifacts: {e}")),
             }
-            match s.reclaim_stale_in_flight_outbox(DEFAULT_OUTBOX_IN_FLIGHT_LEASE_SECS, now_unix) {
+            match s.reclaim_stale_in_flight_outbox(in_flight_lease_secs.max(1), now_unix) {
                 Ok(n) => report.reclaimed_outbox = n,
                 Err(e) => report.errors.push(format!("reclaim_outbox: {e}")),
             }
@@ -2124,9 +2133,11 @@ fn latest_issuer_epoch_cbor(store: &V2Store) -> Vec<u8> {
         .unwrap_or_default()
 }
 
-/// Handles to the 4 separated inbound worker tasks. Dropping or calling `abort_all` stops them.
+/// Handles to the 4 separated inbound worker tasks and active blocking dispatch tracker.
 pub struct WorkerHandles {
     tasks: Vec<JoinHandle<()>>,
+    active_blocking: Arc<AtomicUsize>,
+    idle_notify: Arc<tokio::sync::Notify>,
 }
 
 impl WorkerHandles {
@@ -2135,11 +2146,41 @@ impl WorkerHandles {
             t.abort();
         }
     }
+
+    /// Stop receiver tasks and wait up to `timeout` for in-flight `spawn_blocking` handlers.
+    pub async fn shutdown(mut self, timeout: std::time::Duration) {
+        for t in self.tasks.drain(..) {
+            t.abort();
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        while self.active_blocking.load(Ordering::Acquire) > 0 {
+            let notified = self.idle_notify.notified();
+            if self.active_blocking.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                break;
+            }
+        }
+    }
 }
 
 impl Drop for WorkerHandles {
     fn drop(&mut self) {
         self.abort_all();
+    }
+}
+
+struct BlockingTaskGuard {
+    active: Arc<AtomicUsize>,
+    idle_notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for BlockingTaskGuard {
+    fn drop(&mut self) {
+        if self.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.idle_notify.notify_waiters();
+        }
     }
 }
 
@@ -2153,8 +2194,16 @@ fn dispatch_inbound_item(
     item: InboundItem,
     now_unix: u64,
     permit: tokio::sync::OwnedSemaphorePermit,
+    active_blocking: Arc<AtomicUsize>,
+    idle_notify: Arc<tokio::sync::Notify>,
 ) {
+    active_blocking.fetch_add(1, Ordering::AcqRel);
+    let guard = BlockingTaskGuard {
+        active: active_blocking,
+        idle_notify,
+    };
     tokio::task::spawn_blocking(move || {
+        let _guard = guard;
         let _permit = permit;
         match item {
             InboundItem::Publication(pub_item) => {
@@ -2181,9 +2230,12 @@ pub fn spawn_in_memory_workers(
     runtime: Arc<V2DaemonRuntime>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 ) -> WorkerHandles {
+    let active_blocking = Arc::new(AtomicUsize::new(0));
+    let idle_notify = Arc::new(tokio::sync::Notify::new());
     let mut tasks = Vec::with_capacity(4);
     {
         let (n, r, c) = (node.clone(), runtime.clone(), clock.clone());
+        let (ab, idl) = (active_blocking.clone(), idle_notify.clone());
         let sem = Arc::new(Semaphore::new(WORKER_LIMIT_CONTROL));
         tasks.push(tokio::spawn(async move {
             loop {
@@ -2193,12 +2245,13 @@ pub fn spawn_in_memory_workers(
                 let Some(item) = n.recv_control().await else {
                     break;
                 };
-                dispatch_inbound_item(r.clone(), item.item, c(), permit);
+                dispatch_inbound_item(r.clone(), item.item, c(), permit, ab.clone(), idl.clone());
             }
         }));
     }
     {
         let (n, r, c) = (node.clone(), runtime.clone(), clock.clone());
+        let (ab, idl) = (active_blocking.clone(), idle_notify.clone());
         let sem = Arc::new(Semaphore::new(WORKER_LIMIT_DELIVER));
         tasks.push(tokio::spawn(async move {
             loop {
@@ -2208,12 +2261,13 @@ pub fn spawn_in_memory_workers(
                 let Some(item) = n.recv_deliver().await else {
                     break;
                 };
-                dispatch_inbound_item(r.clone(), item.item, c(), permit);
+                dispatch_inbound_item(r.clone(), item.item, c(), permit, ab.clone(), idl.clone());
             }
         }));
     }
     {
         let (n, r, c) = (node.clone(), runtime.clone(), clock.clone());
+        let (ab, idl) = (active_blocking.clone(), idle_notify.clone());
         let sem = Arc::new(Semaphore::new(WORKER_LIMIT_ARTIFACT));
         tasks.push(tokio::spawn(async move {
             loop {
@@ -2223,12 +2277,13 @@ pub fn spawn_in_memory_workers(
                 let Some(item) = n.recv_artifact().await else {
                     break;
                 };
-                dispatch_inbound_item(r.clone(), item.item, c(), permit);
+                dispatch_inbound_item(r.clone(), item.item, c(), permit, ab.clone(), idl.clone());
             }
         }));
     }
     {
         let (n, r, c) = (node, runtime, clock);
+        let (ab, idl) = (active_blocking.clone(), idle_notify.clone());
         let sem = Arc::new(Semaphore::new(WORKER_LIMIT_ADMIN_AND_SYNC));
         tasks.push(tokio::spawn(async move {
             loop {
@@ -2238,11 +2293,15 @@ pub fn spawn_in_memory_workers(
                 let Some(item) = n.recv_admin_and_sync().await else {
                     break;
                 };
-                dispatch_inbound_item(r.clone(), item.item, c(), permit);
+                dispatch_inbound_item(r.clone(), item.item, c(), permit, ab.clone(), idl.clone());
             }
         }));
     }
-    WorkerHandles { tasks }
+    WorkerHandles {
+        tasks,
+        active_blocking,
+        idle_notify,
+    }
 }
 
 /// Spawn 4 isolated inbound worker tasks bound to real Zenoh `InboundReceivers`.
@@ -2255,9 +2314,12 @@ pub fn spawn_zenoh_workers(
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 ) -> WorkerHandles {
     let rx = Arc::new(receivers);
+    let active_blocking = Arc::new(AtomicUsize::new(0));
+    let idle_notify = Arc::new(tokio::sync::Notify::new());
     let mut tasks = Vec::with_capacity(4);
     {
         let (n, r, c) = (rx.clone(), runtime.clone(), clock.clone());
+        let (ab, idl) = (active_blocking.clone(), idle_notify.clone());
         let sem = Arc::new(Semaphore::new(WORKER_LIMIT_CONTROL));
         tasks.push(tokio::spawn(async move {
             loop {
@@ -2267,12 +2329,13 @@ pub fn spawn_zenoh_workers(
                 let Some(item) = n.recv_control().await else {
                     break;
                 };
-                dispatch_inbound_item(r.clone(), item.item, c(), permit);
+                dispatch_inbound_item(r.clone(), item.item, c(), permit, ab.clone(), idl.clone());
             }
         }));
     }
     {
         let (n, r, c) = (rx.clone(), runtime.clone(), clock.clone());
+        let (ab, idl) = (active_blocking.clone(), idle_notify.clone());
         let sem = Arc::new(Semaphore::new(WORKER_LIMIT_DELIVER));
         tasks.push(tokio::spawn(async move {
             loop {
@@ -2282,12 +2345,13 @@ pub fn spawn_zenoh_workers(
                 let Some(item) = n.recv_deliver().await else {
                     break;
                 };
-                dispatch_inbound_item(r.clone(), item.item, c(), permit);
+                dispatch_inbound_item(r.clone(), item.item, c(), permit, ab.clone(), idl.clone());
             }
         }));
     }
     {
         let (n, r, c) = (rx.clone(), runtime.clone(), clock.clone());
+        let (ab, idl) = (active_blocking.clone(), idle_notify.clone());
         let sem = Arc::new(Semaphore::new(WORKER_LIMIT_ARTIFACT));
         tasks.push(tokio::spawn(async move {
             loop {
@@ -2297,12 +2361,13 @@ pub fn spawn_zenoh_workers(
                 let Some(item) = n.recv_artifact().await else {
                     break;
                 };
-                dispatch_inbound_item(r.clone(), item.item, c(), permit);
+                dispatch_inbound_item(r.clone(), item.item, c(), permit, ab.clone(), idl.clone());
             }
         }));
     }
     {
         let (n, r, c) = (rx, runtime, clock);
+        let (ab, idl) = (active_blocking.clone(), idle_notify.clone());
         let sem = Arc::new(Semaphore::new(WORKER_LIMIT_ADMIN_AND_SYNC));
         tasks.push(tokio::spawn(async move {
             loop {
@@ -2312,9 +2377,13 @@ pub fn spawn_zenoh_workers(
                 let Some(item) = n.recv_admin_and_sync().await else {
                     break;
                 };
-                dispatch_inbound_item(r.clone(), item.item, c(), permit);
+                dispatch_inbound_item(r.clone(), item.item, c(), permit, ab.clone(), idl.clone());
             }
         }));
     }
-    WorkerHandles { tasks }
+    WorkerHandles {
+        tasks,
+        active_blocking,
+        idle_notify,
+    }
 }

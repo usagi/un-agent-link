@@ -1812,7 +1812,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "inbox",
-            "description": "List open inbound consultations for the resolved slot with round-robin cursor pagination",
+            "description": "List open inbound consultations for the resolved slot with round-robin cursor pagination. Note: answering a consultation shifts remaining ranks; omit cursor to re-list from the start after replying.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2047,78 +2047,27 @@ fn tool_announce(
         return tool_err("banner exceeds 128 bytes");
     }
 
-    // Pre-validate session and target slot before persisting saved-sessions metadata so
-    // a persistence error never leaves mutated live slot/lease state behind.
-    let effective_thread_id: Option<String> = {
-        let reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if new_session {
-            let Some(slot_count) = reg.sessions.get(sid).map(|s| s.slots.len()) else {
-                return tool_err("session not found");
-            };
-            if slot_count >= MAX_SLOTS_PER_SESSION {
-                return tool_err("session slot limit reached");
-            }
-            thread_id.clone()
-        } else {
-            let resolved = match resolve_slot(&reg, sid, args) {
-                Ok(s) => s,
-                Err(e) => {
-                    if !clear_requested
-                        && args.get("as_session").is_none()
-                        && let Some(sess) = reg.sessions.get(sid)
-                        && let Some(def) = sess.slots.get(&sess.default_slot_id)
-                        && def.thread_id.is_none()
-                    {
-                        def.clone()
-                    } else {
-                        return tool_err(e);
-                    }
-                }
-            };
-            thread_id.clone().or(resolved.thread_id)
-        }
-    };
-
-    if clear_requested {
-        if let Err(e) = shared
-            .saved_sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear_banner_matching(
-                &shared.cfg.profile,
-                &auth.agent,
-                slot_hint.as_deref(),
-                effective_thread_id.as_deref(),
-            )
-        {
-            return tool_err(&e.to_string());
-        }
-    } else if !banner.is_empty()
-        && banner_arg.is_some()
-        && !restore_requested
-        && let Err(e) = shared
-            .saved_sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_banner(
-                &shared.cfg.profile,
-                &auth.agent,
-                slot_hint.as_deref(),
-                effective_thread_id.as_deref(),
-                &banner,
-                now,
-            )
-    {
-        return tool_err(&e.to_string());
+    // Reserve or mutate the live slot/lease FIRST (recording a rollback snapshot),
+    // drop the sessions lock, then persist saved_sessions. If persistence fails,
+    // roll back the live slot/lease mutation so neither side retains orphan state.
+    enum AnnounceRollback {
+        AllocatedNew {
+            slot_id: String,
+            mailbox_str: String,
+        },
+        UpdatedExisting {
+            slot_id: String,
+            prev_banner: Option<String>,
+            prev_thread_id: Option<String>,
+        },
     }
 
-    let (slot, local_node) = {
+    let (slot, local_node, effective_thread_id, rollback) = {
         let mut reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = if new_session {
+        let (slot, eff_tid, rb) = if new_session {
             if reg.closing || *shared.server_shutdown_rx.borrow() {
                 return tool_err("server shutting down");
             }
-            // Re-verify session existence and slot cap BEFORE allocating a lease.
             let Some(slot_count) = reg.sessions.get(sid).map(|s| s.slots.len()) else {
                 return tool_err("session not found");
             };
@@ -2133,18 +2082,25 @@ fn tool_announce(
             let created = ConversationSlot {
                 slot_id: slot_id.clone(),
                 mailbox_id: mb,
-                thread_id: effective_thread_id.clone(),
+                thread_id: thread_id.clone(),
                 banner: (!banner.is_empty()).then_some(banner.clone()),
             };
             let Some(sess) = reg.sessions.get_mut(sid) else {
                 reg.active_leases.remove(&mb_str);
                 return tool_err("session not found");
             };
-            sess.slots.insert(slot_id, created.clone());
+            sess.slots.insert(slot_id.clone(), created.clone());
             if let Some(ref rt) = shared.runtime {
                 rt.register_local_mailbox(&mb_str);
             }
-            created
+            (
+                created,
+                thread_id.clone(),
+                AnnounceRollback::AllocatedNew {
+                    slot_id,
+                    mailbox_str: mb_str,
+                },
+            )
         } else {
             let resolved = match resolve_slot(&reg, sid, args) {
                 Ok(s) => s,
@@ -2161,17 +2117,28 @@ fn tool_announce(
                     }
                 }
             };
+            let eff_tid = thread_id.clone().or_else(|| resolved.thread_id.clone());
             let Some(sess) = reg.sessions.get_mut(sid) else {
                 return tool_err("session not found");
             };
             let Some(mut_slot) = sess.slots.get_mut(&resolved.slot_id) else {
                 return tool_err("slot missing");
             };
+            let prev_banner = mut_slot.banner.clone();
+            let prev_thread_id = mut_slot.thread_id.clone();
             mut_slot.banner = (!banner.is_empty()).then_some(banner.clone());
-            if let Some(ref tid) = effective_thread_id {
+            if let Some(ref tid) = eff_tid {
                 mut_slot.thread_id = Some(tid.clone());
             }
-            mut_slot.clone()
+            (
+                mut_slot.clone(),
+                eff_tid,
+                AnnounceRollback::UpdatedExisting {
+                    slot_id: resolved.slot_id,
+                    prev_banner,
+                    prev_thread_id,
+                },
+            )
         };
         let node = shared
             .store
@@ -2180,8 +2147,67 @@ fn tool_announce(
             .local_node()
             .as_str()
             .to_owned();
-        (slot, node)
+        (slot, node, eff_tid, rb)
     };
+
+    let persist_res = if clear_requested {
+        shared
+            .saved_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_banner_matching(
+                &shared.cfg.profile,
+                &auth.agent,
+                slot_hint.as_deref(),
+                effective_thread_id.as_deref(),
+            )
+            .map(|_| ())
+    } else if !banner.is_empty() && banner_arg.is_some() && !restore_requested {
+        shared
+            .saved_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_banner(
+                &shared.cfg.profile,
+                &auth.agent,
+                slot_hint.as_deref(),
+                effective_thread_id.as_deref(),
+                &banner,
+                now,
+            )
+    } else {
+        Ok(())
+    };
+    if let Err(e) = persist_res {
+        let mut reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        match rollback {
+            AnnounceRollback::AllocatedNew {
+                slot_id,
+                mailbox_str,
+            } => {
+                if let Some(sess) = reg.sessions.get_mut(sid) {
+                    sess.slots.remove(&slot_id);
+                }
+                reg.active_leases.remove(&mailbox_str);
+                if let Some(ref rt) = shared.runtime {
+                    rt.unregister_local_mailbox(&mailbox_str);
+                }
+            }
+            AnnounceRollback::UpdatedExisting {
+                slot_id,
+                prev_banner,
+                prev_thread_id,
+            } => {
+                if let Some(sess) = reg.sessions.get_mut(sid)
+                    && let Some(mut_slot) = sess.slots.get_mut(&slot_id)
+                {
+                    mut_slot.banner = prev_banner;
+                    mut_slot.thread_id = prev_thread_id;
+                }
+            }
+        }
+        return tool_err(&e.to_string());
+    }
 
     tool_ok(json!({
         "slot_id": slot.slot_id,

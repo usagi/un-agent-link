@@ -196,6 +196,7 @@ pub struct OutboxDispatchStats {
     pub retried: usize,
     pub failed: usize,
     pub stale_discarded: usize,
+    pub db_errors: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,6 +205,7 @@ enum ItemOutcome {
     Retried,
     Failed,
     StaleDiscarded,
+    DbError,
 }
 
 /// Handle to a running background outbox delivery worker.
@@ -218,6 +220,18 @@ impl OutboxWorkerHandle {
         let _ = self.shutdown_tx.send(true);
         for t in &self.tasks {
             t.abort();
+        }
+    }
+
+    /// Signal stop and wait up to `timeout` for in-flight outbox work to finish before aborting.
+    pub async fn shutdown(mut self, timeout: Duration) {
+        let _ = self.shutdown_tx.send(true);
+        let tasks = std::mem::take(&mut self.tasks);
+        let deadline = tokio::time::Instant::now() + timeout;
+        for mut t in tasks {
+            if tokio::time::timeout_at(deadline, &mut t).await.is_err() {
+                t.abort();
+            }
         }
     }
 }
@@ -274,44 +288,41 @@ fn compute_backoff_secs(attempt: u64, base_secs: u64, max_secs: u64) -> u64 {
 }
 
 fn mark_delivered(runtime: &V2DaemonRuntime, item: &OutboxItem, now: u64) -> ItemOutcome {
-    let updated = runtime
+    match runtime
         .store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .mark_outbox_delivered(item.id, item.attempts, now)
-        .unwrap_or(false);
-    if updated {
-        ItemOutcome::Delivered
-    } else {
-        ItemOutcome::StaleDiscarded
+    {
+        Ok(true) => ItemOutcome::Delivered,
+        Ok(false) => ItemOutcome::StaleDiscarded,
+        Err(_) => ItemOutcome::DbError,
     }
 }
 
 fn mark_failed(runtime: &V2DaemonRuntime, item: &OutboxItem, now: u64) -> ItemOutcome {
-    let updated = runtime
+    match runtime
         .store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .mark_outbox_failed(item.id, item.attempts, now)
-        .unwrap_or(false);
-    if updated {
-        ItemOutcome::Failed
-    } else {
-        ItemOutcome::StaleDiscarded
+    {
+        Ok(true) => ItemOutcome::Failed,
+        Ok(false) => ItemOutcome::StaleDiscarded,
+        Err(_) => ItemOutcome::DbError,
     }
 }
 
 fn defer_trust_hold(runtime: &V2DaemonRuntime, item: &OutboxItem, now: u64) -> ItemOutcome {
-    let updated = runtime
+    match runtime
         .store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .defer_outbox_trust_hold(item.id, item.attempts, now.saturating_add(5), now)
-        .unwrap_or(false);
-    if updated {
-        ItemOutcome::Retried
-    } else {
-        ItemOutcome::StaleDiscarded
+    {
+        Ok(true) => ItemOutcome::Retried,
+        Ok(false) => ItemOutcome::StaleDiscarded,
+        Err(_) => ItemOutcome::DbError,
     }
 }
 
@@ -330,16 +341,15 @@ fn mark_retry_until_deadline(
         compute_backoff_secs(item.attempts, cfg.base_backoff_secs, cfg.max_backoff_secs)
     });
     let next_at = now.saturating_add(delay).min(deadline_unix);
-    let updated = runtime
+    match runtime
         .store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .mark_outbox_retry(item.id, item.attempts, next_at, now)
-        .unwrap_or(false);
-    if updated {
-        ItemOutcome::Retried
-    } else {
-        ItemOutcome::StaleDiscarded
+    {
+        Ok(true) => ItemOutcome::Retried,
+        Ok(false) => ItemOutcome::StaleDiscarded,
+        Err(_) => ItemOutcome::DbError,
     }
 }
 
@@ -357,16 +367,15 @@ fn mark_retry_or_fail(
         compute_backoff_secs(item.attempts, cfg.base_backoff_secs, cfg.max_backoff_secs)
     });
     let next_at = now.saturating_add(delay);
-    let updated = runtime
+    match runtime
         .store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .mark_outbox_retry(item.id, item.attempts, next_at, now)
-        .unwrap_or(false);
-    if updated {
-        ItemOutcome::Retried
-    } else {
-        ItemOutcome::StaleDiscarded
+    {
+        Ok(true) => ItemOutcome::Retried,
+        Ok(false) => ItemOutcome::StaleDiscarded,
+        Err(_) => ItemOutcome::DbError,
     }
 }
 
@@ -768,8 +777,8 @@ async fn deliver_single_outbox_item<T: V2OutboundTransport>(
     }
 }
 
-/// Claim up to `cfg.batch_size` due outbox rows and deliver them concurrently without
-/// holding SQLite or identity locks across network I/O.
+/// Claim up to `cfg.batch_size` due outbox rows and deliver them concurrently using
+/// streaming slot refill so a stalled peer never blocks healthy destinations behind it.
 pub async fn process_due_outbox_once<T: V2OutboundTransport>(
     runtime: Arc<V2DaemonRuntime>,
     transport: Arc<T>,
@@ -780,41 +789,78 @@ pub async fn process_due_outbox_once<T: V2OutboundTransport>(
     if !runtime.allows_outbound(Purpose::Deliver) && !runtime.allows_outbound(Purpose::Artifact) {
         return stats;
     }
+    let max_conc = cfg.max_concurrent_deliveries.max(1);
+    let max_total = cfg.batch_size.max(1);
+    let initial_cap = max_conc.min(max_total);
     let now = clock();
-    let items = {
+    let initial_items = {
         let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-        match s.claim_due_outbox(cfg.batch_size, now) {
+        match s.claim_due_outbox(initial_cap, now) {
             Ok(list) => list,
-            Err(_) => return stats,
+            Err(_) => {
+                stats.db_errors += 1;
+                return stats;
+            }
         }
     };
-    stats.claimed = items.len();
-    if items.is_empty() {
+    if initial_items.is_empty() {
         return stats;
     }
 
-    let sem = Arc::new(Semaphore::new(cfg.max_concurrent_deliveries.max(1)));
+    let sem = Arc::new(Semaphore::new(max_conc));
     let mut join_set = JoinSet::new();
-    for item in items {
+    let spawn_item = |js: &mut JoinSet<ItemOutcome>, item: OutboxItem| {
         let r = runtime.clone();
         let t = transport.clone();
         let c = cfg.clone();
         let clk = clock.clone();
         let s = sem.clone();
-        join_set.spawn(async move {
+        js.spawn(async move {
             let Ok(_permit) = s.acquire_owned().await else {
                 return ItemOutcome::StaleDiscarded;
             };
             deliver_single_outbox_item(r, t, c, item, clk).await
         });
+    };
+
+    for item in initial_items {
+        stats.claimed += 1;
+        spawn_item(&mut join_set, item);
     }
 
+    let mut queue_empty = false;
     while let Some(res) = join_set.join_next().await {
         match res.unwrap_or(ItemOutcome::StaleDiscarded) {
             ItemOutcome::Delivered => stats.delivered += 1,
             ItemOutcome::Retried => stats.retried += 1,
             ItemOutcome::Failed => stats.failed += 1,
             ItemOutcome::StaleDiscarded => stats.stale_discarded += 1,
+            ItemOutcome::DbError => stats.db_errors += 1,
+        }
+        while !queue_empty
+            && stats.claimed < max_total
+            && join_set.len() < max_conc
+            && (runtime.allows_outbound(Purpose::Deliver)
+                || runtime.allows_outbound(Purpose::Artifact))
+        {
+            let next_res = {
+                let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+                s.claim_due_outbox(1, clock())
+            };
+            match next_res {
+                Ok(mut list) => {
+                    if let Some(next_item) = list.pop() {
+                        stats.claimed += 1;
+                        spawn_item(&mut join_set, next_item);
+                    } else {
+                        queue_empty = true;
+                    }
+                }
+                Err(_) => {
+                    stats.db_errors += 1;
+                    queue_empty = true;
+                }
+            }
         }
     }
     stats

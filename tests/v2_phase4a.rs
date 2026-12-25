@@ -1763,3 +1763,187 @@ async fn state_sync_over_16_pages_continuation_backoff_and_healthy_only_bootstra
     b_d.shutdown().await;
     g_d.shutdown().await;
 }
+
+#[tokio::test]
+async fn artifact_direction_symmetry_saved_sessions_key_and_streaming_outbox_refill() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400).unwrap();
+    let alpha_rt = make_runtime(&dir, "alpha", make_identity(&ca, "alpha", 1));
+    let fast_rt = make_runtime(&dir, "fast", make_identity(&ca, "fast", 2));
+    let slow_rt = make_runtime(&dir, "slow", make_identity(&ca, "slow", 3));
+
+    // 1. Symmetric artifact direction check: outbound row vs inbound request MUST return IdConflict.
+    let req_sym = rid("e1000000000000000000000000000001");
+    alpha_rt
+        .store
+        .lock()
+        .unwrap()
+        .create_local_ask_with_retry(AskRetryRequest {
+            profile: "default",
+            agent: "codex",
+            retry_key: None,
+            request_id: &req_sym,
+            transfer_id: [0x71; 16],
+            target_node: &node("fast"),
+            from_mailbox_id: &mb("codex"),
+            to_mailbox_id: &mb("claude"),
+            body_utf8: "sym ask",
+            from_banner: None,
+            ttl_secs: 600,
+            now_unix: NOW,
+        })
+        .unwrap();
+    let bytes = b"sym-artifact-bytes".to_vec();
+    let art = ArtifactV2 {
+        request_id: req_sym.clone(),
+        safe_filename: SafeFilename::parse("sym.bin").unwrap(),
+        sha256: sha256(&bytes),
+        content: bytes,
+    };
+    assert!(matches!(
+        stage_and_commit_artifact_with_outbox_shared(
+            &alpha_rt.store,
+            &alpha_rt.artifact_cfg,
+            &node("alpha"),
+            &node("alpha"),
+            &art,
+            Some(&node("fast")),
+            NOW,
+        )
+        .unwrap(),
+        ArtifactStoreOutcome::Committed(_)
+    ));
+    // Re-calling with inbound direction (`None`) MUST return IdConflict (symmetric check).
+    assert!(matches!(
+        stage_and_commit_artifact_with_outbox_shared(
+            &alpha_rt.store,
+            &alpha_rt.artifact_cfg,
+            &node("alpha"),
+            &node("alpha"),
+            &art,
+            None,
+            NOW + 1,
+        )
+        .unwrap(),
+        ArtifactStoreOutcome::IdConflict
+    ));
+
+    // 2. Saved sessions key symmetry: updating `slot_hint` for the same `thread_id` updates in place.
+    let mut ss =
+        un_agent_link::v2::SavedSessionsStore::open(dir.path().join("saved.json")).unwrap();
+    ss.record_banner("default", "codex", Some("h1"), Some("t1"), "first", NOW)
+        .unwrap();
+    ss.record_banner(
+        "default",
+        "codex",
+        Some("h2"),
+        Some("t1"),
+        "second",
+        NOW + 1,
+    )
+    .unwrap();
+    assert_eq!(ss.entries().len(), 1);
+    assert_eq!(ss.entries()[0].banner, "second");
+    assert_eq!(ss.entries()[0].slot_hint.as_deref(), Some("h2"));
+
+    // 3. Streaming outbox slot refill: slow/stalled peer occupies 1 of 2 concurrency slots while
+    //    3 fast messages drain cleanly through the other slot via streaming refill.
+    let bus = InMemoryBus::new(cluster_id());
+    let alpha_net = Arc::new(
+        bus.register_node(
+            node("alpha"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let fast_net = Arc::new(
+        bus.register_node(
+            node("fast"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let _slow_net = Arc::new(
+        bus.register_node(
+            node("slow"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let clock = Arc::new(AtomicU64::new(NOW));
+    let cf = clock.clone();
+    let _wf = spawn_in_memory_workers(
+        fast_net,
+        fast_rt.clone(),
+        Arc::new(move || cf.load(Ordering::Relaxed)),
+    );
+    let _ = slow_rt;
+    bus.partition(&node("alpha"), &node("slow"));
+
+    let out_dir = tempfile::tempdir().unwrap();
+    let out_rt = make_runtime(&out_dir, "alpha2", make_identity(&ca, "alpha", 4));
+    let out_bus_node = alpha_net;
+    {
+        let mut s = out_rt.store.lock().unwrap();
+        s.create_local_ask_with_retry(AskRetryRequest {
+            profile: "default",
+            agent: "codex",
+            retry_key: None,
+            request_id: &rid("e2000000000000000000000000000001"),
+            transfer_id: [0x81; 16],
+            target_node: &node("slow"),
+            from_mailbox_id: &mb("codex"),
+            to_mailbox_id: &mb("claude"),
+            body_utf8: "to slow",
+            from_banner: None,
+            ttl_secs: 600,
+            now_unix: NOW,
+        })
+        .unwrap();
+        for i in 0..3u8 {
+            let r = rid(&format!("e200000000000000000000000000001{i}"));
+            s.create_local_ask_with_retry(AskRetryRequest {
+                profile: "default",
+                agent: "codex",
+                retry_key: None,
+                request_id: &r,
+                transfer_id: [0x82 + i; 16],
+                target_node: &node("fast"),
+                from_mailbox_id: &mb("codex"),
+                to_mailbox_id: &mb("claude"),
+                body_utf8: "to fast",
+                from_banner: None,
+                ttl_secs: 600,
+                now_unix: NOW,
+            })
+            .unwrap();
+        }
+    }
+    let cfg = OutboxWorkerConfig {
+        batch_size: 4,
+        max_concurrent_deliveries: 2,
+        rpc_timeout: Duration::from_millis(250),
+        ..OutboxWorkerConfig::default()
+    };
+    let clk_o = clock.clone();
+    let stats = process_due_outbox_once(
+        out_rt,
+        out_bus_node,
+        &cfg,
+        Arc::new(move || clk_o.load(Ordering::Relaxed)),
+    )
+    .await;
+    assert_eq!(stats.claimed, 4);
+    assert_eq!(stats.delivered, 3);
+    assert_eq!(stats.retried, 1);
+    assert_eq!(stats.db_errors, 0);
+}

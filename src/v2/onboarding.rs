@@ -557,6 +557,20 @@ pub async fn run_invite_joiner_tcp_with_artifacts<S: AsyncRead + AsyncWrite + Un
     stream: &mut S,
     p: InviteJoinerParams<'_>,
 ) -> Result<EnrolledNodeArtifacts, OnboardingTransportError> {
+    run_invite_joiner_tcp_with_hook(stream, p, |_| Ok(())).await
+}
+
+/// Run the joiner side of SPAKE2 invite onboarding, invoking `before_commit` after
+/// verifying the issued certificate bundle and BEFORE transmitting `EnrollCommit`.
+pub async fn run_invite_joiner_tcp_with_hook<S, F>(
+    stream: &mut S,
+    p: InviteJoinerParams<'_>,
+    before_commit: F,
+) -> Result<EnrolledNodeArtifacts, OnboardingTransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(&EnrolledNodeArtifacts) -> Result<(), String>,
+{
     write_frame(
         stream,
         &OnboardingFrame::InviteInfoReq {
@@ -617,6 +631,17 @@ pub async fn run_invite_joiner_tcp_with_artifacts<S: AsyncRead + AsyncWrite + Un
         },
     )?;
 
+    let leaf_cert_der = bundle.node_cert_der.clone();
+    let artifacts = EnrolledNodeArtifacts {
+        verified,
+        cluster_id: validated_info.cluster_id,
+        admin_node: validated_info.admin_node,
+        leaf_cert_der,
+    };
+    before_commit(&artifacts).map_err(|_| {
+        OnboardingTransportError::Rejected("failed to persist pending enrollment before commit")
+    })?;
+
     let commit = Spake2Joiner::build_enroll_commit(&keys, &bundle.node_cert_der);
     write_frame(stream, &commit, ONBOARDING_IO_TIMEOUT).await?;
     let ack = read_frame(stream, OnboardingFrameStage::PreAuth, ONBOARDING_IO_TIMEOUT).await?;
@@ -627,12 +652,7 @@ pub async fn run_invite_joiner_tcp_with_artifacts<S: AsyncRead + AsyncWrite + Un
             "EnrollCommitAck hash mismatch",
         ));
     }
-    Ok(EnrolledNodeArtifacts {
-        verified,
-        cluster_id: validated_info.cluster_id,
-        admin_node: validated_info.admin_node,
-        leaf_cert_der: bundle.node_cert_der,
-    })
+    Ok(artifacts)
 }
 
 /// RAII guard guaranteeing `waiter.abort_active()` runs on any error or early drop

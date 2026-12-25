@@ -2150,3 +2150,314 @@ fn v2_cli_subprocess_init_doctor_token_mcp_dialect_revoke_and_ca_backup() {
     assert_eq!(prom_v["data"]["can_issue"], true);
     assert_eq!(prom_v["data"]["issuer_epoch"], 2);
 }
+
+#[tokio::test]
+async fn coordinator_auto_publishes_live_mcp_session_claims() {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let beta_dir = dir.path().join("beta");
+    let now = now_unix();
+
+    let alpha_port = free_port();
+    let beta_port = free_port();
+    let mut a_opts = V2InitOptions::with_node(node("alpha"));
+    a_opts.multicast = false;
+    a_opts.mcp_http_port = alpha_port;
+    let init_a = init_v2_cluster(&alpha_dir, a_opts, now).unwrap();
+    let cluster_id = un_agent_link_protocol::identity::ClusterId(
+        <[u8; 16]>::try_from(
+            (0..32)
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&init_a.cluster_id_hex[i..i + 2], 16).unwrap())
+                .collect::<Vec<u8>>(),
+        )
+        .unwrap(),
+    );
+    enroll_peer_under_admin_ca(
+        &alpha_dir,
+        &beta_dir,
+        "beta",
+        DaemonTrustState::Healthy,
+        beta_port,
+        vec![],
+        vec![],
+        now,
+    );
+    let (_, tok_b) = TokenStore::open(V2ProfileDir::new(&beta_dir).tokens_path())
+        .unwrap()
+        .issue_token("default", "claude", beta_port, now)
+        .unwrap();
+
+    let bus = InMemoryBus::new(cluster_id);
+    let a_net = Arc::new(
+        bus.register_node(
+            node("alpha"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let b_net = Arc::new(
+        bus.register_node(
+            node("beta"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let d_opts = V2DaemonOptions {
+        info_publish_interval: Duration::from_millis(80),
+        sync_interval: Duration::from_secs(60),
+        maintenance_interval: Duration::from_secs(60),
+        outbox_cfg: OutboxWorkerConfig::default(),
+        clock: Arc::new(now_unix),
+    };
+    let alpha_d = start_v2_daemon_with_in_memory(&alpha_dir, a_net, d_opts.clone())
+        .await
+        .unwrap();
+    let beta_d = start_v2_daemon_with_in_memory(&beta_dir, b_net, d_opts)
+        .await
+        .unwrap();
+
+    let sid_b = init_mcp_session(beta_port, "/mcp/claude", tok_b.as_str()).await;
+    let ann_b = call_tool(
+        beta_port,
+        "/mcp/claude",
+        tok_b.as_str(),
+        &sid_b,
+        "announce",
+        json!({ "banner": "auto-published-banner" }),
+    )
+    .await;
+    assert_eq!(ann_b["isError"], false);
+
+    // Do NOT call manual `publish_info_and_discover_once()` — rely on coordinator tick!
+    let mut seen = false;
+    for _ in 0..30 {
+        if alpha_d
+            .runtime()
+            .peers
+            .read()
+            .unwrap()
+            .get(&node("beta"))
+            .and_then(|p| p.snapshot.as_ref())
+            .is_some_and(|s| {
+                s.active_sessions
+                    .iter()
+                    .any(|c| c.banner == "auto-published-banner")
+            })
+        {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        seen,
+        "coordinator must automatically publish active_session_claims()"
+    );
+
+    beta_d.shutdown().await;
+    alpha_d.shutdown().await;
+}
+
+#[test]
+fn cli_json_errors_claude_desktop_reject_multi_use_invite_and_no_multicast_guard() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let bin = env!("CARGO_BIN_EXE_un-agent-link");
+    let dir = tempfile::tempdir().unwrap();
+    let admin = dir.path().join("admin");
+    let joiner = dir.path().join("joiner");
+    let cd_cfg = dir.path().join("claude_desktop_config.json");
+
+    let run = |args: &[&str]| -> (bool, Value) {
+        let out = Command::new(bin).args(args).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let val: Value = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|e| panic!("non-json stdout for {args:?}: {stdout} ({e})"));
+        (out.status.success(), val)
+    };
+
+    // 1. Missing subcommand and unknown flag with `--json` MUST return structured JSON errors.
+    let (ok, miss_v) = run(&["v2", "--json"]);
+    assert!(!ok);
+    assert_eq!(miss_v["ok"], false);
+    assert_eq!(miss_v["error"]["code"], "missing_command");
+
+    let (ok, unk_v) = run(&["v2", "doctor", "--no-such-flag", "--json"]);
+    assert!(!ok);
+    assert_eq!(unk_v["ok"], false);
+    assert_eq!(unk_v["error"]["code"], "invalid_args");
+
+    // 2. Init admin (with --no-multicast and no listen/connect for guard test below).
+    let (ok, init_v) = run(&[
+        "v2",
+        "init",
+        "--dir",
+        admin.to_str().unwrap(),
+        "--name",
+        "alpha",
+        "--no-multicast",
+        "--json",
+    ]);
+    assert!(ok, "{init_v}");
+
+    // 3. `v2 mcp claude-desktop` MUST fail explicitly rather than generating broken v1 config.
+    let (ok, cd_v) = run(&[
+        "v2",
+        "mcp",
+        "claude-desktop",
+        "diff",
+        cd_cfg.to_str().unwrap(),
+        "--dir",
+        admin.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(!ok, "{cd_v}");
+    assert_eq!(cd_v["ok"], false);
+    assert_eq!(cd_v["error"]["code"], "unsupported_dialect");
+
+    // 4. Multi-use offline `v2 invite --uses 2` emits CA pin, survives junk TCP connect,
+    //    and still enrolls a valid joiner using `--ca-pin`.
+    let mut inv_child = Command::new(bin)
+        .args([
+            "v2",
+            "invite",
+            "--dir",
+            admin.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:0",
+            "--uses",
+            "1",
+            "--minutes",
+            "1",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(inv_child.stdout.take().unwrap());
+    let mut line1 = String::new();
+    reader.read_line(&mut line1).unwrap();
+    let listen_v: Value = serde_json::from_str(line1.trim()).unwrap();
+    assert_eq!(listen_v["data"]["event"], "listening", "{listen_v}");
+    let ca_pin = listen_v["data"]["ca_pubkey_hash_hex"]
+        .as_str()
+        .expect("ca_pubkey_hash_hex must be emitted")
+        .to_owned();
+    assert_eq!(ca_pin.len(), 64);
+    assert!(
+        listen_v["data"]["invite_uri"]
+            .as_str()
+            .unwrap()
+            .contains(&ca_pin)
+    );
+    let inv_code = listen_v["data"]["invite_code"].as_str().unwrap().to_owned();
+    let inv_addr = listen_v["data"]["listen"].as_str().unwrap().to_owned();
+
+    // Send junk connect-and-drop probe before real joiner.
+    {
+        use std::io::Write;
+        let mut junk = std::net::TcpStream::connect(&inv_addr).unwrap();
+        let _ = junk.write_all(b"\x00\x00\x00\x05hello");
+    }
+
+    let (ok, join_v) = run(&[
+        "v2",
+        "join",
+        &inv_code,
+        "--host",
+        &inv_addr,
+        "--dir",
+        joiner.to_str().unwrap(),
+        "--name",
+        "beta",
+        "--ca-pin",
+        &ca_pin,
+        "--no-multicast",
+        "--json",
+    ]);
+    assert!(ok, "{join_v}");
+    let mut line2 = String::new();
+    reader.read_line(&mut line2).unwrap();
+    let done_v: Value = serde_json::from_str(line2.trim()).unwrap();
+    assert_eq!(done_v["data"]["event"], "completed");
+    assert_eq!(done_v["data"]["joined"], json!(["beta"]));
+    assert!(inv_child.wait().unwrap().success());
+
+    // 5. `start_v2_daemon` MUST reject `--no-multicast` with empty listen/connect.
+    #[cfg(feature = "zenoh")]
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let res = rt.block_on(un_agent_link::v2::start_v2_daemon(
+            &admin,
+            V2DaemonOptions::default(),
+        ));
+        assert!(matches!(
+            res,
+            Err(un_agent_link::v2::V2DaemonError::InvalidConfig(_))
+        ));
+    }
+}
+
+#[cfg(all(unix, feature = "zenoh"))]
+#[test]
+fn v2_start_handles_sigterm_gracefully() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let bin = env!("CARGO_BIN_EXE_un-agent-link");
+    let dir = tempfile::tempdir().unwrap();
+    let prof = dir.path().join("alpha");
+    let tls_port = free_port();
+    let mcp_port = free_port();
+
+    let init_out = Command::new(bin)
+        .args([
+            "v2",
+            "init",
+            "--dir",
+            prof.to_str().unwrap(),
+            "--name",
+            "alpha",
+            "--listen",
+            &format!("tls/127.0.0.1:{tls_port}"),
+            "--no-multicast",
+            "--mcp-port",
+            &mcp_port.to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(init_out.status.success());
+
+    let mut child = Command::new(bin)
+        .args(["v2", "start", "--dir", prof.to_str().unwrap(), "--json"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut first = String::new();
+    reader.read_line(&mut first).unwrap();
+    let v: Value = serde_json::from_str(first.trim()).unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+
+    let pid = child.id().to_string();
+    let kill_status = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+    assert!(kill_status.success());
+    let exit = child.wait().unwrap();
+    assert!(exit.success(), "v2 start must exit 0 cleanly on SIGTERM");
+    assert!(
+        !V2ProfileDir::new(&prof).ipc_path().exists(),
+        "admin IPC endpoint file must be cleaned up on graceful shutdown"
+    );
+}

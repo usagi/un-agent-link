@@ -234,8 +234,7 @@ fn reserve_artifact_row(
             return Ok(ReserveResult::Early(ArtifactStoreOutcome::IdConflict));
         }
         let req_outbound_target = outbound_target.map(NodeName::as_str);
-        if req_outbound_target.is_some() && stored_outbound_target.as_deref() != req_outbound_target
-        {
+        if stored_outbound_target.as_deref() != req_outbound_target {
             return Ok(ReserveResult::Early(ArtifactStoreOutcome::IdConflict));
         }
         if state == "committed" {
@@ -948,7 +947,7 @@ fn reconcile_artifacts_inner(
             if let (Some(target), Some(exp_sha), Some(exp_size)) =
                 (outbound_target.as_deref(), expected_sha, expected_size)
             {
-                let _ = insert_artifact_outbox_tx(
+                insert_artifact_outbox_tx(
                     &tx,
                     target,
                     &asker,
@@ -958,7 +957,7 @@ fn reconcile_artifacts_inner(
                     exp_size,
                     false,
                     u64::try_from(created_at).unwrap_or(0),
-                );
+                )?;
             }
             report.promoted_committed += 1;
         } else {
