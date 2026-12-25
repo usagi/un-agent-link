@@ -1984,6 +1984,68 @@ async fn sync_live_reload_if_needed(
     clock: &Arc<dyn Fn() -> u64 + Send + Sync>,
     force_reload: bool,
 ) -> Result<bool, V2DaemonError> {
+    sync_live_reload_with_commit_hook(
+        mgr_arc,
+        pdir,
+        runtime,
+        swappable,
+        readiness,
+        bootstrap_peers,
+        clock,
+        force_reload,
+        |_out| async { Ok(()) },
+    )
+    .await
+}
+
+#[cfg(feature = "zenoh")]
+#[allow(clippy::too_many_arguments)]
+async fn run_live_reload_detached(
+    mgr_arc: Arc<tokio::sync::Mutex<ZenohLiveManager>>,
+    pdir: V2ProfileDir,
+    runtime: Arc<V2DaemonRuntime>,
+    swappable: Arc<SwappableOutboundTransport>,
+    readiness: Arc<Mutex<IssuerReadinessState>>,
+    bootstrap_peers: Vec<NodeName>,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    force_reload: bool,
+) -> Result<bool, V2DaemonError> {
+    let task = tokio::spawn(async move {
+        sync_live_reload_if_needed(
+            &mgr_arc,
+            &pdir,
+            &runtime,
+            &swappable,
+            &readiness,
+            &bootstrap_peers,
+            &clock,
+            force_reload,
+        )
+        .await
+    });
+    task.await
+        .map_err(|e| V2DaemonError::InvalidConfig(format!("detached reload task failed: {e}")))?
+}
+
+#[cfg(feature = "zenoh")]
+#[allow(clippy::too_many_arguments)]
+async fn sync_live_reload_with_commit_hook<F, Fut>(
+    mgr_arc: &Arc<tokio::sync::Mutex<ZenohLiveManager>>,
+    pdir: &V2ProfileDir,
+    runtime: &Arc<V2DaemonRuntime>,
+    swappable: &Arc<SwappableOutboundTransport>,
+    readiness: &Arc<Mutex<IssuerReadinessState>>,
+    bootstrap_peers: &[NodeName],
+    clock: &Arc<dyn Fn() -> u64 + Send + Sync>,
+    force_reload: bool,
+    commit_hook: F,
+) -> Result<bool, V2DaemonError>
+where
+    F: FnOnce(un_agent_link_zenoh::OutboundClient) -> Fut,
+    Fut: std::future::Future<Output = Result<(), un_agent_link_zenoh::TransportError>>,
+{
+    let mut mgr = mgr_arc.lock().await;
+    // Compute ACL inputs and readiness AFTER acquiring `mgr` lock so stale snapshots cannot overwrite newer revocations.
     let (allowed_peers, revoked_peers, fp) = compute_acl_inputs(pdir, runtime, bootstrap_peers)?;
     let now_unix = clock();
     let now_ms = now_unix.saturating_mul(1_000);
@@ -1994,7 +2056,6 @@ async fn sync_live_reload_if_needed(
             .unwrap_or_else(|e| e.into_inner())
             .is_ready(&s, &allowed_peers, now_unix)
     };
-    let mut mgr = mgr_arc.lock().await;
     let is_degraded = mgr.controller.is_none();
     let needs_reload = force_reload || is_degraded || mgr.active_fingerprint != fp;
     if !needs_reload {
@@ -2025,7 +2086,8 @@ async fn sync_live_reload_if_needed(
         outbound: un_agent_link_zenoh::OutboundSchedulerConfig::default(),
     };
     let Some(old_ctrl) = mgr.controller.take() else {
-        // Reopen transport after a prior StopThenRebind failure once backoff expires (or forced).
+        // Reopen transport after a prior StopThenRebind failure / loss once backoff expires (or forced).
+        mgr.backoff.mark_inactive();
         if !force_reload && !mgr.backoff.should_attempt_reload(now_ms) {
             return Err(V2DaemonError::InvalidConfig(
                 "zenoh transport degraded; awaiting reload backoff".to_owned(),
@@ -2034,6 +2096,7 @@ async fn sync_live_reload_if_needed(
         match un_agent_link_zenoh::TransportController::open(&new_cfg, now_unix).await {
             Ok((new_ctrl, new_rx)) => {
                 let _ = new_ctrl.set_active_issuer(desired_issuer_active).await;
+                let hook_res = commit_hook(new_ctrl.outbound()).await;
                 let next_outbound = Arc::new(new_ctrl.outbound());
                 swappable.swap(next_outbound);
                 let old_workers = std::mem::replace(
@@ -2051,6 +2114,10 @@ async fn sync_live_reload_if_needed(
                 mgr.degraded_reason = None;
                 let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = crate::v2::reload::save_reload_backoff(&mut s, &mgr.backoff);
+                drop(s);
+                if let Err(e) = hook_res {
+                    return Err(V2DaemonError::Transport(e));
+                }
                 return Ok(true);
             }
             Err(e) => {
@@ -2063,14 +2130,14 @@ async fn sync_live_reload_if_needed(
             }
         }
     };
-    match crate::v2::reload::execute_live_reload(
+    match crate::v2::reload::execute_live_reload_with_outbound(
         old_ctrl,
         &new_cfg,
         now_unix,
         now_ms,
         Duration::from_secs(2),
         &mut mgr.backoff,
-        || async { Ok(()) },
+        commit_hook,
     )
     .await
     {
@@ -2112,6 +2179,7 @@ async fn sync_live_reload_if_needed(
                 mgr.controller = Some(ctrl);
                 mgr.degraded_reason = None;
             } else {
+                mgr.backoff.mark_inactive();
                 mgr.degraded_reason = Some(err.source.to_string());
             }
             {
@@ -3227,6 +3295,117 @@ async fn rollback_pending_renewal_to_predecessor(
     Ok(())
 }
 
+async fn rediscover_active_issuer_node(
+    pdir: &V2ProfileDir,
+    runtime: &Arc<V2DaemonRuntime>,
+    swappable: &Arc<SwappableOutboundTransport>,
+    bootstrap_peers: &[NodeName],
+    rpc_timeout: Duration,
+    clock: &Arc<dyn Fn() -> u64 + Send + Sync>,
+    local_node: &NodeName,
+) -> Option<NodeName> {
+    publish_and_discover_once(
+        runtime,
+        swappable.as_ref(),
+        rpc_timeout,
+        clock(),
+        &pdir.known_peers_path(),
+    )
+    .await;
+    let _ = sync_with_known_peers_once(
+        runtime,
+        swappable.as_ref(),
+        rpc_timeout,
+        clock,
+        &pdir.known_peers_path(),
+        bootstrap_peers,
+        false,
+    )
+    .await;
+    let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+    s.issuer_epochs()
+        .current_active()
+        .ok()
+        .flatten()
+        .map(|ie| ie.active_issuer_node.clone())
+        .filter(|n| n != local_node)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_renew_commit_over_transport(
+    runtime: &Arc<V2DaemonRuntime>,
+    transport: &dyn V2OutboundTransport,
+    cluster_id: ClusterId,
+    admin_node: &NodeName,
+    renewal_id: [u8; 16],
+    new_cert_sha: [u8; 32],
+    rpc_timeout: Duration,
+    clock: &Arc<dyn Fn() -> u64 + Send + Sync>,
+) -> Result<
+    (
+        un_agent_link_protocol::envelope::SentRequestContext,
+        Result<Vec<u8>, V2DaemonError>,
+    ),
+    V2DaemonError,
+> {
+    let commit_now = clock();
+    let sealed_commit = {
+        let id = runtime.identity.read().unwrap_or_else(|e| e.into_inner());
+        seal_envelope(SealEnvelopeParams {
+            cluster_id,
+            sender_node: &id.local_node,
+            sender_cert_der: &id.leaf_cert_der,
+            sender_key: &id.ed25519_key,
+            target: EnvelopeTarget::UnencryptedNode(admin_node),
+            allow_artifact_compression: false,
+            issued_at: commit_now,
+            ttl_secs: Purpose::CaRenewCommit.default_ttl_secs(),
+            nonce: None,
+            payload: &PayloadV2::CaRenewCommit(RenewCommitV2 {
+                renewal_id,
+                new_cert_sha256: new_cert_sha,
+            }),
+        })?
+    };
+    let Some(sent_commit_ctx) = sealed_commit.request_context.clone() else {
+        return Err(V2DaemonError::InvalidConfig(
+            "missing request context for CaRenewCommit".to_owned(),
+        ));
+    };
+    let commit_key = KeyExprV2::ca_renew_commit(cluster_id, admin_node.clone());
+    let mut last_commit_err = None;
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(100 * u64::from(attempt))).await;
+        }
+        match transport
+            .get_unicast(
+                commit_key.clone(),
+                sealed_commit.encoded.clone(),
+                rpc_timeout,
+            )
+            .await
+        {
+            Ok(bytes) => return Ok((sent_commit_ctx, Ok(bytes))),
+            Err(e) => {
+                last_commit_err = Some(e);
+            }
+        }
+    }
+    let e = last_commit_err.unwrap();
+    #[cfg(feature = "zenoh")]
+    {
+        Ok((sent_commit_ctx, Err(V2DaemonError::Transport(e))))
+    }
+    #[cfg(not(feature = "zenoh"))]
+    {
+        Ok((
+            sent_commit_ctx,
+            Err(V2DaemonError::InvalidConfig(e.to_string())),
+        ))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_auto_renewal_once(
     pdir: &V2ProfileDir,
@@ -3785,22 +3964,53 @@ async fn run_auto_renewal_once(
             let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
             s.revocations().clone()
         };
-        let ack = verify_ack(
+        let rev = verify_ack(
             &ack_bytes,
             &sent_req_ctx,
             &ca_cert_der,
             &revocations_snap,
             clock(),
         )?;
-        if ack.status == AckStatus::Rejected && ack.subcode == AckSubcode::NotActiveIssuer {
-            if let Ok(val) = un_agent_link_protocol::cbor::decode(&ack.detail_cbor, 4_096)
+        if rev.status == AckStatus::Rejected && rev.subcode == AckSubcode::NotActiveIssuer {
+            if let Ok(val) = un_agent_link_protocol::cbor::decode(&rev.detail_cbor, 4_096)
                 && let Ok(newer_epoch) = IssuerEpochV2::from_cbor_value(val)
             {
                 let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = s.insert_issuer_epoch(newer_epoch);
             }
+            let next_admin = {
+                let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+                s.issuer_epochs()
+                    .current_active()
+                    .ok()
+                    .flatten()
+                    .map(|ie| ie.active_issuer_node.clone())
+                    .filter(|n| n != &local_node)
+            };
+            let resolved_admin = match next_admin {
+                Some(n) if n != admin_node => Some(n),
+                _ => {
+                    rediscover_active_issuer_node(
+                        pdir,
+                        runtime,
+                        swappable,
+                        bootstrap_peers,
+                        rpc_timeout,
+                        clock,
+                        &local_node,
+                    )
+                    .await
+                }
+            };
+            if let Some(next) = resolved_admin
+                && next != admin_node
+            {
+                st.admin_node = Some(next);
+                save_pending_renewal_state(&pend_path, &st)?;
+            }
             return Ok(false);
         }
+        let ack = rev;
         if ack.status == AckStatus::Rejected && ack.subcode == AckSubcode::RequestClosed {
             let _ = fs::remove_file(&pend_path);
             let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -3920,12 +4130,29 @@ async fn run_auto_renewal_once(
         );
     }
 
-    // Stage 2 -> 3 -> 4: Live TLS reload MUST succeed before sending CaRenewCommit.
+    // Stage 2 -> 3 -> 4: Live TLS reload gates CaRenewCommit. On DualSessionSwap (ephemeral
+    // listeners), execute CaRenewCommit over the replacement session's OutboundClient BEFORE
+    // closing the old TLS session (zenoh-transport §3.4).
+    #[cfg_attr(not(feature = "zenoh"), allow(unused_mut))]
+    let mut pre_sent_commit: Option<(
+        un_agent_link_protocol::envelope::SentRequestContext,
+        Result<Vec<u8>, V2DaemonError>,
+    )> = None;
     #[cfg(feature = "zenoh")]
     if let Some(mgr) = zenoh_mgr
-        && renewal_stage_rank(st.stage) < renewal_stage_rank(NodeRenewalStage::TransportReloaded)
+        && renewal_stage_rank(st.stage) < renewal_stage_rank(NodeRenewalStage::CommitPending)
     {
-        sync_live_reload_if_needed(
+        let commit_slot = Arc::new(Mutex::new(None));
+        let commit_slot_hook = commit_slot.clone();
+        let rt_hook = runtime.clone();
+        let pend_hook = pend_path.clone();
+        let admin_hook = admin_node.clone();
+        let clk_hook = clock.clone();
+        let rid_hook = st.renewal_id;
+        let req_ep_hook = st.requested_epoch;
+        let st_stage_hook = Arc::new(Mutex::new(st));
+        let st_stage_mut = st_stage_hook.clone();
+        sync_live_reload_with_commit_hook(
             mgr,
             pdir,
             runtime,
@@ -3934,19 +4161,48 @@ async fn run_auto_renewal_once(
             bootstrap_peers,
             clock,
             true,
+            move |new_outbound| async move {
+                // Persist CommitPending only after the replacement session is open and swapped.
+                let cp_now = clk_hook();
+                {
+                    let mut guard = st_stage_mut.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.stage = NodeRenewalStage::CommitPending;
+                    if save_pending_renewal_state(&pend_hook, &guard).is_ok() {
+                        let mut s = rt_hook.store.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = s.save_node_renewal_state(
+                            rid_hook,
+                            req_ep_hook,
+                            NodeRenewalStage::CommitPending,
+                            Some(new_cert_sha),
+                            cp_now,
+                        );
+                    }
+                }
+                if let Ok((ctx, res)) = send_renew_commit_over_transport(
+                    &rt_hook,
+                    &new_outbound,
+                    cluster_id,
+                    &admin_hook,
+                    rid_hook,
+                    new_cert_sha,
+                    rpc_timeout,
+                    &clk_hook,
+                )
+                .await
+                {
+                    *commit_slot_hook.lock().unwrap_or_else(|e| e.into_inner()) = Some((ctx, res));
+                }
+                Ok(())
+            },
         )
         .await?;
-        let r_now = clock();
-        st.stage = NodeRenewalStage::TransportReloaded;
-        save_pending_renewal_state(&pend_path, &st)?;
-        let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = s.save_node_renewal_state(
-            st.renewal_id,
-            st.requested_epoch,
-            NodeRenewalStage::TransportReloaded,
-            Some(new_cert_sha),
-            r_now,
-        );
+        st = Arc::try_unwrap(st_stage_hook)
+            .map_err(|_| {
+                V2DaemonError::InvalidConfig("pending renewal state still borrowed".to_owned())
+            })?
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
+        pre_sent_commit = commit_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
     }
 
     if renewal_stage_rank(st.stage) < renewal_stage_rank(NodeRenewalStage::CommitPending) {
@@ -3963,58 +4219,84 @@ async fn run_auto_renewal_once(
         );
     }
 
-    // Stage 4: Send CaRenewCommit signed with the newly installed leaf cert & key.
-    let commit_now = clock();
-    let sealed_commit = {
-        let id = runtime.identity.read().unwrap_or_else(|e| e.into_inner());
-        seal_envelope(SealEnvelopeParams {
-            cluster_id,
-            sender_node: &id.local_node,
-            sender_cert_der: &id.leaf_cert_der,
-            sender_key: &id.ed25519_key,
-            target: EnvelopeTarget::UnencryptedNode(&admin_node),
-            allow_artifact_compression: false,
-            issued_at: commit_now,
-            ttl_secs: Purpose::CaRenewCommit.default_ttl_secs(),
-            nonce: None,
-            payload: &PayloadV2::CaRenewCommit(RenewCommitV2 {
-                renewal_id: st.renewal_id,
-                new_cert_sha256: new_cert_sha,
-            }),
-        })?
-    };
-    let Some(sent_commit_ctx) = sealed_commit.request_context.clone() else {
-        return Err(V2DaemonError::InvalidConfig(
-            "missing request context for CaRenewCommit".to_owned(),
-        ));
-    };
-    let commit_key = KeyExprV2::ca_renew_commit(cluster_id, admin_node.clone());
-    let mut commit_ack_bytes = None;
-    let mut last_commit_err = None;
-    for attempt in 0..3u32 {
-        if attempt > 0 {
-            tokio::time::sleep(Duration::from_millis(100 * u64::from(attempt))).await;
-        }
-        match swappable
-            .get_unicast(
-                commit_key.clone(),
-                sealed_commit.encoded.clone(),
-                rpc_timeout,
-            )
-            .await
-        {
-            Ok(bytes) => {
-                commit_ack_bytes = Some(bytes);
-                break;
-            }
-            Err(e) => {
-                last_commit_err = Some(e);
-            }
-        }
-    }
-    let commit_ack_bytes = match commit_ack_bytes {
-        Some(b) => b,
+    // Stage 4: Send CaRenewCommit signed with the newly installed leaf cert & key
+    // (or consume the result already sent over the new DualSessionSwap session before old close).
+    let (sent_commit_ctx, commit_res) = match pre_sent_commit {
+        Some(pair) => pair,
         None => {
+            send_renew_commit_over_transport(
+                runtime,
+                swappable.as_ref(),
+                cluster_id,
+                &admin_node,
+                st.renewal_id,
+                new_cert_sha,
+                rpc_timeout,
+                clock,
+            )
+            .await?
+        }
+    };
+    let old_serial_for_check = st.old_cert_serial.unwrap_or(old_leaf.serial);
+    let old_pk_sha = st
+        .prev_ed
+        .as_ref()
+        .map(|k| pubkey_sha256(&k.public_bytes()))
+        .unwrap_or_else(|| pubkey_sha256(&old_leaf.ed25519_pub));
+    let commit_ack_bytes = match commit_res {
+        Ok(b) => b,
+        Err(orig_err) => {
+            // zenoh-transport §2.2: rediscover active issuer epoch and sync revocations on commit timeout.
+            let _ = rediscover_active_issuer_node(
+                pdir,
+                runtime,
+                swappable,
+                bootstrap_peers,
+                rpc_timeout,
+                clock,
+                &local_node,
+            )
+            .await;
+            let (s1_revoked, s2_revoked) = {
+                let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+                let r1 = s
+                    .revocations()
+                    .is_revoked(&local_node, &old_pk_sha, old_serial_for_check);
+                let r2 = s.revocations().is_revoked(
+                    &local_node,
+                    &pubkey_sha256(&st.new_ed.public_bytes()),
+                    new_leaf_info.serial,
+                );
+                (r1, r2)
+            };
+            if s1_revoked && !s2_revoked {
+                {
+                    let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+                    s.set_applied_cert_epoch(resp_cert_epoch.max(applied_epoch))?;
+                    s.clear_node_renewal_state()?;
+                }
+                if let Err(e) = fs::remove_file(&pend_path)
+                    && e.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(V2DaemonError::Io(e));
+                }
+                return Ok(true);
+            }
+            if s2_revoked {
+                rollback_pending_renewal_to_predecessor(
+                    pdir,
+                    runtime,
+                    swappable,
+                    #[cfg(feature = "zenoh")]
+                    zenoh_mgr,
+                    readiness,
+                    bootstrap_peers,
+                    clock,
+                    &st,
+                )
+                .await?;
+                return Ok(false);
+            }
             if clock() >= st.issued_at.saturating_add(UNCOMMITTED_RENEWAL_TTL_SECS)
                 && let (Some(prev_cert), Some(prev_ed)) =
                     (st.prev_cert_der.as_deref(), st.prev_ed.as_ref())
@@ -4053,15 +4335,7 @@ async fn run_auto_renewal_once(
                     return Ok(false);
                 }
             }
-            let e = last_commit_err.unwrap();
-            #[cfg(feature = "zenoh")]
-            {
-                return Err(V2DaemonError::Transport(e));
-            }
-            #[cfg(not(feature = "zenoh"))]
-            {
-                return Err(V2DaemonError::InvalidConfig(e.to_string()));
-            }
+            return Err(orig_err);
         }
     };
     let revocations_snap2 = {
@@ -4096,12 +4370,83 @@ async fn run_auto_renewal_once(
         .await;
         return Ok(true);
     }
+    if commit_ack.status == AckStatus::Rejected && commit_ack.subcode == AckSubcode::NotActiveIssuer
+    {
+        if let Ok(val) = un_agent_link_protocol::cbor::decode(&commit_ack.detail_cbor, 4_096)
+            && let Ok(newer_epoch) = IssuerEpochV2::from_cbor_value(val)
+        {
+            let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = s.insert_issuer_epoch(newer_epoch);
+        }
+        let _ = rediscover_active_issuer_node(
+            pdir,
+            runtime,
+            swappable,
+            bootstrap_peers,
+            rpc_timeout,
+            clock,
+            &local_node,
+        )
+        .await;
+        let (s1_revoked, s2_revoked) = {
+            let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+            let r1 = s
+                .revocations()
+                .is_revoked(&local_node, &old_pk_sha, old_serial_for_check);
+            let r2 = s.revocations().is_revoked(
+                &local_node,
+                &pubkey_sha256(&st.new_ed.public_bytes()),
+                new_leaf_info.serial,
+            );
+            (r1, r2)
+        };
+        if s1_revoked && !s2_revoked {
+            {
+                let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+                s.set_applied_cert_epoch(resp_cert_epoch.max(applied_epoch))?;
+                s.clear_node_renewal_state()?;
+            }
+            if let Err(e) = fs::remove_file(&pend_path)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(V2DaemonError::Io(e));
+            }
+            return Ok(true);
+        }
+        if s2_revoked {
+            rollback_pending_renewal_to_predecessor(
+                pdir,
+                runtime,
+                swappable,
+                #[cfg(feature = "zenoh")]
+                zenoh_mgr,
+                readiness,
+                bootstrap_peers,
+                clock,
+                &st,
+            )
+            .await?;
+            return Ok(false);
+        }
+        return Err(V2DaemonError::InvalidConfig(
+            "CaRenewCommit hit NotActiveIssuer; preserving both generations until confirmed"
+                .to_owned(),
+        ));
+    }
+    let current_issuer_still_admin = {
+        let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+        s.issuer_epochs()
+            .current_active()
+            .ok()
+            .flatten()
+            .is_some_and(|ie| ie.active_issuer_node == admin_node)
+    };
     if matches!(commit_ack.status, AckStatus::Invalid | AckStatus::Revoked)
         || (commit_ack.status == AckStatus::Rejected
-            && matches!(
+            && (matches!(
                 commit_ack.subcode,
-                AckSubcode::RequestClosed | AckSubcode::IdConflict | AckSubcode::ReplayMismatch
-            ))
+                AckSubcode::RequestClosed | AckSubcode::ReplayMismatch
+            ) || (commit_ack.subcode == AckSubcode::IdConflict && current_issuer_still_admin)))
     {
         rollback_pending_renewal_to_predecessor(
             pdir,
@@ -4749,11 +5094,16 @@ fn build_admin_ipc_handler(
                     let ca_der_arc = Arc::new(ca_der);
                     let ca_pem_arc = Arc::new(ca_pem);
                     let desc_arc = Arc::new(cfg.description);
+                    enum InviteChildOutcome {
+                        Joined(NodeName),
+                        AclReloadFailed { node: NodeName, error: String },
+                        Failed,
+                    }
                     let conn_sem = Arc::new(tokio::sync::Semaphore::new(8));
-                    let mut join_set: tokio::task::JoinSet<
-                        Result<NodeName, crate::v2::onboarding::OnboardingTransportError>,
-                    > = tokio::task::JoinSet::new();
+                    let mut join_set: tokio::task::JoinSet<InviteChildOutcome> =
+                        tokio::task::JoinSet::new();
                     let mut accepted = Vec::new();
+                    let mut acl_reload_failures: Vec<String> = Vec::new();
                     let deadline = tokio::time::Instant::now()
                         + Duration::from_secs(minutes.max(1).saturating_mul(60));
                     let mut client_disconnected = false;
@@ -4764,8 +5114,26 @@ fn build_admin_ipc_handler(
                                 break;
                             }
                             done = join_set.join_next(), if !join_set.is_empty() => {
-                                if let Some(Ok(Ok(name))) = done {
-                                    accepted.push(name.as_str().to_owned());
+                                match done {
+                                    Some(Ok(InviteChildOutcome::Joined(name))) => {
+                                        accepted.push(name.as_str().to_owned());
+                                    }
+                                    Some(Ok(InviteChildOutcome::AclReloadFailed { node, error })) => {
+                                        let msg = format!("{node}: {error}");
+                                        acl_reload_failures.push(msg);
+                                        let _ = sink
+                                            .send(&AdminIpcResponse::event(
+                                                "acl_reload_failed",
+                                                json!({
+                                                    "event": "acl_reload_failed",
+                                                    "node": node.as_str(),
+                                                    "error": error,
+                                                    "retryable": true,
+                                                }),
+                                            ))
+                                            .await;
+                                    }
+                                    _ => {}
                                 }
                             }
                             accept_res = tokio::time::timeout_at(deadline, listener.accept()) => {
@@ -4819,7 +5187,10 @@ fn build_admin_ipc_handler(
                                                         .unwrap_or_else(|e| e.into_inner())
                                                         .is_ready(store, &active, now_unix)
                                                 });
-                                            run_invite_issuer_tcp_with_hook(
+                                            let reload_err_slot: Arc<Mutex<Option<(NodeName, String)>>> =
+                                                Arc::new(Mutex::new(None));
+                                            let reload_err_hook = reload_err_slot.clone();
+                                            let res = run_invite_issuer_tcp_with_hook(
                                                 &mut sock,
                                                 st_c,
                                                 lim_c,
@@ -4832,50 +5203,115 @@ fn build_admin_ipc_handler(
                                                     now_unix: clk_c(),
                                                     readiness_check: Some(invite_readiness),
                                                 },
-                                                |_joined| async move {
+                                                |joined| {
+                                                    let joined_name = joined.clone();
+                                                    async move {
                                                     #[cfg(feature = "zenoh")]
                                                     if let Some(ref mgr) = mgr_c {
-                                                        if let Err(e) = sync_live_reload_if_needed(
-                                                            mgr,
-                                                            &pdir_c,
-                                                            &rt_c,
-                                                            &sw_c,
-                                                            &rd_c,
-                                                            &bp_c,
-                                                            &clk_c,
+                                                        if let Err(e) = run_live_reload_detached(
+                                                            mgr.clone(),
+                                                            pdir_c,
+                                                            rt_c,
+                                                            sw_c,
+                                                            rd_c,
+                                                            bp_c,
+                                                            clk_c,
                                                             false,
                                                         )
                                                         .await
                                                         {
+                                                            let msg = format!("ACL reload failed: {e}");
                                                             push_diagnostic_warning(
                                                                 &dw_c,
                                                                 format!("invite_acl_reload_failed: {e}"),
                                                             );
-                                                            return Err(format!("ACL reload failed: {e}"));
+                                                            *reload_err_hook
+                                                                .lock()
+                                                                .unwrap_or_else(|e| e.into_inner()) =
+                                                                Some((joined_name, msg.clone()));
+                                                            return Err(msg);
                                                         }
                                                     } else {
-                                                        let _ = (&pdir_c, &rt_c, &sw_c, &rd_c, &bp_c, &dw_c);
+                                                        let _ = (&pdir_c, &rt_c, &sw_c, &rd_c, &bp_c, &dw_c, joined_name);
                                                     }
                                                     #[cfg(not(feature = "zenoh"))]
-                                                    let _ = (&pdir_c, &rt_c, &sw_c, &rd_c, &bp_c, &dw_c);
+                                                    let _ = (&pdir_c, &rt_c, &sw_c, &rd_c, &bp_c, &dw_c, joined_name, &reload_err_hook);
                                                     Ok(())
+                                                    }
                                                 },
                                             )
-                                            .await
+                                            .await;
+                                            if let Some((node, error)) = reload_err_slot
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .take()
+                                            {
+                                                return InviteChildOutcome::AclReloadFailed { node, error };
+                                            }
+                                            match res {
+                                                Ok(name) => InviteChildOutcome::Joined(name),
+                                                Err(_) => InviteChildOutcome::Failed,
+                                            }
                                         });
                                     }
                                 }
                             }
                         }
                     }
+                    let drain_dur = if accepted.len() >= max_uses as usize {
+                        Duration::from_millis(500)
+                    } else {
+                        Duration::from_secs(2)
+                    };
+                    let drain_deadline = tokio::time::Instant::now() + drain_dur;
+                    while !join_set.is_empty() {
+                        match tokio::time::timeout_at(drain_deadline, join_set.join_next()).await {
+                            Ok(Some(Ok(InviteChildOutcome::Joined(name)))) => {
+                                accepted.push(name.as_str().to_owned());
+                            }
+                            Ok(Some(Ok(InviteChildOutcome::AclReloadFailed { node, error }))) => {
+                                acl_reload_failures.push(format!("{node}: {error}"));
+                                if !client_disconnected {
+                                    let _ = sink
+                                        .send(&AdminIpcResponse::event(
+                                            "acl_reload_failed",
+                                            json!({
+                                                "event": "acl_reload_failed",
+                                                "node": node.as_str(),
+                                                "error": error,
+                                                "retryable": true,
+                                            }),
+                                        ))
+                                        .await;
+                                }
+                            }
+                            Ok(Some(_)) => {}
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
                     join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
                     if !client_disconnected {
-                        let _ = sink
-                            .send(&AdminIpcResponse::ok(json!({
-                                "event": "completed",
-                                "joined": accepted,
-                            })))
-                            .await;
+                        if acl_reload_failures.is_empty() {
+                            let _ = sink
+                                .send(&AdminIpcResponse::ok(json!({
+                                    "event": "completed",
+                                    "joined": accepted,
+                                    "acl_reloaded": true,
+                                })))
+                                .await;
+                        } else {
+                            let _ = sink
+                                .send(&AdminIpcResponse::err(
+                                    "acl_reload_failed",
+                                    format!(
+                                        "enrollment confirmed but ACL reload failed for {} node(s): {}",
+                                        acl_reload_failures.len(),
+                                        acl_reload_failures.join("; ")
+                                    ),
+                                ))
+                                .await;
+                        }
                     }
                 }
             }

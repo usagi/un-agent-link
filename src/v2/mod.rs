@@ -63,16 +63,17 @@ pub use mcp_http::{
 pub use onboarding::{
     ApproveAdminParams, EnrolledNodeArtifacts, InviteIssuerParams, InviteJoinerParams,
     ONBOARDING_IO_TIMEOUT, OnboardingTransportError, SAS_CONFIRM_TIMEOUT, read_frame,
-    read_frame_after_wait, run_approve_admin_tcp, run_approve_waiter_tcp, run_invite_issuer_tcp,
-    run_invite_issuer_tcp_with_hook, run_invite_joiner_tcp, run_invite_joiner_tcp_with_artifacts,
-    run_invite_joiner_tcp_with_hook, write_frame,
+    read_frame_after_wait, run_approve_admin_tcp, run_approve_admin_tcp_with_hook,
+    run_approve_waiter_tcp, run_invite_issuer_tcp, run_invite_issuer_tcp_with_hook,
+    run_invite_joiner_tcp, run_invite_joiner_tcp_with_artifacts, run_invite_joiner_tcp_with_hook,
+    write_frame,
 };
 pub use outbox_worker::{
     OutboxDispatchStats, OutboxWorkerConfig, OutboxWorkerHandle, SwappableOutboundTransport,
     V2OutboundTransport, process_due_outbox_once, spawn_outbox_worker,
 };
 #[cfg(feature = "zenoh")]
-pub use reload::{LiveReloadError, execute_live_reload};
+pub use reload::{LiveReloadError, execute_live_reload, execute_live_reload_with_outbound};
 pub use reload::{load_reload_backoff, save_reload_backoff, should_auto_renew};
 #[cfg(feature = "zenoh")]
 pub use runtime::spawn_zenoh_workers;

@@ -137,6 +137,41 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<(), un_agent_link_zenoh::TransportError>>,
 {
+    execute_live_reload_with_outbound(
+        controller,
+        new_cfg,
+        now_unix,
+        now_ms,
+        drain_timeout,
+        backoff,
+        |_out| async move { commit_hook().await },
+    )
+    .await
+}
+
+/// Variant of `execute_live_reload` that supplies the replacement session's `OutboundClient`
+/// to `commit_hook` BEFORE closing the old TLS session during `DualSessionSwap` (§3.4).
+#[cfg(feature = "zenoh")]
+pub async fn execute_live_reload_with_outbound<F, Fut>(
+    controller: un_agent_link_zenoh::TransportController,
+    new_cfg: &un_agent_link_zenoh::TransportConfig,
+    now_unix: u64,
+    now_ms: u64,
+    drain_timeout: std::time::Duration,
+    backoff: &mut ReloadBackoffState,
+    commit_hook: F,
+) -> Result<
+    (
+        un_agent_link_zenoh::TransportController,
+        un_agent_link_zenoh::InboundReceivers,
+        un_agent_link_zenoh::DrainOutcome,
+    ),
+    Box<LiveReloadError>,
+>
+where
+    F: FnOnce(un_agent_link_zenoh::OutboundClient) -> Fut,
+    Fut: std::future::Future<Output = Result<(), un_agent_link_zenoh::TransportError>>,
+{
     use un_agent_link_zenoh::{PreparedReload, ReloadStrategy, reload_stop_then_rebind};
 
     match new_cfg.mode.reload_strategy() {
@@ -155,7 +190,8 @@ where
                     }
                 };
             let (swapped, drain_outcome, _drain_err) = prepared.swap_and_drain(drain_timeout).await;
-            if let Err(err) = commit_hook().await {
+            let new_outbound = swapped.replacement().outbound();
+            if let Err(err) = commit_hook(new_outbound).await {
                 // Record the swapped controller's actual active cert/ACL fingerprints,
                 // then restore pre-swap failure count and record this commit failure.
                 let prev_failures = backoff.consecutive_failures();
@@ -186,7 +222,8 @@ where
             .await
             {
                 Ok((ctrl, new_rx, outcome)) => {
-                    if let Err(err) = commit_hook().await {
+                    let new_outbound = ctrl.outbound();
+                    if let Err(err) = commit_hook(new_outbound).await {
                         // Preserve pre-swap consecutive_failures across commit_hook failure.
                         let mut restored = backoff.snapshot();
                         restored.consecutive_failures = prev_failures;

@@ -822,6 +822,7 @@ pub struct ApproveAdminParams<'a> {
     pub ca_key: &'a Ed25519Keypair,
     pub cluster_description: &'a str,
     pub now_unix: u64,
+    pub readiness_check: Option<crate::v2::runtime::IssuerReadinessCheck>,
 }
 
 /// Run the admin side of 3-stage committed X25519 + dual SAS approval over TCP (§7.2).
@@ -836,6 +837,25 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnOnce(String, NodeName) -> Fut,
     Fut: Future<Output = Option<String>>,
+{
+    run_approve_admin_tcp_with_hook(stream, store, p, confirm_sas, |_| async { Ok(()) }).await
+}
+
+/// Variant of `run_approve_admin_tcp` that invokes `before_ack` after enrollment is confirmed
+/// and BEFORE writing `EnrollCommitAck` (e.g., to reload live Zenoh ACL first).
+pub async fn run_approve_admin_tcp_with_hook<S, F, Fut, H, HFut>(
+    stream: &mut S,
+    store: Arc<Mutex<V2Store>>,
+    p: ApproveAdminParams<'_>,
+    confirm_sas: F,
+    before_ack: H,
+) -> Result<NodeName, OnboardingTransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(String, NodeName) -> Fut,
+    Fut: Future<Output = Option<String>>,
+    H: FnOnce(&NodeName) -> HFut,
+    HFut: Future<Output = Result<(), String>>,
 {
     let ca_pubkey_hash = pubkey_sha256(&p.ca_key.public_bytes());
     let (local_node, cluster_id) = {
@@ -893,7 +913,11 @@ where
                 )),
             },
             Ok(None) => {
-                if !s.can_issue() {
+                if !s.can_issue()
+                    || p.readiness_check
+                        .as_ref()
+                        .is_some_and(|check| !check(&s, p.now_unix))
+                {
                     Err((
                         OnboardingErrorCode::NotActiveIssuer,
                         "issuer unavailable".to_owned(),
@@ -1001,6 +1025,21 @@ where
         )
         .await;
         return Err(OnboardingTransportError::Store(err));
+    }
+    if let Err(msg) = before_ack(&joiner_node).await {
+        let _ = write_frame(
+            stream,
+            &OnboardingFrame::Error {
+                code: OnboardingErrorCode::Internal,
+                message: msg.clone(),
+            },
+            ONBOARDING_IO_TIMEOUT,
+        )
+        .await;
+        return Err(OnboardingTransportError::RemoteError {
+            code: OnboardingErrorCode::Internal,
+            message: msg,
+        });
     }
     write_frame(stream, &ack, ONBOARDING_IO_TIMEOUT).await?;
     Ok(joiner_node)

@@ -18,7 +18,8 @@ use crate::v2::mcp_dialects::{
 };
 use crate::v2::mcp_http::system_now_unix;
 use crate::v2::onboarding::{
-    InviteIssuerParams, InviteJoinerParams, run_invite_issuer_tcp, run_invite_joiner_tcp_with_hook,
+    InviteIssuerParams, InviteJoinerParams, OnboardingTransportError, run_invite_issuer_tcp,
+    run_invite_joiner_tcp_with_hook,
 };
 use crate::v2::tokens::TokenStore;
 use serde_json::{Value, json};
@@ -28,11 +29,46 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
-use un_agent_link_protocol::crypto::{Ed25519Keypair, X25519Secret, random_bytes};
+use un_agent_link_protocol::crypto::{Ed25519Keypair, X25519Secret, random_bytes, sha256};
 use un_agent_link_protocol::identity::{NodeName, pubkey_sha256, to_lower_hex};
-use un_agent_link_protocol::onboarding::{InviteAttemptLimiter, InviteMode, normalize_invite_code};
+use un_agent_link_protocol::onboarding::{
+    InviteAttemptLimiter, InviteMode, OnboardingErrorCode, normalize_invite_code,
+};
 use un_agent_link_protocol::state::RevocationScope;
 use zeroize::Zeroizing;
+
+fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
+    if !hex.is_ascii() || !hex.len().is_multiple_of(2) {
+        return Err("invalid hex length or non-ascii characters".to_owned());
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let bytes = hex.as_bytes();
+    for i in (0..bytes.len()).step_by(2) {
+        let s = std::str::from_utf8(&bytes[i..i + 2]).map_err(|_| "invalid hex utf8".to_owned())?;
+        out.push(u8::from_str_radix(s, 16).map_err(|_| "invalid hex digit".to_owned())?);
+    }
+    Ok(out)
+}
+
+fn write_private_json_atomic(path: &Path, val: &Value) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let payload = Zeroizing::new(serde_json::to_vec(val).map_err(|e| e.to_string())?);
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| e.to_string())?;
+    }
+    std::io::Write::write_all(&mut tmp, &payload).map_err(|e| e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    tmp.persist(path).map_err(|e| e.error.to_string())?;
+    Ok(())
+}
 
 fn print_ok(cmd: &str, data: Value, as_json: bool) {
     if as_json {
@@ -594,7 +630,16 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                             }
                         }
                     }
+                    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                    while !join_set.is_empty() {
+                        match tokio::time::timeout_at(drain_deadline, join_set.join_next()).await {
+                            Ok(Some(Ok(Ok(name)))) => accepted.push(name.as_str().to_owned()),
+                            Ok(Some(_)) => {}
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
                     join_set.abort_all();
+                    while join_set.join_next().await.is_some() {}
                     Ok::<Vec<String>, String>(accepted)
                 })
                 .map_err(|e| err("invite_failed", e))?;
@@ -662,6 +707,12 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                 .filter(|n| !n.is_empty())
                 .unwrap_or("profile");
             let pending_dir = parent.join(format!(".{target_name}.v2-join-pending"));
+            // Keep retry keys outside pending_dir so renaming staging -> pending_dir never destroys keys.
+            let pending_keys_path = parent.join(format!(".{target_name}.v2-join-keys.json"));
+            let norm_code =
+                normalize_invite_code(code).map_err(|e| err("invalid_code", e.to_string()))?;
+            let code_sha_hex = to_lower_hex(&sha256(norm_code.as_bytes()));
+            let ca_pin_hex_opt = ca_pin.as_ref().map(|h| to_lower_hex(h));
 
             let commit_dir_atomic = |src: &Path, dst: &Path| -> std::io::Result<()> {
                 if dst.exists() {
@@ -675,21 +726,88 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                 std::fs::rename(src, dst)
             };
 
-            // Resume a previously staged enrollment without re-contacting the issuer.
+            // Resume a previously staged enrollment without re-contacting the issuer,
+            // validating metadata, CA pin, invite hash, and full profile BEFORE moving into dir.
             if V2ProfileDir::new(&pending_dir).is_v2_dir() {
-                let staged_cfg = V2NodeConfig::load(&V2ProfileDir::new(&pending_dir).config_path())
-                    .map_err(|e| err("pending_join_corrupt", e.to_string()))?;
-                if staged_cfg.node_name != node.as_str() {
+                let meta_path = pending_dir.join("pending-join-meta.json");
+                let meta_raw = std::fs::read(&meta_path).map_err(|e| {
+                    err(
+                        "pending_join_corrupt",
+                        format!("missing pending join metadata: {e}"),
+                    )
+                })?;
+                let meta: Value = serde_json::from_slice(&meta_raw).map_err(|e| {
+                    err(
+                        "pending_join_corrupt",
+                        format!("corrupt pending join metadata: {e}"),
+                    )
+                })?;
+                if meta["version"].as_u64() != Some(1) {
+                    return Err(err(
+                        "pending_join_corrupt",
+                        "unsupported pending join metadata version".to_owned(),
+                    ));
+                }
+                if meta["state"].as_str() == Some("rejected") {
+                    return Err(err(
+                        "join_rejected",
+                        "staged join was explicitly rejected by issuer".to_owned(),
+                    ));
+                }
+                if meta["node_name"].as_str() != Some(node.as_str()) {
                     return Err(err(
                         "pending_join_mismatch",
                         format!(
-                            "pending join at '{}' belongs to node '{}', not '{}'",
-                            pending_dir.display(),
-                            staged_cfg.node_name,
+                            "pending join belongs to node '{}', not '{}'",
+                            meta["node_name"].as_str().unwrap_or("<unknown>"),
                             node.as_str()
                         ),
                     ));
                 }
+                if meta["invite_code_sha256"].as_str() != Some(code_sha_hex.as_str()) {
+                    return Err(err(
+                        "pending_join_mismatch",
+                        "pending join invite code does not match requested invite code".to_owned(),
+                    ));
+                }
+                if let Some(ref exp_pin) = ca_pin_hex_opt
+                    && meta["ca_pubkey_hash_hex"].as_str() != Some(exp_pin.as_str())
+                {
+                    return Err(err(
+                        "pending_join_mismatch",
+                        "pending join CA pin does not match --ca-pin".to_owned(),
+                    ));
+                }
+                {
+                    let (cfg_chk, id_chk, store_chk) =
+                        load_v2_identity_and_store(&pending_dir, now)
+                            .map_err(|e| err("pending_join_corrupt", e.to_string()))?;
+                    if id_chk.local_node != node || cfg_chk.node_name != node.as_str() {
+                        return Err(err(
+                            "pending_join_mismatch",
+                            "pending join identity does not match requested node name".to_owned(),
+                        ));
+                    }
+                    let actual_pin_hex = to_lower_hex(&pubkey_sha256(&id_chk.ca_pub));
+                    if let Some(ref exp_pin) = ca_pin_hex_opt
+                        && actual_pin_hex != *exp_pin
+                    {
+                        return Err(err(
+                            "pending_join_mismatch",
+                            "pending join CA key does not match --ca-pin".to_owned(),
+                        ));
+                    }
+                    if meta["cluster_id_hex"].as_str() != Some(id_chk.cluster_id.to_hex().as_str())
+                    {
+                        return Err(err(
+                            "pending_join_corrupt",
+                            "pending join cluster_id mismatch".to_owned(),
+                        ));
+                    }
+                    drop(store_chk);
+                    drop(id_chk);
+                }
+                let _ = std::fs::remove_file(&meta_path);
                 commit_dir_atomic(&pending_dir, &dir).map_err(|e| {
                     err(
                         "save_failed",
@@ -700,6 +818,7 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                         ),
                     )
                 })?;
+                let _ = std::fs::remove_file(&pending_keys_path);
                 let (cfg_done, id_done, store_done) = load_v2_identity_and_store(&dir, now)
                     .map_err(|e| err("load_failed", e.to_string()))?;
                 let out = json!({
@@ -717,15 +836,7 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                 return Ok(());
             }
 
-            // Persist joiner keys under pending_dir BEFORE connecting so retries keep identical keys.
-            std::fs::create_dir_all(&pending_dir).map_err(|e| err("save_failed", e.to_string()))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ =
-                    std::fs::set_permissions(&pending_dir, std::fs::Permissions::from_mode(0o700));
-            }
-            let pending_keys_path = pending_dir.join("pending-keys.json");
+            // Persist joiner keys beside pending_dir BEFORE connecting so retries keep identical keys.
             let (ed_key, x_key) = if pending_keys_path.exists() {
                 let raw = Zeroizing::new(
                     std::fs::read(&pending_keys_path)
@@ -733,6 +844,29 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                 );
                 let dto: Value = serde_json::from_slice(&raw)
                     .map_err(|e| err("pending_join_corrupt", e.to_string()))?;
+                if dto["node_name"].as_str() != Some(node.as_str()) {
+                    return Err(err(
+                        "pending_join_mismatch",
+                        "saved pending join keys belong to a different node name".to_owned(),
+                    ));
+                }
+                if let Some(saved_code_sha) = dto["invite_code_sha256"].as_str()
+                    && saved_code_sha != code_sha_hex
+                {
+                    return Err(err(
+                        "pending_join_mismatch",
+                        "saved pending join keys belong to a different invite code".to_owned(),
+                    ));
+                }
+                if let (Some(exp_pin), Some(saved_pin)) =
+                    (ca_pin_hex_opt.as_deref(), dto["ca_pin_hex"].as_str())
+                    && saved_pin != exp_pin
+                {
+                    return Err(err(
+                        "pending_join_mismatch",
+                        "saved pending join keys belong to a different --ca-pin".to_owned(),
+                    ));
+                }
                 let ed_hex = dto["ed25519_pkcs8_hex"]
                     .as_str()
                     .ok_or_else(|| err("pending_join_corrupt", "missing ed25519 key".to_owned()))?;
@@ -740,18 +874,10 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                     .as_str()
                     .ok_or_else(|| err("pending_join_corrupt", "missing x25519 key".to_owned()))?;
                 let ed_der = Zeroizing::new(
-                    (0..ed_hex.len())
-                        .step_by(2)
-                        .map(|i| u8::from_str_radix(&ed_hex[i..i + 2], 16))
-                        .collect::<Result<Vec<u8>, _>>()
-                        .map_err(|e| err("pending_join_corrupt", e.to_string()))?,
+                    decode_hex_bytes(ed_hex).map_err(|e| err("pending_join_corrupt", e))?,
                 );
                 let x_vec = Zeroizing::new(
-                    (0..x_hex.len())
-                        .step_by(2)
-                        .map(|i| u8::from_str_radix(&x_hex[i..i + 2], 16))
-                        .collect::<Result<Vec<u8>, _>>()
-                        .map_err(|e| err("pending_join_corrupt", e.to_string()))?,
+                    decode_hex_bytes(x_hex).map_err(|e| err("pending_join_corrupt", e))?,
                 );
                 let x_arr: [u8; 32] = x_vec.as_slice().try_into().map_err(|_| {
                     err("pending_join_corrupt", "invalid x25519 key len".to_owned())
@@ -766,30 +892,16 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                     X25519Secret::generate().map_err(|e| err("keygen_failed", e.to_string()))?;
                 let ed_der = Zeroizing::new(ed.to_pkcs8_der());
                 let x_bytes = x.to_bytes();
-                let payload = Zeroizing::new(
-                    serde_json::to_vec(&json!({
-                        "node_name": node.as_str(),
-                        "ed25519_pkcs8_hex": to_lower_hex(&ed_der),
-                        "x25519_secret_hex": to_lower_hex(&*x_bytes),
-                    }))
-                    .map_err(|e| err("save_failed", e.to_string()))?,
-                );
-                let mut tmp = tempfile::NamedTempFile::new_in(&pending_dir)
-                    .map_err(|e| err("save_failed", e.to_string()))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    tmp.as_file()
-                        .set_permissions(std::fs::Permissions::from_mode(0o600))
-                        .map_err(|e| err("save_failed", e.to_string()))?;
-                }
-                std::io::Write::write_all(&mut tmp, &payload)
-                    .map_err(|e| err("save_failed", e.to_string()))?;
-                tmp.as_file()
-                    .sync_all()
-                    .map_err(|e| err("save_failed", e.to_string()))?;
-                tmp.persist(&pending_keys_path)
-                    .map_err(|e| err("save_failed", e.error.to_string()))?;
+                let key_doc = json!({
+                    "version": 1,
+                    "node_name": node.as_str(),
+                    "invite_code_sha256": code_sha_hex,
+                    "ca_pin_hex": ca_pin_hex_opt,
+                    "ed25519_pkcs8_hex": to_lower_hex(&ed_der),
+                    "x25519_secret_hex": to_lower_hex(&*x_bytes),
+                });
+                write_private_json_atomic(&pending_keys_path, &key_doc)
+                    .map_err(|e| err("save_failed", e))?;
                 (ed, x)
             };
             let x_pub = x_key.public_bytes();
@@ -802,12 +914,20 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
             let keys_for_hook = pending_keys_path.clone();
             let opts_for_hook = opts.clone();
             let node_c = node.clone();
-            let code_c = code.clone();
+            let node_meta = node.clone();
+            let code_c = norm_code;
+            let code_sha_meta = code_sha_hex;
+            enum JoinAttemptError {
+                ExplicitRejection(String),
+                Uncertain(String),
+            }
             let rt = build_rt().map_err(|e| err("runtime_error", e))?;
             let summary_res = rt.block_on(async move {
-                let mut sock = TcpStream::connect(host).await.map_err(|e| e.to_string())?;
+                let mut sock = TcpStream::connect(host)
+                    .await
+                    .map_err(|e| JoinAttemptError::Uncertain(e.to_string()))?;
                 let mut saved_summary = None;
-                run_invite_joiner_tcp_with_hook(
+                let join_res = run_invite_joiner_tcp_with_hook(
                     &mut sock,
                     InviteJoinerParams {
                         invite_id: None,
@@ -829,23 +949,51 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                             opts_for_hook,
                         )
                         .map_err(|e| e.to_string())?;
-                        // Replace pending_dir (holding only pending-keys.json) atomically before EnrollCommit.
-                        let _ = std::fs::remove_file(&keys_for_hook);
-                        let _ = std::fs::remove_dir(&pending_for_hook);
+                        let meta_doc = json!({
+                            "version": 1,
+                            "node_name": node_meta.as_str(),
+                            "invite_code_sha256": code_sha_meta,
+                            "ca_pubkey_hash_hex": s.ca_pubkey_hash_hex,
+                            "cluster_id_hex": s.cluster_id_hex,
+                            "state": "commit_sent",
+                        });
+                        write_private_json_atomic(
+                            &staging_for_hook.join("pending-join-meta.json"),
+                            &meta_doc,
+                        )?;
+                        // Atomically rename completed profile into pending_dir BEFORE removing keys.
                         std::fs::rename(&staging_for_hook, &pending_for_hook)
                             .map_err(|e| e.to_string())?;
                         staged_ok_hook.store(true, std::sync::atomic::Ordering::Release);
+                        let _ = std::fs::remove_file(&keys_for_hook);
                         saved_summary = Some(s);
                         Ok(())
                     },
                 )
-                .await
-                .map_err(|e| e.to_string())?;
-                saved_summary.ok_or_else(|| "missing staged enrollment summary".to_owned())
+                .await;
+                if let Err(e) = join_res {
+                    return match e {
+                        OnboardingTransportError::RemoteError { code, message }
+                            if code != OnboardingErrorCode::Internal =>
+                        {
+                            Err(JoinAttemptError::ExplicitRejection(message))
+                        }
+                        other => Err(JoinAttemptError::Uncertain(other.to_string())),
+                    };
+                }
+                saved_summary.ok_or_else(|| {
+                    JoinAttemptError::Uncertain("missing staged enrollment summary".to_owned())
+                })
             });
             let mut summary = match summary_res {
                 Ok(s) => s,
-                Err(e) => {
+                Err(JoinAttemptError::ExplicitRejection(msg)) => {
+                    let _ = std::fs::remove_dir_all(&staging_tmp);
+                    let _ = std::fs::remove_dir_all(&pending_dir);
+                    let _ = std::fs::remove_file(&pending_keys_path);
+                    return Err(err("join_rejected", msg));
+                }
+                Err(JoinAttemptError::Uncertain(e)) => {
                     let _ = std::fs::remove_dir_all(&staging_tmp);
                     if staged_ok.load(std::sync::atomic::Ordering::Acquire) {
                         // Preserve pending_dir after EnrollCommit may have already succeeded on the issuer!
@@ -860,6 +1008,7 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                     return Err(err("join_failed", e));
                 }
             };
+            let _ = std::fs::remove_file(pending_dir.join("pending-join-meta.json"));
             if let Err(e) = commit_dir_atomic(&pending_dir, &dir) {
                 return Err(err(
                     "save_failed",
@@ -870,6 +1019,7 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                     ),
                 ));
             }
+            let _ = std::fs::remove_file(&pending_keys_path);
             summary.dir = dir.display().to_string();
             let val =
                 serde_json::to_value(summary).map_err(|e| err("encode_failed", e.to_string()))?;

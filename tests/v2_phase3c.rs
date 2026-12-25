@@ -1102,6 +1102,7 @@ async fn tcp_onboarding_invite_and_attempt_capped_sas_approve() {
             ca_key: &ca_kp2,
             cluster_description: "test cluster",
             now_unix: NOW,
+            readiness_check: None,
         },
         |admin_sas, _joiner| async move {
             let waiter_sas = sas_rx.await.unwrap();
