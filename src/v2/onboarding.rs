@@ -263,6 +263,7 @@ pub struct InviteIssuerParams<'a> {
     pub cluster_description: &'a str,
     pub now_unix: u64,
     pub readiness_check: Option<crate::v2::runtime::IssuerReadinessCheck>,
+    pub clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
 }
 
 /// Run the issuer side of RFC 9382 SPAKE2 invite onboarding over an async TCP stream (§7.1).
@@ -425,10 +426,11 @@ where
                 )),
             },
             Ok(None) => {
+                let issue_now = p.clock.as_ref().map_or(p.now_unix, |c| c());
                 if !s.can_issue()
                     || p.readiness_check
                         .as_ref()
-                        .is_some_and(|check| !check(&s, p.now_unix))
+                        .is_some_and(|check| !check(&s, issue_now))
                 {
                     Err((
                         OnboardingErrorCode::NotActiveIssuer,
@@ -444,7 +446,7 @@ where
                         &joiner_node,
                         &joiner_ed_pub,
                         joiner_enc_pub,
-                        p.now_unix,
+                        issue_now,
                     ) {
                         Ok((mut bundle, node_cert_der, issuance_event)) => {
                             // Compute final issuance count/hash after insertion so the joiner receives accurate state.
@@ -465,7 +467,7 @@ where
                                     issuance_event,
                                     &node_cert_der,
                                     &bundle_cbor,
-                                    p.now_unix,
+                                    issue_now,
                                 ) {
                                     Ok(()) => Ok((bundle, node_cert_der)),
                                     Err(e) => {
@@ -823,6 +825,7 @@ pub struct ApproveAdminParams<'a> {
     pub cluster_description: &'a str,
     pub now_unix: u64,
     pub readiness_check: Option<crate::v2::runtime::IssuerReadinessCheck>,
+    pub clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
 }
 
 /// Run the admin side of 3-stage committed X25519 + dual SAS approval over TCP (§7.2).
@@ -913,10 +916,11 @@ where
                 )),
             },
             Ok(None) => {
+                let issue_now = p.clock.as_ref().map_or(p.now_unix, |c| c());
                 if !s.can_issue()
                     || p.readiness_check
                         .as_ref()
-                        .is_some_and(|check| !check(&s, p.now_unix))
+                        .is_some_and(|check| !check(&s, issue_now))
                 {
                     Err((
                         OnboardingErrorCode::NotActiveIssuer,
@@ -932,7 +936,7 @@ where
                         &joiner_node,
                         &joiner_ed_pub,
                         joiner_enc_pub,
-                        p.now_unix,
+                        issue_now,
                     ) {
                         Ok((mut bundle, node_cert_der, issuance_event)) => {
                             let mut preview = s.issuances().clone();
@@ -952,7 +956,7 @@ where
                                     issuance_event,
                                     &node_cert_der,
                                     &bundle_cbor,
-                                    p.now_unix,
+                                    issue_now,
                                 ) {
                                     Ok(()) => Ok((bundle, node_cert_der)),
                                     Err(e) => {

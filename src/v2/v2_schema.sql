@@ -1,4 +1,4 @@
--- Protocol v2 isolated SQLite schema (`application_id = 0x55414c32`, `user_version = 2`).
+-- Protocol v2 isolated SQLite schema (`application_id = 0x55414c32`, `user_version = 3`).
 -- Kept completely separate from Protocol v1 so v1 binaries refuse to open v2 databases.
 
 CREATE TABLE daemon_meta (
@@ -22,7 +22,8 @@ CREATE TABLE daemon_meta (
     recovery_reason TEXT,
     recovery_sync_verified INTEGER NOT NULL DEFAULT 0 CHECK(recovery_sync_verified IN (0, 1)),
     restored_sync_verified INTEGER NOT NULL DEFAULT 0 CHECK(restored_sync_verified IN (0, 1)),
-    reload_backoff_json TEXT
+    reload_backoff_json TEXT,
+    recovery_audit_json TEXT
 ) STRICT;
 
 CREATE TABLE revocations (

@@ -1508,6 +1508,7 @@ async fn zero_manual_seeding_invite_join_sync_and_ask_reply_over_zenoh_mtls() {
                 cluster_description: "test cluster",
                 now_unix: now,
                 readiness_check: None,
+                clock: None,
             },
         )
         .await
@@ -5721,6 +5722,7 @@ async fn approve_pre_ack_hook_blocks_ack_and_dual_session_commit_runs_before_clo
             cluster_description: "test",
             now_unix: now,
             readiness_check: Some(Arc::new(|_, _| false)),
+            clock: None,
         },
         |admin_sas, _| async move {
             let _ = sas_rx1.await.unwrap();
@@ -5775,6 +5777,7 @@ async fn approve_pre_ack_hook_blocks_ack_and_dual_session_commit_runs_before_clo
             cluster_description: "test",
             now_unix: now,
             readiness_check: None,
+            clock: None,
         },
         |admin_sas, _| async move {
             let _ = sas_rx2.await.unwrap();
@@ -7561,4 +7564,224 @@ async fn commit_pending_save_failure_aborts_before_sending_commit() {
 
     beta_d.shutdown().await;
     alpha_d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn evidence_is_store_instance_bound_across_reopen() {
+    let now = now_unix();
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let beta_dir = dir.path().join("beta");
+    let mut init_opts = V2InitOptions::with_node(node("alpha"));
+    init_opts.mcp_http_enabled = false;
+    init_opts.mcp_http_port = 0;
+    init_opts.multicast = false;
+    let _ = init_v2_cluster(&alpha_dir, init_opts, now).unwrap();
+    enroll_peer_under_admin_ca(
+        &alpha_dir,
+        &beta_dir,
+        "beta",
+        DaemonTrustState::RestoredHold,
+        free_port(),
+        vec![],
+        vec![],
+        now,
+    );
+
+    // Same (cluster_id, local_node) reopened in a second V2Store instance MUST reject evidence.
+    let (_, a_id, a_s) = load_v2_identity_and_store(&alpha_dir, now).unwrap();
+    let a_rt = un_agent_link::v2::V2DaemonRuntime::new(
+        a_s,
+        a_id,
+        un_agent_link::v2::ArtifactJournalConfig::new(alpha_dir.join("art")),
+    );
+    let (_, b_id, b_s1) = load_v2_identity_and_store(&beta_dir, now).unwrap();
+    let b_rt = un_agent_link::v2::V2DaemonRuntime::new(
+        b_s1,
+        b_id,
+        un_agent_link::v2::ArtifactJournalConfig::new(beta_dir.join("art")),
+    );
+    let mut ev = None;
+    let mut rcur = None;
+    let mut icur = None;
+    for _ in 0..4 {
+        let req_env = b_rt
+            .build_state_sync_request(&node("alpha"), rcur, icur, now)
+            .unwrap();
+        let (rh, ih) = {
+            let g = b_rt.store.lock().unwrap();
+            (g.revocations().set_hash(), g.issuances().set_hash())
+        };
+        let req_payload = un_agent_link_protocol::payloads::StateSyncReqV2 {
+            rev_after_digest: rcur,
+            rev_max_entries: 64,
+            requester_rev_set_hash: rh,
+            iss_after_digest: icur,
+            iss_max_entries: 32,
+            requester_iss_set_hash: ih,
+        };
+        let reply = match a_rt.handle_inbound_query(
+            un_agent_link_protocol::Purpose::StateSync,
+            &req_env.encoded,
+            now,
+        ) {
+            un_agent_link::v2::InboundAction::ReplyBytes(b) => b,
+            un_agent_link::v2::InboundAction::SilentDrop => panic!("expected reply"),
+        };
+        let step = b_rt
+            .apply_state_sync_reply(
+                &reply,
+                &node("alpha"),
+                &req_payload,
+                req_env.envelope.nonce,
+                now,
+            )
+            .unwrap();
+        if let Some(e) = step.verified_sync {
+            ev = Some(e);
+            break;
+        }
+        rcur = if step.rev_has_more {
+            step.next_rev_cursor
+        } else {
+            None
+        };
+        icur = if step.iss_has_more {
+            step.next_iss_cursor
+        } else {
+            None
+        };
+    }
+    let ev = ev.expect("verified evidence for beta");
+    drop(b_rt);
+    let (_, _, mut b_s2) = load_v2_identity_and_store(&beta_dir, now).unwrap();
+    assert!(matches!(
+        b_s2.complete_restored_sync_verified(&ev),
+        Err(un_agent_link::v2::V2StoreError::TrustStateViolation(_))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_invite_clock_and_startup_x25519_mirror_reconciliation() {
+    use std::sync::Mutex;
+    use tokio::net::TcpListener as TokioTcpListener;
+    use un_agent_link::v2::{
+        InviteIssuerParams, InviteJoinerParams, OnboardingTransportError, run_invite_issuer_tcp,
+        run_invite_joiner_tcp,
+    };
+    use un_agent_link_protocol::onboarding::{
+        InviteAttemptLimiter, InviteMode, OnboardingErrorCode,
+    };
+
+    let now = now_unix();
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let mut init_opts = V2InitOptions::with_node(node("alpha"));
+    init_opts.mcp_http_enabled = false;
+    init_opts.mcp_http_port = 0;
+    init_opts.multicast = false;
+    let _ = init_v2_cluster(&alpha_dir, init_opts, now).unwrap();
+
+    // (1) Stale previous_x25519 in legacy v2-x25519.json MUST be purged on startup when authoritative bundle has none.
+    let pdir = V2ProfileDir::new(&alpha_dir);
+    let (_, a_id, _) = load_v2_identity_and_store(&alpha_dir, now).unwrap();
+    fs::write(
+        pdir.active_identity_path(),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "leaf_cert_der_hex": un_agent_link_protocol::identity::to_lower_hex(&a_id.leaf_cert_der),
+            "ed25519_pkcs8_hex": un_agent_link_protocol::identity::to_lower_hex(&a_id.ed25519_key.to_pkcs8_der()),
+            "active_x25519_hex": un_agent_link_protocol::identity::to_lower_hex(&*a_id.active_x25519.to_bytes()),
+            "previous_x25519_hex": null,
+            "previous_x25519_until": null,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let stale_prev = X25519Secret::generate().unwrap();
+    fs::write(
+        pdir.x25519_path(),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "active_hex": un_agent_link_protocol::identity::to_lower_hex(&*a_id.active_x25519.to_bytes()),
+            "previous_hex": un_agent_link_protocol::identity::to_lower_hex(&*stale_prev.to_bytes()),
+            "previous_until": now + 3_600,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let _ = load_v2_identity_and_store(&alpha_dir, now).unwrap();
+    let mirror: Value = serde_json::from_slice(&fs::read(pdir.x25519_path()).unwrap()).unwrap();
+    assert!(
+        mirror["previous_hex"].is_null(),
+        "startup must purge stale previous_hex from legacy x25519 mirror: {mirror}"
+    );
+
+    // (2) InviteIssuerParams::clock is evaluated at actual issuance time inside store lock.
+    let (_, a_id, mut a_s) = load_v2_identity_and_store(&alpha_dir, now).unwrap();
+    let ca_key = a_id.ca_key.unwrap();
+    let ca_der = a_id.ca_cert_der;
+    let ca_pem = fs::read(pdir.ca_cert_path()).unwrap();
+    let ca_pin = pubkey_sha256(&ca_key.public_bytes());
+    let invite_id = [0x88u8; 16];
+    a_s.create_invite(invite_id, "123456", now + 600, 1, now)
+        .unwrap();
+    let shared_s = Arc::new(Mutex::new(a_s));
+    let limiter = Arc::new(Mutex::new(InviteAttemptLimiter::new(invite_id, 5)));
+    let lst = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = lst.local_addr().unwrap();
+    let clock_val = Arc::new(std::sync::atomic::AtomicU64::new(now));
+    let clock_srv = clock_val.clone();
+    let srv = tokio::spawn(async move {
+        let (mut sock, _) = lst.accept().await.unwrap();
+        let clk_fn: Arc<dyn Fn() -> u64 + Send + Sync> =
+            Arc::new(move || clock_srv.load(std::sync::atomic::Ordering::Relaxed));
+        run_invite_issuer_tcp(
+            &mut sock,
+            shared_s,
+            limiter,
+            InviteIssuerParams {
+                invite_id,
+                ca_cert_der: &ca_der,
+                ca_pem: &ca_pem,
+                ca_key: &ca_key,
+                cluster_description: "test",
+                now_unix: now,
+                readiness_check: Some(Arc::new(move |_, issue_now| issue_now <= now + 10)),
+                clock: Some(clk_fn),
+            },
+        )
+        .await
+    });
+    // Advance clock past readiness window before joiner completes confirmation.
+    clock_val.store(now + 100, std::sync::atomic::Ordering::Relaxed);
+    let mut cli = TcpStream::connect(addr).await.unwrap();
+    let j_ed = Ed25519Keypair::generate().unwrap();
+    let j_x = X25519Secret::generate().unwrap();
+    let res = run_invite_joiner_tcp(
+        &mut cli,
+        InviteJoinerParams {
+            invite_id: Some(invite_id),
+            mode: InviteMode::SingleUse {
+                ca_pubkey_hash: Some(ca_pin),
+            },
+            code: "123456",
+            joiner_node: node("late-joiner"),
+            joiner_ed_key: &j_ed,
+            joiner_enc_x25519_pub: j_x.public_bytes(),
+            now_unix: now,
+        },
+    )
+    .await;
+    assert!(
+        matches!(
+            res,
+            Err(OnboardingTransportError::RemoteError {
+                code: OnboardingErrorCode::NotActiveIssuer,
+                ..
+            })
+        ),
+        "live clock past readiness window must block issuance: {res:?}"
+    );
+    assert!(srv.await.unwrap().is_err());
 }

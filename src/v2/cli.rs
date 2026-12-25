@@ -626,9 +626,58 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                                         let der_c = ca_der_arc.clone();
                                         let pem_c = ca_pem_arc.clone();
                                         let desc_c = desc_arc.clone();
+                                        let local_node_chk = id.local_node.clone();
+                                        let known_peers_chk = pdir.known_peers_path();
+                                        let session_started_at = now;
                                         join_set.spawn(async move {
                                             let _permit = permit;
                                             let key = Ed25519Keypair::from_seed(ca_seed);
+                                            let offline_readiness: crate::v2::IssuerReadinessCheck =
+                                                Arc::new(move |s, _| {
+                                                    if !s.can_issue() {
+                                                        return false;
+                                                    }
+                                                    let mut revoked = std::collections::BTreeSet::new();
+                                                    let mut rcur = None;
+                                                    while let Ok((page, more)) =
+                                                        s.revocations().page_after(rcur, 64)
+                                                    {
+                                                        for e in page {
+                                                            rcur = e.entry_digest().ok();
+                                                            if e.scope == un_agent_link_protocol::state::RevocationScope::Node {
+                                                                revoked.insert(e.target_node);
+                                                            }
+                                                        }
+                                                        if !more {
+                                                            break;
+                                                        }
+                                                    }
+                                                    let mut cur = None;
+                                                    while let Ok((page, more)) =
+                                                        s.issuances().page_after(cur, 64)
+                                                    {
+                                                        for ev in page {
+                                                            cur = ev.entry_digest().ok();
+                                                            if ev.node_name != local_node_chk
+                                                                && !revoked.contains(&ev.node_name)
+                                                                && ev.issued_at < session_started_at
+                                                            {
+                                                                return false;
+                                                            }
+                                                        }
+                                                        if !more {
+                                                            break;
+                                                        }
+                                                    }
+                                                    for n in load_known_peers(&known_peers_chk) {
+                                                        if n != local_node_chk
+                                                            && !revoked.contains(&n)
+                                                        {
+                                                            return false;
+                                                        }
+                                                    }
+                                                    true
+                                                });
                                             run_invite_issuer_tcp(
                                                 &mut sock,
                                                 st_c,
@@ -640,9 +689,8 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                                                     ca_key: &key,
                                                     cluster_description: &desc_c,
                                                     now_unix: system_now_unix(),
-                                                    readiness_check: Some(Arc::new(|s, _| {
-                                                        s.can_issue()
-                                                    })),
+                                                    readiness_check: Some(offline_readiness),
+                                                    clock: Some(Arc::new(system_now_unix)),
                                                 },
                                             )
                                             .await

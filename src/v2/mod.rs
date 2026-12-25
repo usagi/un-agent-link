@@ -95,9 +95,9 @@ pub use store::{
     MAX_OPEN_CONSULTATIONS_PER_SENDER, MAX_OUTBOX_LIFETIME_SECS, MAX_PENDING_OUTBOX_BYTES,
     MAX_PENDING_OUTBOX_ROWS, MAX_PERSISTENT_REPLAY_PER_SENDER, NodeRenewalRecord, NodeRenewalStage,
     OutboxItem, OutboxKind, OutboxState, PeerSyncRecord, PendingRenewalRevocation,
-    PersistedReplayOutcome, ProgressApplyOutcome, ProgressRecord, PruneReport, RecoveryCompletion,
-    ReplayCheckResult, RetryOutcome, V2_APPLICATION_ID, V2_SCHEMA_VERSION, V2Store, V2StoreError,
-    VerifiedSyncEvidence,
+    PersistedReplayOutcome, ProgressApplyOutcome, ProgressRecord, PruneReport, RecoveryAuditRecord,
+    RecoveryCompletion, ReplayCheckResult, RetryOutcome, V2_APPLICATION_ID, V2_SCHEMA_VERSION,
+    V2Store, V2StoreError, VerifiedSyncEvidence,
 };
 pub use tokens::{
     AuthenticatedToken, RotationPhase, RotationRecord, TOKEN_STORE_VERSION, TokenError,

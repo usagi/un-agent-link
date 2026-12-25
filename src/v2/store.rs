@@ -33,7 +33,7 @@ use un_agent_link_protocol::{
 };
 
 pub const V2_APPLICATION_ID: i64 = 0x55414c32; // "UAL2"
-pub const V2_SCHEMA_VERSION: i64 = 2;
+pub const V2_SCHEMA_VERSION: i64 = 3;
 const V2_SCHEMA_SQL: &str = include_str!("v2_schema.sql");
 const PEER_SYNC_TABLE_NAME: &str = "peer_sync_state";
 const PEER_SYNC_TABLE_SQL: &str = "CREATE TABLE peer_sync_state (
@@ -330,11 +330,93 @@ fn check_integrity(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn migrate_v1_to_v2(
+fn derive_v2_ref_from_v3(v3_ref: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
+    let mut v2_ref = v3_ref.clone();
+    let Some(dm_sql) = v2_ref.get_mut("daemon_meta") else {
+        return Err(V2StoreError::Corrupt(
+            "reference schema missing daemon_meta",
+        ));
+    };
+    const AUDIT_COL_LINE: &str = "    reload_backoff_json TEXT,\n    recovery_audit_json TEXT\n";
+    if !dm_sql.contains(AUDIT_COL_LINE) {
+        return Err(V2StoreError::Corrupt(
+            "reference schema missing recovery_audit_json",
+        ));
+    }
+    *dm_sql = dm_sql.replace(AUDIT_COL_LINE, "    reload_backoff_json TEXT\n");
+    Ok(v2_ref)
+}
+
+fn migrate_v2_to_v3(
     db: &Connection,
-    v2_ref: &BTreeMap<String, String>,
+    v3_ref: &BTreeMap<String, String>,
     actual: &BTreeMap<String, String>,
 ) -> Result<()> {
+    let v2_ref = derive_v2_ref_from_v3(v3_ref)?;
+    if actual != &v2_ref {
+        return Err(V2StoreError::Incompatible("v2 schema structure mismatch"));
+    }
+    let Some(canonical_dm) = v3_ref.get("daemon_meta") else {
+        return Err(V2StoreError::Corrupt(
+            "reference schema missing daemon_meta",
+        ));
+    };
+    db.execute_batch("SAVEPOINT v2_to_v3;")?;
+    let res: Result<()> = (|| {
+        db.execute_batch(
+            "CREATE TEMP TABLE daemon_meta_mig_backup AS SELECT
+                singleton, cluster_id, local_node, initialized, trust_state,
+                standby_until_promoted, snapshot_generation, floor_generation,
+                revocation_floor, issuance_floor, revocation_set_hash, issuance_set_hash,
+                applied_cert_epoch, recovery_expected_rev_hash, recovery_expected_iss_hash,
+                recovery_required_rev_digests_json, recovery_required_iss_digests_json,
+                recovery_reason, recovery_sync_verified, restored_sync_verified,
+                reload_backoff_json
+             FROM daemon_meta;
+             DROP TABLE daemon_meta;",
+        )?;
+        db.execute_batch(canonical_dm)?;
+        db.execute_batch(
+            "INSERT INTO daemon_meta (
+                singleton, cluster_id, local_node, initialized, trust_state,
+                standby_until_promoted, snapshot_generation, floor_generation,
+                revocation_floor, issuance_floor, revocation_set_hash, issuance_set_hash,
+                applied_cert_epoch, recovery_expected_rev_hash, recovery_expected_iss_hash,
+                recovery_required_rev_digests_json, recovery_required_iss_digests_json,
+                recovery_reason, recovery_sync_verified, restored_sync_verified,
+                reload_backoff_json, recovery_audit_json
+            ) SELECT
+                singleton, cluster_id, local_node, initialized, trust_state,
+                standby_until_promoted, snapshot_generation, floor_generation,
+                revocation_floor, issuance_floor, revocation_set_hash, issuance_set_hash,
+                applied_cert_epoch, recovery_expected_rev_hash, recovery_expected_iss_hash,
+                recovery_required_rev_digests_json, recovery_required_iss_digests_json,
+                recovery_reason, recovery_sync_verified, restored_sync_verified,
+                reload_backoff_json, NULL
+              FROM temp.daemon_meta_mig_backup;
+             DROP TABLE temp.daemon_meta_mig_backup;",
+        )?;
+        db.pragma_update(None, "user_version", V2_SCHEMA_VERSION)?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            db.execute_batch("RELEASE SAVEPOINT v2_to_v3;")?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = db.execute_batch("ROLLBACK TO SAVEPOINT v2_to_v3; RELEASE SAVEPOINT v2_to_v3;");
+            Err(e)
+        }
+    }
+}
+
+fn migrate_v1_to_v3(
+    db: &Connection,
+    v3_ref: &BTreeMap<String, String>,
+    actual: &BTreeMap<String, String>,
+) -> Result<()> {
+    let v2_ref = derive_v2_ref_from_v3(v3_ref)?;
     let mut v1_with_iss = v2_ref.clone();
     v1_with_iss.remove(PEER_SYNC_TABLE_NAME);
 
@@ -358,14 +440,14 @@ fn migrate_v1_to_v2(
         return Err(V2StoreError::Incompatible("v1 schema structure mismatch"));
     }
 
-    db.execute_batch("SAVEPOINT v1_to_v2;")?;
+    let Some(canonical_dm) = v3_ref.get("daemon_meta") else {
+        return Err(V2StoreError::Corrupt(
+            "reference schema missing daemon_meta",
+        ));
+    };
+    db.execute_batch("SAVEPOINT v1_to_v3;")?;
     let res: Result<()> = (|| {
         if is_legacy_v1 {
-            let Some(canonical_dm) = v2_ref.get("daemon_meta") else {
-                return Err(V2StoreError::Corrupt(
-                    "reference schema missing daemon_meta",
-                ));
-            };
             db.execute_batch(
                 "CREATE TEMP TABLE daemon_meta_mig_backup AS SELECT
                     singleton, cluster_id, local_node, initialized, trust_state,
@@ -387,7 +469,7 @@ fn migrate_v1_to_v2(
                     applied_cert_epoch, recovery_expected_rev_hash, recovery_expected_iss_hash,
                     recovery_required_rev_digests_json, recovery_required_iss_digests_json,
                     recovery_reason, recovery_sync_verified, restored_sync_verified,
-                    reload_backoff_json
+                    reload_backoff_json, recovery_audit_json
                 ) SELECT
                     singleton, cluster_id, local_node, initialized, trust_state,
                     standby_until_promoted, snapshot_generation, floor_generation,
@@ -395,7 +477,41 @@ fn migrate_v1_to_v2(
                     applied_cert_epoch, recovery_expected_rev_hash, recovery_expected_iss_hash,
                     recovery_required_rev_digests_json, NULL,
                     recovery_reason, recovery_sync_verified, restored_sync_verified,
+                    reload_backoff_json, NULL
+                  FROM temp.daemon_meta_mig_backup;
+                 DROP TABLE temp.daemon_meta_mig_backup;",
+            )?;
+        } else {
+            db.execute_batch(
+                "CREATE TEMP TABLE daemon_meta_mig_backup AS SELECT
+                    singleton, cluster_id, local_node, initialized, trust_state,
+                    standby_until_promoted, snapshot_generation, floor_generation,
+                    revocation_floor, issuance_floor, revocation_set_hash, issuance_set_hash,
+                    applied_cert_epoch, recovery_expected_rev_hash, recovery_expected_iss_hash,
+                    recovery_required_rev_digests_json, recovery_required_iss_digests_json,
+                    recovery_reason, recovery_sync_verified, restored_sync_verified,
                     reload_backoff_json
+                 FROM daemon_meta;
+                 DROP TABLE daemon_meta;",
+            )?;
+            db.execute_batch(canonical_dm)?;
+            db.execute_batch(
+                "INSERT INTO daemon_meta (
+                    singleton, cluster_id, local_node, initialized, trust_state,
+                    standby_until_promoted, snapshot_generation, floor_generation,
+                    revocation_floor, issuance_floor, revocation_set_hash, issuance_set_hash,
+                    applied_cert_epoch, recovery_expected_rev_hash, recovery_expected_iss_hash,
+                    recovery_required_rev_digests_json, recovery_required_iss_digests_json,
+                    recovery_reason, recovery_sync_verified, restored_sync_verified,
+                    reload_backoff_json, recovery_audit_json
+                ) SELECT
+                    singleton, cluster_id, local_node, initialized, trust_state,
+                    standby_until_promoted, snapshot_generation, floor_generation,
+                    revocation_floor, issuance_floor, revocation_set_hash, issuance_set_hash,
+                    applied_cert_epoch, recovery_expected_rev_hash, recovery_expected_iss_hash,
+                    recovery_required_rev_digests_json, recovery_required_iss_digests_json,
+                    recovery_reason, recovery_sync_verified, restored_sync_verified,
+                    reload_backoff_json, NULL
                   FROM temp.daemon_meta_mig_backup;
                  DROP TABLE temp.daemon_meta_mig_backup;",
             )?;
@@ -406,11 +522,11 @@ fn migrate_v1_to_v2(
     })();
     match res {
         Ok(()) => {
-            db.execute_batch("RELEASE SAVEPOINT v1_to_v2;")?;
+            db.execute_batch("RELEASE SAVEPOINT v1_to_v3;")?;
             Ok(())
         }
         Err(e) => {
-            let _ = db.execute_batch("ROLLBACK TO SAVEPOINT v1_to_v2; RELEASE SAVEPOINT v1_to_v2;");
+            let _ = db.execute_batch("ROLLBACK TO SAVEPOINT v1_to_v3; RELEASE SAVEPOINT v1_to_v3;");
             Err(e)
         }
     }
@@ -441,14 +557,26 @@ fn inspect_or_init_schema(db: &Connection) -> Result<bool> {
 
     let reference = Connection::open_in_memory()?;
     reference.execute_batch(V2_SCHEMA_SQL)?;
-    let v2_ref = schema_objects(&reference)?;
+    let v3_ref = schema_objects(&reference)?;
 
     if user_ver == 1 {
-        migrate_v1_to_v2(db, &v2_ref, &actual)?;
+        migrate_v1_to_v3(db, &v3_ref, &actual)?;
         let migrated = schema_objects(db)?;
-        if migrated != v2_ref {
+        if migrated != v3_ref {
             return Err(V2StoreError::Incompatible(
                 "v2 schema structure mismatch after v1 migration",
+            ));
+        }
+        check_integrity(db)?;
+        return Ok(false);
+    }
+
+    if user_ver == 2 {
+        migrate_v2_to_v3(db, &v3_ref, &actual)?;
+        let migrated = schema_objects(db)?;
+        if migrated != v3_ref {
+            return Err(V2StoreError::Incompatible(
+                "v2 schema structure mismatch after v2 migration",
             ));
         }
         check_integrity(db)?;
@@ -461,20 +589,34 @@ fn inspect_or_init_schema(db: &Connection) -> Result<bool> {
         ));
     }
 
-    if actual != v2_ref {
+    if actual != v3_ref {
         return Err(V2StoreError::Incompatible("v2 schema structure mismatch"));
     }
     check_integrity(db)?;
     Ok(false)
 }
 
+/// Persistent audit record for floorless or single-peer override recovery completions.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct RecoveryAuditRecord {
+    pub mode: String,
+    pub completed_at: u64,
+    pub peer: Option<String>,
+    pub warning: String,
+    pub acknowledged: bool,
+}
+
 /// Verified `StateSync` cycle completion evidence required for trust-state transitions.
-/// Fields are private so only verified runtime sync handlers can construct instances.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Bound to a specific opened `V2Store` instance, trust generation, and local G-Set hashes.
+/// Intentionally non-`Clone` and single-use to prevent cross-store replay.
+#[derive(Debug, PartialEq, Eq)]
 pub struct VerifiedSyncEvidence {
+    target_store_instance_id: [u8; 16],
     target_cluster_id: ClusterId,
     target_local_node: NodeName,
     trust_generation: u64,
+    local_rev_set_hash: [u8; 32],
+    local_iss_set_hash: [u8; 32],
     peer: NodeName,
     cycle_id: u64,
     last_req_nonce: [u8; 16],
@@ -489,9 +631,12 @@ pub struct VerifiedSyncEvidence {
 impl VerifiedSyncEvidence {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
+        target_store_instance_id: [u8; 16],
         target_cluster_id: ClusterId,
         target_local_node: NodeName,
         trust_generation: u64,
+        local_rev_set_hash: [u8; 32],
+        local_iss_set_hash: [u8; 32],
         peer: NodeName,
         cycle_id: u64,
         last_req_nonce: [u8; 16],
@@ -503,9 +648,12 @@ impl VerifiedSyncEvidence {
         has_cert_epoch: bool,
     ) -> Self {
         Self {
+            target_store_instance_id,
             target_cluster_id,
             target_local_node,
             trust_generation,
+            local_rev_set_hash,
+            local_iss_set_hash,
             peer,
             cycle_id,
             last_req_nonce,
@@ -903,9 +1051,10 @@ pub struct V2Store {
     recovery_reason: Option<String>,
     recovery_sync_verified: bool,
     restored_sync_verified: bool,
+    store_instance_id: [u8; 16],
     trust_generation: u64,
     consumed_sync_evidence: BTreeSet<(NodeName, u64, [u8; 16])>,
-    floorless_recovery_completed: bool,
+    recovery_audit: Option<RecoveryAuditRecord>,
     revocations: RevocationSet,
     issuances: IssuanceSet,
     issuer_epochs: IssuerEpochStore,
@@ -987,6 +1136,7 @@ impl V2Store {
             mut recovery_reason,
             mut recovery_sync_verified,
             mut restored_sync_verified,
+            recovery_audit,
         ) = if db_was_empty {
             let standby = initial_trust_state == DaemonTrustState::RestoredHold;
             tx.execute(
@@ -997,8 +1147,9 @@ impl V2Store {
                     issuance_set_hash, applied_cert_epoch,
                     recovery_expected_rev_hash, recovery_expected_iss_hash,
                     recovery_required_rev_digests_json, recovery_required_iss_digests_json,
-                    recovery_reason, recovery_sync_verified, restored_sync_verified
-                ) VALUES (1, ?1, ?2, 0, ?3, ?4, 1, 0, 0, 0, ?5, ?6, 0, NULL, NULL, NULL, NULL, NULL, 0, 0)",
+                    recovery_reason, recovery_sync_verified, restored_sync_verified,
+                    recovery_audit_json
+                ) VALUES (1, ?1, ?2, 0, ?3, ?4, 1, 0, 0, 0, ?5, ?6, 0, NULL, NULL, NULL, NULL, NULL, 0, 0, NULL)",
                 params![
                     cluster_id.0.as_slice(),
                     local_node.as_str(),
@@ -1026,6 +1177,7 @@ impl V2Store {
                 None,
                 false,
                 false,
+                None,
             )
         } else {
             let row = tx
@@ -1036,7 +1188,8 @@ impl V2Store {
                             issuance_set_hash, applied_cert_epoch,
                             recovery_expected_rev_hash, recovery_expected_iss_hash,
                             recovery_required_rev_digests_json, recovery_required_iss_digests_json,
-                            recovery_reason, recovery_sync_verified, restored_sync_verified
+                            recovery_reason, recovery_sync_verified, restored_sync_verified,
+                            recovery_audit_json
                      FROM daemon_meta WHERE singleton = 1",
                     [],
                     |r| {
@@ -1060,6 +1213,7 @@ impl V2Store {
                             r.get::<_, Option<String>>(16)?,
                             r.get::<_, i64>(17)?,
                             r.get::<_, i64>(18)?,
+                            r.get::<_, Option<String>>(19)?,
                         ))
                     },
                 )
@@ -1076,6 +1230,14 @@ impl V2Store {
                     "daemon_meta local_node mismatch",
                 ));
             }
+            let audit: Option<RecoveryAuditRecord> = row
+                .19
+                .as_deref()
+                .map(|s| {
+                    serde_json::from_str(s)
+                        .map_err(|_| V2StoreError::Corrupt("bad daemon_meta recovery_audit_json"))
+                })
+                .transpose()?;
             let next_gen = u64::try_from(row.5)
                 .map_err(|_| V2StoreError::Corrupt("negative snapshot_generation"))?
                 .checked_add(1)
@@ -1116,6 +1278,7 @@ impl V2Store {
                 row.16,
                 row.17 != 0,
                 row.18 != 0,
+                audit,
             )
         };
 
@@ -1433,9 +1596,11 @@ impl V2Store {
             recovery_reason,
             recovery_sync_verified,
             restored_sync_verified,
+            store_instance_id: un_agent_link_protocol::crypto::random_bytes::<16>()
+                .map_err(V2StoreError::Protocol)?,
             trust_generation: 0,
             consumed_sync_evidence: BTreeSet::new(),
-            floorless_recovery_completed: false,
+            recovery_audit,
             revocations,
             issuances,
             issuer_epochs,
@@ -1840,18 +2005,47 @@ impl V2Store {
         self.save_peer_sync_state(&rec)
     }
 
+    pub(crate) const fn instance_id(&self) -> [u8; 16] {
+        self.store_instance_id
+    }
+
     pub const fn trust_generation(&self) -> u64 {
         self.trust_generation
     }
 
-    pub fn floorless_recovery_warning(&self) -> Option<&'static str> {
-        self.floorless_recovery_completed.then_some(
-            "floorless_recovery_completed: recovered without local floor by trusting active issuer; verify cluster epoch and revocations",
-        )
+    pub fn recovery_audit(&self) -> Option<&RecoveryAuditRecord> {
+        self.recovery_audit.as_ref()
+    }
+
+    pub fn acknowledge_recovery_audit(&mut self) -> Result<()> {
+        let Some(ref mut audit) = self.recovery_audit else {
+            return Ok(());
+        };
+        if audit.acknowledged {
+            return Ok(());
+        }
+        let mut updated = audit.clone();
+        updated.acknowledged = true;
+        let json = serde_json::to_string(&updated)
+            .map_err(|_| V2StoreError::Corrupt("failed to encode recovery_audit_json"))?;
+        self.db.execute(
+            "UPDATE daemon_meta SET recovery_audit_json = ?1 WHERE singleton = 1",
+            params![json],
+        )?;
+        *audit = updated;
+        Ok(())
+    }
+
+    pub fn floorless_recovery_warning(&self) -> Option<&str> {
+        self.recovery_audit
+            .as_ref()
+            .filter(|a| !a.acknowledged)
+            .map(|a| a.warning.as_str())
     }
 
     fn verify_and_consume_sync_evidence(&mut self, evidence: &VerifiedSyncEvidence) -> Result<()> {
-        if evidence.target_cluster_id != self.cluster_id
+        if evidence.target_store_instance_id != self.store_instance_id
+            || evidence.target_cluster_id != self.cluster_id
             || evidence.target_local_node != self.local_node
         {
             return Err(V2StoreError::TrustStateViolation(
@@ -1861,6 +2055,13 @@ impl V2Store {
         if evidence.trust_generation != self.trust_generation {
             return Err(V2StoreError::TrustStateViolation(
                 "stale sync evidence for current trust generation",
+            ));
+        }
+        if evidence.local_rev_set_hash != self.revocations.set_hash()
+            || evidence.local_iss_set_hash != self.issuances.set_hash()
+        {
+            return Err(V2StoreError::TrustStateViolation(
+                "sync evidence does not match current local revocation/issuance state",
             ));
         }
         let key = (
@@ -1903,9 +2104,12 @@ impl V2Store {
         evidence: &VerifiedSyncEvidence,
     ) -> Result<()> {
         self.verify_and_consume_sync_evidence(evidence)?;
-        if !evidence.has_issuer_epoch || !evidence.has_cert_epoch {
+        if !(evidence.raw_hashes_match || evidence.pruned_hashes_match)
+            || !evidence.has_issuer_epoch
+            || !evidence.has_cert_epoch
+        {
             return Err(V2StoreError::TrustStateViolation(
-                "restored_hold exit requires verified issuer and cert epochs from a healthy peer",
+                "restored_hold exit requires verified matching hashes and issuer/cert epochs from a healthy peer",
             ));
         }
         self.mark_verified_sync_completed()?;
@@ -2065,26 +2269,50 @@ impl V2Store {
                 ));
             }
         }
-        let completion = self.complete_recovery_sync(false, now_unix)?;
-        if !has_local_floor {
-            self.floorless_recovery_completed = true;
-        }
-        Ok(completion)
+        let audit_record = if !has_local_floor {
+            Some(RecoveryAuditRecord {
+                mode: "floorless_active_issuer".to_owned(),
+                completed_at: now_unix,
+                peer: Some(evidence.peer.as_str().to_owned()),
+                warning: "floorless_recovery_completed: recovered without local floor by trusting active issuer; verify cluster epoch and revocations".to_owned(),
+                acknowledged: false,
+            })
+        } else {
+            None
+        };
+        self.complete_recovery_sync_with_audit(false, now_unix, audit_record)
     }
 
     /// Explicit operator single-peer recovery override to exit `RecoverySyncOnly`.
     pub fn override_recovery_single_peer(&mut self, now_unix: u64) -> Result<RecoveryCompletion> {
-        self.complete_recovery_sync(true, now_unix)
+        let audit_record = Some(RecoveryAuditRecord {
+            mode: "single_peer_override".to_owned(),
+            completed_at: now_unix,
+            peer: None,
+            warning: "single_peer_recovery_override: exited recovery_sync_only with operator single-peer override; verify cluster revocation state".to_owned(),
+            acknowledged: false,
+        });
+        self.complete_recovery_sync_with_audit(true, now_unix, audit_record)
     }
 
     /// Exit `RecoverySyncOnly` once a verified sync completed and recovered union satisfies
     /// required floor inclusion/hashes (or explicit operator single-peer override with warning).
     /// Performs legitimate pruning of expired `scope = 3` entries and writes the updated floor
     /// via the two-phase external marker protocol.
+    #[allow(dead_code)]
     pub(crate) fn complete_recovery_sync(
         &mut self,
         allow_single_peer_override: bool,
         now_unix: u64,
+    ) -> Result<RecoveryCompletion> {
+        self.complete_recovery_sync_with_audit(allow_single_peer_override, now_unix, None)
+    }
+
+    fn complete_recovery_sync_with_audit(
+        &mut self,
+        allow_single_peer_override: bool,
+        now_unix: u64,
+        recovery_audit: Option<RecoveryAuditRecord>,
     ) -> Result<RecoveryCompletion> {
         if self.trust_state != DaemonTrustState::RecoverySyncOnly {
             return Err(V2StoreError::TrustStateViolation(
@@ -2198,6 +2426,11 @@ impl V2Store {
                 }
             }
         }
+        let audit_json = recovery_audit
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|_| V2StoreError::Corrupt("failed to encode recovery_audit_json"))?;
         tx.execute(
             "UPDATE daemon_meta
              SET initialized = 1, trust_state = ?1, floor_generation = ?2,
@@ -2207,7 +2440,8 @@ impl V2Store {
                  recovery_required_rev_digests_json = NULL,
                  recovery_required_iss_digests_json = NULL,
                  recovery_reason = NULL, recovery_sync_verified = 0,
-                 restored_sync_verified = CASE WHEN ?1 = 'restored_hold' THEN 0 ELSE restored_sync_verified END
+                 restored_sync_verified = CASE WHEN ?1 = 'restored_hold' THEN 0 ELSE restored_sync_verified END,
+                 recovery_audit_json = COALESCE(?7, recovery_audit_json)
              WHERE singleton = 1",
             params![
                 trust_state_str(next_state),
@@ -2216,12 +2450,16 @@ impl V2Store {
                 iss_count as i64,
                 rev_hash.as_slice(),
                 iss_hash.as_slice(),
+                audit_json,
             ],
         )?;
         tx.commit()?;
         self.revocations = pruned_revs;
         self.initialized = true;
         self.trust_state = next_state;
+        if recovery_audit.is_some() {
+            self.recovery_audit = recovery_audit;
+        }
         self.advance_trust_generation();
         if next_state == DaemonTrustState::RestoredHold {
             self.restored_sync_verified = false;

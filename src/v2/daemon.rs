@@ -1209,6 +1209,22 @@ fn load_v2_identity_and_store_checked(
         if flush_res.is_err() {
             x25519_flush_needed = true;
         }
+    } else if pdir.active_identity_path().exists()
+        && previous_x25519.is_none()
+        && pdir.x25519_path().exists()
+    {
+        // Reconcile legacy X25519 mirror if it still carries a stale previous key or mismatched active key.
+        let mirror_stale = match load_x25519_keys_checked(&pdir.x25519_path(), now_unix) {
+            Ok((m_active, m_prev, m_expired)) => {
+                m_prev.is_some()
+                    || m_expired
+                    || m_active.public_bytes() != active_x25519.public_bytes()
+            }
+            Err(_) => true,
+        };
+        if mirror_stale && save_x25519_keys(&pdir.x25519_path(), &active_x25519, None).is_err() {
+            x25519_flush_needed = true;
+        }
     }
     let ca_key = if pdir.ca_key_path().exists() {
         let ca_key_pem = Zeroizing::new(fs::read(pdir.ca_key_path())?);
@@ -1868,7 +1884,11 @@ impl IssuerReadinessState {
                         },
                     );
                 }
-                PeerProbeStatus::LocalError => {}
+                PeerProbeStatus::LocalError => {
+                    // Drop any older unreachable record so a local transport/build error
+                    // never contributes to all_peers_unreachable_at.
+                    self.peer_probes.remove(peer);
+                }
             }
         }
         let cur_epoch = store
@@ -2498,11 +2518,11 @@ fn build_live_doctor_report(
         let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
         (
             build_doctor_v2_report(&s, mcp_addr, transport_diag),
-            s.floorless_recovery_warning(),
+            s.floorless_recovery_warning().map(str::to_owned),
         )
     };
     if let Some(w) = floorless_warn {
-        rep.warnings.push(w.to_owned());
+        rep.warnings.push(w);
     }
     if let Some(w) = degraded_warning {
         rep.warnings.push(w);
@@ -2601,27 +2621,15 @@ impl V2DaemonHandle {
             false,
         )
         .await;
-        {
-            let now = (self.clock)();
-            let local_node = self
-                .runtime
-                .identity
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .local_node
-                .clone();
-            let s = self.runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-            let active_peers = compute_active_known_peers_with_store(
-                &s,
-                &local_node,
-                &self.pdir,
-                &self.bootstrap_peers,
-            );
-            self.readiness
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .record_sync_pass(&s, &active_peers, &outcome, now);
-        }
+        apply_sync_pass_outcome(
+            &self.pdir,
+            &self.runtime,
+            &self.readiness,
+            &self.bootstrap_peers,
+            &self.diagnostic_warnings,
+            &outcome,
+            (self.clock)(),
+        );
         #[cfg(feature = "zenoh")]
         if let Some(ref mgr) = self.zenoh_mgr {
             let _ = sync_live_reload_if_needed(
@@ -2649,6 +2657,7 @@ impl V2DaemonHandle {
             #[cfg(feature = "zenoh")]
             self.zenoh_mgr.as_ref(),
             &self.readiness,
+            &self.diagnostic_warnings,
             &self.bootstrap_peers,
             self.rpc_timeout,
             &self.clock,
@@ -2816,6 +2825,44 @@ async fn publish_and_discover_once(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_sync_pass_outcome(
+    pdir: &V2ProfileDir,
+    runtime: &V2DaemonRuntime,
+    readiness: &Arc<Mutex<IssuerReadinessState>>,
+    bootstrap_peers: &[NodeName],
+    diagnostic_warnings: &Arc<Mutex<Vec<String>>>,
+    outcome: &SyncPassOutcome,
+    now_unix: u64,
+) {
+    let local_node = runtime
+        .identity
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .local_node
+        .clone();
+    {
+        let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+        let active_peers =
+            compute_active_known_peers_with_store(&s, &local_node, pdir, bootstrap_peers);
+        readiness
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_sync_pass(&s, &active_peers, outcome, now_unix);
+    }
+    for e in &outcome.persist_errors {
+        push_diagnostic_warning(diagnostic_warnings, e.clone());
+    }
+}
+
+fn is_remote_unreachable_transport_error(err: &un_agent_link_zenoh::TransportError) -> bool {
+    matches!(
+        err,
+        un_agent_link_zenoh::TransportError::RpcTimeout
+            | un_agent_link_zenoh::TransportError::NoResponder
+    )
+}
+
 async fn sync_with_known_peers_once(
     runtime: &V2DaemonRuntime,
     transport: &dyn V2OutboundTransport,
@@ -2928,7 +2975,15 @@ async fn sync_with_known_peers_once(
         let now_start = clock();
         let persisted = {
             let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-            s.load_peer_sync_state(&peer).ok().flatten()
+            match s.load_peer_sync_state(&peer) {
+                Ok(rec) => rec,
+                Err(e) => {
+                    outcome
+                        .persist_errors
+                        .push(format!("load_peer_sync_state({peer}): {e}"));
+                    None
+                }
+            }
         };
         if respect_backoff
             && let Some(ref rec) = persisted
@@ -2937,7 +2992,7 @@ async fn sync_with_known_peers_once(
             continue;
         }
         let mut peer_reachable = false;
-        let mut local_build_failed = false;
+        let mut local_error_failed = false;
         let mut peer_synced_issuer_epoch = false;
         let mut rev_cursor = persisted.as_ref().and_then(|r| r.rev_cursor);
         let mut iss_cursor = persisted.as_ref().and_then(|r| r.iss_cursor);
@@ -2951,7 +3006,7 @@ async fn sync_with_known_peers_once(
             let now = clock();
             let Ok(req_env) = runtime.build_state_sync_request(&peer, rev_cursor, iss_cursor, now)
             else {
-                local_build_failed = true;
+                local_error_failed = true;
                 failed_this_peer = true;
                 hit_page_cap = false;
                 break;
@@ -2970,13 +3025,19 @@ async fn sync_with_known_peers_once(
                 requester_iss_set_hash: iss_h,
             };
             let key = KeyExprV2::state_sync(cluster_id, peer.clone());
-            let Ok(reply_bytes) = transport
+            let reply_bytes = match transport
                 .get_unicast(key, req_env.encoded, rpc_timeout)
                 .await
-            else {
-                failed_this_peer = true;
-                hit_page_cap = false;
-                break;
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    if !is_remote_unreachable_transport_error(&e) {
+                        local_error_failed = true;
+                    }
+                    failed_this_peer = true;
+                    hit_page_cap = false;
+                    break;
+                }
             };
             peer_reachable = true;
             let Ok(step) = runtime.apply_state_sync_reply(
@@ -3013,13 +3074,25 @@ async fn sync_with_known_peers_once(
                     let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
                     match s.trust_state() {
                         DaemonTrustState::BootstrapSyncRequired => {
-                            let _ = s.complete_bootstrap_sync_verified(ev);
+                            if let Err(e) = s.complete_bootstrap_sync_verified(ev) {
+                                outcome
+                                    .persist_errors
+                                    .push(format!("complete_bootstrap_sync({peer}): {e}"));
+                            }
                         }
                         DaemonTrustState::RecoverySyncOnly => {
-                            let _ = s.complete_recovery_sync_verified(ev, clock());
+                            if let Err(e) = s.complete_recovery_sync_verified(ev, clock()) {
+                                outcome
+                                    .persist_errors
+                                    .push(format!("complete_recovery_sync({peer}): {e}"));
+                            }
                         }
                         DaemonTrustState::RestoredHold => {
-                            let _ = s.complete_restored_sync_verified(ev);
+                            if let Err(e) = s.complete_restored_sync_verified(ev) {
+                                outcome
+                                    .persist_errors
+                                    .push(format!("complete_restored_sync({peer}): {e}"));
+                            }
                         }
                         _ => {}
                     }
@@ -3032,7 +3105,7 @@ async fn sync_with_known_peers_once(
             PeerProbeStatus::Reachable {
                 synced_issuer_epoch: peer_synced_issuer_epoch,
             }
-        } else if local_build_failed {
+        } else if local_error_failed {
             PeerProbeStatus::LocalError
         } else {
             PeerProbeStatus::Unreachable
@@ -3584,10 +3657,13 @@ async fn rollback_pending_renewal_to_predecessor(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn rediscover_active_issuer_node(
     pdir: &V2ProfileDir,
     runtime: &Arc<V2DaemonRuntime>,
     swappable: &Arc<SwappableOutboundTransport>,
+    readiness: &Arc<Mutex<IssuerReadinessState>>,
+    diagnostic_warnings: &Arc<Mutex<Vec<String>>>,
     bootstrap_peers: &[NodeName],
     rpc_timeout: Duration,
     clock: &Arc<dyn Fn() -> u64 + Send + Sync>,
@@ -3601,7 +3677,7 @@ async fn rediscover_active_issuer_node(
         &pdir.known_peers_path(),
     )
     .await;
-    let _ = sync_with_known_peers_once(
+    let outcome = sync_with_known_peers_once(
         runtime,
         swappable.as_ref(),
         rpc_timeout,
@@ -3611,6 +3687,15 @@ async fn rediscover_active_issuer_node(
         false,
     )
     .await;
+    apply_sync_pass_outcome(
+        pdir,
+        runtime,
+        readiness,
+        bootstrap_peers,
+        diagnostic_warnings,
+        &outcome,
+        clock(),
+    );
     let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
     s.issuer_epochs()
         .current_active()
@@ -3702,6 +3787,7 @@ async fn run_auto_renewal_once(
     swappable: &Arc<SwappableOutboundTransport>,
     #[cfg(feature = "zenoh")] zenoh_mgr: Option<&Arc<tokio::sync::Mutex<ZenohLiveManager>>>,
     readiness: &Arc<Mutex<IssuerReadinessState>>,
+    diagnostic_warnings: &Arc<Mutex<Vec<String>>>,
     bootstrap_peers: &[NodeName],
     rpc_timeout: Duration,
     clock: &Arc<dyn Fn() -> u64 + Send + Sync>,
@@ -4401,7 +4487,7 @@ async fn run_auto_renewal_once(
                     &pdir.known_peers_path(),
                 )
                 .await;
-                let _ = sync_with_known_peers_once(
+                let outcome = sync_with_known_peers_once(
                     runtime,
                     swappable.as_ref(),
                     rpc_timeout,
@@ -4411,6 +4497,15 @@ async fn run_auto_renewal_once(
                     false,
                 )
                 .await;
+                apply_sync_pass_outcome(
+                    pdir,
+                    runtime,
+                    readiness,
+                    bootstrap_peers,
+                    diagnostic_warnings,
+                    &outcome,
+                    clock(),
+                );
                 let newer_admin = {
                     let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
                     s.issuer_epochs()
@@ -4470,6 +4565,8 @@ async fn run_auto_renewal_once(
                         pdir,
                         runtime,
                         swappable,
+                        readiness,
+                        diagnostic_warnings,
                         bootstrap_peers,
                         rpc_timeout,
                         clock,
@@ -4749,6 +4846,8 @@ async fn run_auto_renewal_once(
                 pdir,
                 runtime,
                 swappable,
+                readiness,
+                diagnostic_warnings,
                 bootstrap_peers,
                 rpc_timeout,
                 clock,
@@ -4897,6 +4996,8 @@ async fn run_auto_renewal_once(
             pdir,
             runtime,
             swappable,
+            readiness,
+            diagnostic_warnings,
             bootstrap_peers,
             rpc_timeout,
             clock,
@@ -5766,6 +5867,7 @@ fn build_admin_ipc_handler(
                                                     cluster_description: &desc_c,
                                                     now_unix: clk_c(),
                                                     readiness_check: Some(invite_readiness),
+                                                    clock: Some(clk_c.clone()),
                                                 },
                                                 |joined| {
                                                     let joined_name = joined.clone();
@@ -6055,25 +6157,15 @@ async fn start_v2_daemon_core(
                     }
                     _ = sync_tick.tick() => {
                         let outcome = sync_with_known_peers_once(&r, t.as_ref(), rpc_timeout, &clk, &kp_path, &bp, true).await;
-                        {
-                            let now_s = clk();
-                            let local_node = r
-                                .identity
-                                .read()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .local_node
-                                .clone();
-                            let s = r.store.lock().unwrap_or_else(|e| e.into_inner());
-                            let active_peers =
-                                compute_active_known_peers_with_store(&s, &local_node, &pdir_c, &bp);
-                            readiness_c
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .record_sync_pass(&s, &active_peers, &outcome, now_s);
-                        }
-                        for e in outcome.persist_errors {
-                            push_diagnostic_warning(&diag_c, e);
-                        }
+                        apply_sync_pass_outcome(
+                            &pdir_c,
+                            &r,
+                            &readiness_c,
+                            &bp,
+                            &diag_c,
+                            &outcome,
+                            clk(),
+                        );
                         #[cfg(feature = "zenoh")]
                         if let Some(ref mgr) = mgr_c {
                             let _ = sync_live_reload_if_needed(
@@ -6122,6 +6214,7 @@ async fn start_v2_daemon_core(
                             #[cfg(feature = "zenoh")]
                             mgr_c.as_ref(),
                             &readiness_c,
+                            &diag_c,
                             &bp,
                             rpc_timeout,
                             &clk,
@@ -6421,4 +6514,78 @@ pub fn default_v2_dir() -> Result<PathBuf, V2DaemonError> {
     Err(V2DaemonError::InvalidConfig(
         "cannot determine default v2 directory; pass --dir DIR".to_owned(),
     ))
+}
+
+#[cfg(test)]
+mod readiness_transport_tests {
+    use super::*;
+    use un_agent_link_zenoh::TransportError;
+
+    #[test]
+    fn local_transport_errors_clear_stale_unreachable_and_do_not_grant_readiness() {
+        assert!(is_remote_unreachable_transport_error(
+            &TransportError::RpcTimeout
+        ));
+        assert!(is_remote_unreachable_transport_error(
+            &TransportError::NoResponder
+        ));
+        assert!(!is_remote_unreachable_transport_error(
+            &TransportError::QueueWaitTimeout
+        ));
+        assert!(!is_remote_unreachable_transport_error(
+            &TransportError::TooManyDestinations
+        ));
+        assert!(!is_remote_unreachable_transport_error(
+            &TransportError::Draining
+        ));
+        assert!(!is_remote_unreachable_transport_error(
+            &TransportError::InvalidConfig("bad")
+        ));
+        assert!(!is_remote_unreachable_transport_error(
+            &TransportError::QueueClosed {
+                queue: un_agent_link_zenoh::QueueKind::AdminAndSync,
+            }
+        ));
+
+        let now = 1_700_000_000u64;
+        let dir = tempfile::tempdir().unwrap();
+        let mut init_opts = V2InitOptions::with_node(NodeName::parse("alpha").unwrap());
+        init_opts.mcp_http_enabled = false;
+        init_opts.mcp_http_port = 0;
+        init_opts.multicast = false;
+        let _ = init_v2_cluster(dir.path(), init_opts, now).unwrap();
+        let (_, _, store) = load_v2_identity_and_store(dir.path(), now).unwrap();
+        let peer = NodeName::parse("beta").unwrap();
+        let mut active = BTreeSet::new();
+        active.insert(peer.clone());
+
+        let mut readiness = IssuerReadinessState::new(60);
+        // Remote RpcTimeout records beta unreachable -> readiness granted via unreachable path.
+        readiness.record_sync_pass(
+            &store,
+            &active,
+            &SyncPassOutcome {
+                synced_any: false,
+                synced_issuer_epoch: false,
+                peer_probes: vec![(peer.clone(), PeerProbeStatus::Unreachable, now)],
+                persist_errors: Vec::new(),
+            },
+            now,
+        );
+        assert!(readiness.is_ready(&store, &active, now));
+
+        // Subsequent local transport error MUST clear stale unreachable probe and revoke readiness.
+        readiness.record_sync_pass(
+            &store,
+            &active,
+            &SyncPassOutcome {
+                synced_any: false,
+                synced_issuer_epoch: false,
+                peer_probes: vec![(peer, PeerProbeStatus::LocalError, now + 1)],
+                persist_errors: Vec::new(),
+            },
+            now + 1,
+        );
+        assert!(!readiness.is_ready(&store, &active, now + 1));
+    }
 }

@@ -297,7 +297,7 @@ pub enum InboundAction {
     ReplyBytes(Vec<u8>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct StateSyncStepOutcome {
     pub inserted_revocations: usize,
     pub inserted_issuances: usize,
@@ -1190,7 +1190,10 @@ impl V2DaemonRuntime {
             }
             (done, cid, obs_ie, obs_ce)
         };
+        let store_instance_id = s.instance_id();
         let trust_gen = s.trust_generation();
+        let local_rev_h = s.revocations().set_hash();
+        let local_iss_h = s.issuances().set_hash();
         let has_both_epochs = observed_issuer_epoch && observed_cert_epoch;
         if cycle_converged
             && (!matches!(
@@ -1208,9 +1211,12 @@ impl V2DaemonRuntime {
         });
         let verified_sync = if cycle_converged && validated.page_error.is_none() {
             Some(VerifiedSyncEvidence::new(
+                store_instance_id,
                 cluster_id,
                 local_node.clone(),
                 trust_gen,
+                local_rev_h,
+                local_iss_h,
                 expected_peer.clone(),
                 cycle_id,
                 expected_nonce,

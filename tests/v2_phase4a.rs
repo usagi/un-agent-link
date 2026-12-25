@@ -1352,9 +1352,14 @@ fn schema_v1_to_v2_migration_and_unknown_version_rejection() {
     let floor = dir.path().join("legacy-floor.json");
     let ca = generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400).unwrap();
 
-    // Build a genuine Phase 3 v1 schema (no `recovery_required_iss_digests_json`, no `peer_sync_state`).
-    let v2_sql = include_str!("../src/v2/v2_schema.sql");
-    let v1_no_iss = v2_sql.replace("    recovery_required_iss_digests_json TEXT,\n", "");
+    // Build a genuine Phase 3 v1 schema (no `recovery_required_iss_digests_json`, no `recovery_audit_json`, no `peer_sync_state`).
+    let v3_sql = include_str!("../src/v2/v2_schema.sql");
+    let v1_no_iss = v3_sql
+        .replace("    recovery_required_iss_digests_json TEXT,\n", "")
+        .replace(
+            "    reload_backoff_json TEXT,\n    recovery_audit_json TEXT\n",
+            "    reload_backoff_json TEXT\n",
+        );
     let v1_sql = v1_no_iss
         .split("CREATE TABLE peer_sync_state")
         .next()
@@ -2600,4 +2605,154 @@ fn delayed_artifact_after_failed_local_ask_is_rejected_while_reverse_artifact_al
         rev_res.is_ok(),
         "reverse artifact must remain allowed: {rev_res:?}"
     );
+}
+
+#[test]
+fn schema_v2_to_v3_migration_and_persistent_recovery_audit() {
+    use rusqlite::Connection;
+    use un_agent_link_protocol::state::{
+        IssuanceEventV2, IssuanceKind, IssuanceSet, RevocationSet,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("v2.sqlite3");
+    let floor = dir.path().join("v2-floor.json");
+    let ca = generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400).unwrap();
+
+    // Build exact v2 schema by stripping recovery_audit_json from v3 schema SQL.
+    let v3_sql = include_str!("../src/v2/v2_schema.sql");
+    let v2_sql = v3_sql.replace(
+        "    reload_backoff_json TEXT,\n    recovery_audit_json TEXT\n",
+        "    reload_backoff_json TEXT\n",
+    );
+    assert_ne!(v2_sql, v3_sql);
+
+    let empty_revs = RevocationSet::new();
+    let mut iss_set = IssuanceSet::new();
+    let iss1 = IssuanceEventV2::sign(
+        &ca.keypair,
+        cluster_id(),
+        node("node-a"),
+        [0x21; 32],
+        [0x21; 32],
+        serial(1),
+        0,
+        IssuanceKind::Enroll,
+        NOW + 86_400,
+        node("node-a"),
+        1,
+        NOW,
+    )
+    .unwrap();
+    let dig1 = iss1.entry_digest().unwrap();
+    iss_set
+        .insert_verified(iss1.clone(), &ca.keypair.public_bytes(), cluster_id())
+        .unwrap();
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(&v2_sql).unwrap();
+        conn.pragma_update(None, "application_id", un_agent_link::v2::V2_APPLICATION_ID)
+            .unwrap();
+        conn.pragma_update(None, "user_version", 2i64).unwrap();
+        conn.execute(
+            "INSERT INTO daemon_meta (
+                singleton, cluster_id, local_node, initialized, trust_state,
+                standby_until_promoted, snapshot_generation, floor_generation,
+                revocation_floor, issuance_floor, revocation_set_hash, issuance_set_hash,
+                applied_cert_epoch, recovery_sync_verified, restored_sync_verified
+            ) VALUES (1, ?1, 'node-a', 1, 'recovery_sync_only', 0, 1, 1, 0, 1, ?2, ?3, 0, 0, 0)",
+            rusqlite::params![
+                cluster_id().0.as_slice(),
+                empty_revs.set_hash().as_slice(),
+                iss_set.set_hash().as_slice(),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO issuances (
+                entry_digest, node_name, cert_serial, cert_seq,
+                initial_pubkey_sha256, current_pubkey_sha256, not_after, cbor
+            ) VALUES (?1, 'node-a', ?2, 0, ?3, ?3, ?4, ?5)",
+            rusqlite::params![
+                dig1.as_slice(),
+                iss1.cert_serial.as_bytes().as_slice(),
+                iss1.initial_pubkey_sha256.as_slice(),
+                iss1.not_after as i64,
+                iss1.encode().unwrap(),
+            ],
+        )
+        .unwrap();
+    }
+    let marker = ExternalFloorMarker::new(
+        cluster_id(),
+        true,
+        1,
+        0,
+        1,
+        empty_revs.set_hash(),
+        iss_set.set_hash(),
+        None,
+        Vec::new(),
+        None,
+    )
+    .with_required_issuance_digests(vec![un_agent_link_protocol::identity::to_lower_hex(&dig1)]);
+    write_floor_atomic(&floor, &marker).unwrap();
+
+    // Opening migrates v2 -> v3 and preserves recovery_sync_only.
+    {
+        let mut s = V2Store::open(
+            &db,
+            &floor,
+            cluster_id(),
+            node("node-a"),
+            ca.keypair.public_bytes(),
+            DaemonTrustState::Healthy,
+        )
+        .unwrap();
+        assert_eq!(s.trust_state(), DaemonTrustState::RecoverySyncOnly);
+        s.override_recovery_single_peer(NOW + 10).unwrap();
+        assert_eq!(s.trust_state(), DaemonTrustState::Healthy);
+        assert!(s.floorless_recovery_warning().is_some());
+        let audit = s.recovery_audit().unwrap();
+        assert_eq!(audit.mode, "single_peer_override");
+        assert!(!audit.acknowledged);
+    }
+    let uv: i64 = Connection::open(&db)
+        .unwrap()
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(uv, un_agent_link::v2::V2_SCHEMA_VERSION);
+
+    // Reopen across restart: warning MUST persist until acknowledged!
+    {
+        let mut s = V2Store::open(
+            &db,
+            &floor,
+            cluster_id(),
+            node("node-a"),
+            ca.keypair.public_bytes(),
+            DaemonTrustState::Healthy,
+        )
+        .unwrap();
+        assert!(
+            s.floorless_recovery_warning().is_some(),
+            "recovery audit warning must persist across restart"
+        );
+        s.acknowledge_recovery_audit().unwrap();
+        assert!(s.floorless_recovery_warning().is_none());
+        assert!(s.recovery_audit().unwrap().acknowledged);
+    }
+    // After acknowledge + restart, warning stays cleared.
+    {
+        let s = V2Store::open(
+            &db,
+            &floor,
+            cluster_id(),
+            node("node-a"),
+            ca.keypair.public_bytes(),
+            DaemonTrustState::Healthy,
+        )
+        .unwrap();
+        assert!(s.floorless_recovery_warning().is_none());
+    }
 }
