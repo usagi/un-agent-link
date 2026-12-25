@@ -18,7 +18,7 @@ use crate::v2::store::{
     AskRetryRequest, ConsultationRecord, ConsultationState, InboxPageCursor, RetryOutcome, V2Store,
     V2StoreError,
 };
-use crate::v2::tokens::{AuthenticatedToken, TokenError, TokenStore};
+use crate::v2::tokens::{AuthenticatedToken, TokenError, TokenRecord, TokenStore};
 use serde_json::{Value, json};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::{BTreeMap, BTreeSet};
@@ -341,6 +341,31 @@ impl McpHttpHandle {
             .unwrap_or_else(|e| e.into_inner())
             .close_sessions_for_tokens(token_ids);
         self.shared.unregister_mailboxes(&leases);
+    }
+
+    /// Issue a new active Bearer token directly through the live HTTP server's `TokenStore`.
+    pub fn issue_token(
+        &self,
+        profile: &str,
+        agent: &str,
+        bound_port: u16,
+    ) -> Result<(AuthenticatedToken, Zeroizing<String>), TokenError> {
+        let now = (self.shared.clock)();
+        self.shared
+            .tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .issue_token(profile, agent, bound_port, now)
+    }
+
+    /// Snapshot all token metadata records (never containing raw secret tokens).
+    pub fn list_tokens(&self) -> Vec<TokenRecord> {
+        self.shared
+            .tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .records()
+            .to_vec()
     }
 
     /// Start Normal token rotation (`Prepared` phase).

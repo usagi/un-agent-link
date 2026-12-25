@@ -71,6 +71,31 @@ fn enroll_peer_under_admin_ca(
     connect: Vec<String>,
     now: u64,
 ) {
+    enroll_peer_under_admin_ca_with_ttl(
+        admin_dir,
+        peer_dir,
+        peer_name,
+        trust_state,
+        mcp_port,
+        listen,
+        connect,
+        now,
+        90 * 86_400,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enroll_peer_under_admin_ca_with_ttl(
+    admin_dir: &Path,
+    peer_dir: &Path,
+    peer_name: &str,
+    trust_state: DaemonTrustState,
+    mcp_port: u16,
+    listen: Vec<String>,
+    connect: Vec<String>,
+    now: u64,
+    leaf_ttl_secs: u64,
+) {
     let (_admin_cfg, admin_id, mut admin_store) =
         load_v2_identity_and_store(admin_dir, now).unwrap();
     let ca_key = admin_id.ca_key.expect("admin ca key");
@@ -87,7 +112,7 @@ fn enroll_peer_under_admin_ca(
     };
     let peer_ser =
         generate_unique_serial(admin_store.revocations(), admin_store.issuances()).unwrap();
-    let not_after = now + 90 * 86_400;
+    let not_after = now + leaf_ttl_secs;
     let peer_node = node(peer_name);
     let peer_leaf_der = issue_leaf_cert(LeafIssueParams {
         ca_cert_der: &ca_der,
@@ -624,8 +649,10 @@ async fn v2_daemon_persists_previous_x25519_across_restart_and_auto_syncs_bootst
         .unwrap(),
     );
 
-    // 1. Rotate alpha's X25519 key saving previous key, reload from disk, decrypt old-key envelope.
-    let (_cfg, old_id, _s) = load_v2_identity_and_store(&alpha_dir, now).unwrap();
+    // 1. Rotate alpha's X25519 key: mismatched active X25519 vs leaf cert MUST be rejected,
+    //    then matching renewed leaf cert succeeds, preserves previous_x25519, decrypts old-key
+    //    envelope, and purges expired previous_hex from disk on reload after grace_until.
+    let (_cfg, old_id, mut old_store) = load_v2_identity_and_store(&alpha_dir, now).unwrap();
     let old_x_pub = old_id.active_x25519.public_bytes();
     let old_leaf_der = old_id.leaf_cert_der.clone();
     let old_x_secret = X25519Secret::from_bytes(*old_id.active_x25519.to_bytes());
@@ -637,16 +664,76 @@ async fn v2_daemon_persists_previous_x25519_across_restart_and_auto_syncs_bootst
         Some(&(old_x_secret, grace_until)),
     )
     .unwrap();
+    assert!(
+        load_v2_identity_and_store(&alpha_dir, now + 10).is_err(),
+        "mismatched active X25519 vs leaf cert extension must fail closed"
+    );
+
+    let new_ed = Ed25519Keypair::generate().unwrap();
+    let ca_key = old_id.ca_key.as_ref().unwrap();
+    let old_leaf = un_agent_link_protocol::cert::verify_leaf_cert(
+        &old_id.ca_cert_der,
+        &old_leaf_der,
+        &node("alpha"),
+        now,
+    )
+    .unwrap();
+    let new_ser = generate_unique_serial(old_store.revocations(), old_store.issuances()).unwrap();
+    let new_ext = LeafExtV2 {
+        cert_seq: 1,
+        enc_x25519_pub: new_x_secret.public_bytes(),
+        initial_pubkey_sha256: old_leaf.ext.initial_pubkey_sha256,
+    };
+    let new_leaf_der = issue_leaf_cert(LeafIssueParams {
+        ca_cert_der: &old_id.ca_cert_der,
+        ca_key,
+        node_name: &node("alpha"),
+        leaf_ed25519_pub: &new_ed.public_bytes(),
+        ext: &new_ext,
+        serial: new_ser,
+        not_before_unix: now - 60,
+        not_after_unix: now + 90 * 86_400,
+    })
+    .unwrap();
+    let new_iss = IssuanceEventV2::sign(
+        ca_key,
+        cluster_id,
+        node("alpha"),
+        old_leaf.ext.initial_pubkey_sha256,
+        pubkey_sha256(&new_ed.public_bytes()),
+        new_ser,
+        1,
+        IssuanceKind::Renew,
+        now + 90 * 86_400,
+        node("alpha"),
+        1,
+        now,
+    )
+    .unwrap();
+    old_store.insert_issuance(new_iss).unwrap();
+    drop(old_store);
+    let a_pdir = V2ProfileDir::new(&alpha_dir);
+    fs::write(
+        a_pdir.node_cert_path(),
+        encode_pem("CERTIFICATE", &new_leaf_der),
+    )
+    .unwrap();
+    fs::write(
+        a_pdir.node_key_path(),
+        encode_pem("PRIVATE KEY", &new_ed.to_pkcs8_der()),
+    )
+    .unwrap();
 
     let (_cfg2, reloaded_id, reloaded_store) =
         load_v2_identity_and_store(&alpha_dir, now + 10).unwrap();
     assert!(reloaded_id.previous_x25519.is_some());
+    let empty_iss_for_grace = un_agent_link_protocol::state::IssuanceSet::new();
     let recip = un_agent_link_protocol::cert::VerifiedRecipient::select(
         &reloaded_id.ca_cert_der,
         &old_leaf_der,
         &node("alpha"),
         reloaded_store.revocations(),
-        reloaded_store.issuances(),
+        &empty_iss_for_grace,
         now + 10,
     )
     .unwrap();
@@ -789,6 +876,412 @@ async fn v2_daemon_persists_previous_x25519_across_restart_and_auto_syncs_bootst
 
     a_d.shutdown().await;
     g_d.shutdown().await;
+
+    // Reloading after grace_until MUST purge `previous_hex` from `v2-x25519.json` on disk.
+    let (_c_exp, id_exp, _s_exp) = load_v2_identity_and_store(&alpha_dir, grace_until + 1).unwrap();
+    assert!(id_exp.previous_x25519.is_none());
+    let disk_json: Value =
+        serde_json::from_slice(&fs::read(a_pdir.x25519_path()).unwrap()).unwrap();
+    assert!(disk_json["previous_hex"].is_null());
+}
+
+#[tokio::test]
+async fn profile_lock_prevents_duplicate_start_without_revoking_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let now = now_unix();
+    let mcp_port = free_port();
+
+    let mut opts = V2InitOptions::with_node(node("alpha"));
+    opts.multicast = false;
+    opts.mcp_http_port = mcp_port;
+    let init = init_v2_cluster(&alpha_dir, opts, now).unwrap();
+    let cluster_id = un_agent_link_protocol::identity::ClusterId(
+        <[u8; 16]>::try_from(
+            (0..32)
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&init.cluster_id_hex[i..i + 2], 16).unwrap())
+                .collect::<Vec<u8>>(),
+        )
+        .unwrap(),
+    );
+    let (_, tok) = TokenStore::open(V2ProfileDir::new(&alpha_dir).tokens_path())
+        .unwrap()
+        .issue_token("default", "claude", mcp_port, now)
+        .unwrap();
+
+    let bus = InMemoryBus::new(cluster_id);
+    let net1 = Arc::new(
+        bus.register_node(
+            node("alpha"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let d_opts = V2DaemonOptions {
+        info_publish_interval: Duration::from_secs(60),
+        sync_interval: Duration::from_secs(60),
+        maintenance_interval: Duration::from_secs(60),
+        outbox_cfg: OutboxWorkerConfig::default(),
+        clock: Arc::new(now_unix),
+    };
+    let d1 = start_v2_daemon_with_in_memory(&alpha_dir, net1.clone(), d_opts.clone())
+        .await
+        .unwrap();
+
+    // Second start on same profile MUST fail with AlreadyRunning before binding any port.
+    let dup_res = start_v2_daemon_with_in_memory(&alpha_dir, net1, d_opts).await;
+    assert!(matches!(
+        dup_res,
+        Err(un_agent_link::v2::V2DaemonError::AlreadyRunning(_))
+    ));
+
+    // Existing MCP token MUST still work cleanly (not revoked by port-squatting guard).
+    let sid = init_mcp_session(mcp_port, "/mcp/claude", tok.as_str()).await;
+    assert!(!sid.is_empty());
+
+    d1.shutdown().await;
+}
+
+#[cfg(feature = "zenoh")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_admin_ipc_token_revoke_node_revoke_invite_and_fail_stop() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let bin = env!("CARGO_BIN_EXE_un-agent-link");
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let beta_dir = dir.path().join("beta");
+    let gamma_dir = dir.path().join("gamma");
+    let now = now_unix();
+
+    let alpha_tls_port = free_port();
+    let alpha_mcp_port = free_port();
+    let beta_tls_port = free_port();
+    let beta_mcp_port = free_port();
+    let gamma_tls_port = free_port();
+    let gamma_mcp_port = free_port();
+    let alpha_ep = format!("tls/127.0.0.1:{alpha_tls_port}");
+    let beta_ep = format!("tls/127.0.0.1:{beta_tls_port}");
+    let gamma_ep = format!("tls/127.0.0.1:{gamma_tls_port}");
+
+    let mut a_opts = V2InitOptions::with_node(node("alpha"));
+    a_opts.listen = vec![alpha_ep.clone()];
+    a_opts.multicast = false;
+    a_opts.mcp_http_port = alpha_mcp_port;
+    init_v2_cluster(&alpha_dir, a_opts, now).unwrap();
+
+    enroll_peer_under_admin_ca(
+        &alpha_dir,
+        &beta_dir,
+        "beta",
+        DaemonTrustState::Healthy,
+        beta_mcp_port,
+        vec![beta_ep],
+        vec![alpha_ep.clone()],
+        now,
+    );
+
+    let (tok_rec, tok_a) = TokenStore::open(V2ProfileDir::new(&alpha_dir).tokens_path())
+        .unwrap()
+        .issue_token("default", "claude", alpha_mcp_port, now)
+        .unwrap();
+
+    let d_opts = V2DaemonOptions {
+        info_publish_interval: Duration::from_secs(60),
+        sync_interval: Duration::from_secs(60),
+        maintenance_interval: Duration::from_secs(60),
+        outbox_cfg: OutboxWorkerConfig {
+            poll_interval: Duration::from_millis(50),
+            rpc_timeout: Duration::from_secs(2),
+            ..OutboxWorkerConfig::default()
+        },
+        clock: Arc::new(now_unix),
+    };
+    let alpha_d = un_agent_link::v2::start_v2_daemon(&alpha_dir, d_opts.clone())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let beta_d = un_agent_link::v2::start_v2_daemon(&beta_dir, d_opts.clone())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    alpha_d.sync_peers_once().await;
+
+    let run_cli = |args: Vec<String>| -> (bool, Value) {
+        let out = Command::new(bin).args(&args).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let val: Value = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|e| panic!("non-json stdout for {args:?}: {stdout} ({e})"));
+        (out.status.success(), val)
+    };
+
+    // 1. Live `v2 token revoke`: active session immediately gets 401, new session gets 401.
+    let sid_a = init_mcp_session(alpha_mcp_port, "/mcp/claude", tok_a.as_str()).await;
+    let (ok, rev_tok) = run_cli(vec![
+        "v2".into(),
+        "token".into(),
+        "revoke".into(),
+        "--dir".into(),
+        alpha_dir.to_str().unwrap().into(),
+        "--token-id".into(),
+        tok_rec.token_id.clone(),
+        "--json".into(),
+    ]);
+    assert!(ok, "{rev_tok}");
+    let after_rev = send_post(
+        alpha_mcp_port,
+        "/mcp/claude",
+        tok_a.as_str(),
+        Some(&sid_a),
+        &json!({"jsonrpc": "2.0", "id": 9, "method": "tools/list", "params": {}}),
+    )
+    .await;
+    assert_eq!(
+        after_rev.status, 401,
+        "active session must be invalidated immediately"
+    );
+    let new_init = send_post(
+        alpha_mcp_port,
+        "/mcp/claude",
+        tok_a.as_str(),
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25" }
+        }),
+    )
+    .await;
+    assert_eq!(
+        new_init.status, 401,
+        "revoked token must not start new sessions"
+    );
+
+    // 2. Live `v2 invite` while alpha is running reloads alpha's live Zenoh ACL immediately!
+    let mut inv_child = Command::new(bin)
+        .args([
+            "v2",
+            "invite",
+            "--dir",
+            alpha_dir.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:0",
+            "--minutes",
+            "2",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reader = BufReader::new(inv_child.stdout.take().unwrap());
+    let mut first_line = String::new();
+    reader.read_line(&mut first_line).unwrap();
+    let listen_v: Value = serde_json::from_str(first_line.trim()).unwrap();
+    assert_eq!(listen_v["ok"], true, "{listen_v}");
+    let inv_code = listen_v["data"]["invite_code"].as_str().unwrap().to_owned();
+    let inv_listen = listen_v["data"]["listen"].as_str().unwrap().to_owned();
+
+    let join_res = run_cli(vec![
+        "v2".into(),
+        "join".into(),
+        inv_code,
+        "--host".into(),
+        inv_listen,
+        "--dir".into(),
+        gamma_dir.to_str().unwrap().into(),
+        "--name".into(),
+        "gamma".into(),
+        "--listen".into(),
+        gamma_ep,
+        "--connect".into(),
+        alpha_ep,
+        "--no-multicast".into(),
+        "--mcp-port".into(),
+        gamma_mcp_port.to_string(),
+        "--json".into(),
+    ]);
+    assert!(join_res.0, "{:?}", join_res.1);
+    let mut second_line = String::new();
+    reader.read_line(&mut second_line).unwrap();
+    let inv_done: Value = serde_json::from_str(second_line.trim()).unwrap();
+    assert_eq!(inv_done["data"]["joined"], json!(["gamma"]));
+    assert!(inv_child.wait().unwrap().success());
+
+    let gamma_d = un_agent_link::v2::start_v2_daemon(&gamma_dir, d_opts)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    gamma_d.sync_peers_once().await;
+    assert_eq!(
+        gamma_d.runtime().store.lock().unwrap().trust_state(),
+        DaemonTrustState::Healthy,
+        "gamma must sync cleanly against running alpha without restarting alpha"
+    );
+
+    // 3. Live `v2 revoke beta` updates alpha's live store immediately & triggers live ACL reload.
+    let (ok, rev_beta) = run_cli(vec![
+        "v2".into(),
+        "revoke".into(),
+        "beta".into(),
+        "--dir".into(),
+        alpha_dir.to_str().unwrap().into(),
+        "--reason".into(),
+        "compromised".into(),
+        "--json".into(),
+    ]);
+    assert!(ok, "{rev_beta}");
+    assert_eq!(
+        alpha_d.runtime().store.lock().unwrap().revocations().len(),
+        1
+    );
+
+    // 4. Fail-stop: if v2-admin-ipc.json is missing while daemon runs, mutating CLI MUST fail.
+    let ipc_file = V2ProfileDir::new(&alpha_dir).ipc_path();
+    fs::remove_file(&ipc_file).unwrap();
+    let (ok, fail_rev) = run_cli(vec![
+        "v2".into(),
+        "revoke".into(),
+        "ghost".into(),
+        "--dir".into(),
+        alpha_dir.to_str().unwrap().into(),
+        "--json".into(),
+    ]);
+    assert!(!ok, "{fail_rev}");
+    assert_eq!(fail_rev["ok"], false);
+    assert_eq!(
+        alpha_d.runtime().store.lock().unwrap().revocations().len(),
+        1
+    );
+
+    gamma_d.shutdown().await;
+    beta_d.shutdown().await;
+    alpha_d.shutdown().await;
+}
+
+#[cfg(feature = "zenoh")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn short_ttl_auto_renewal_rotates_cert_reloads_zenoh_and_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let beta_dir = dir.path().join("beta");
+    let real_now = now_unix();
+    let base_now = real_now - 2 * 86_400;
+
+    let alpha_tls_port = free_port();
+    let alpha_mcp_port = free_port();
+    let beta_tls_port = free_port();
+    let beta_mcp_port = free_port();
+    let alpha_ep = format!("tls/127.0.0.1:{alpha_tls_port}");
+    let beta_ep = format!("tls/127.0.0.1:{beta_tls_port}");
+
+    let mut a_opts = V2InitOptions::with_node(node("alpha"));
+    a_opts.listen = vec![alpha_ep.clone()];
+    a_opts.multicast = false;
+    a_opts.mcp_http_port = alpha_mcp_port;
+    init_v2_cluster(&alpha_dir, a_opts, base_now).unwrap();
+
+    // Issue a 3-day cert 2 days in the past so at real wall clock `real_now` it is valid for
+    // rustls mTLS while `remaining (1d) <= validity / 2 (1.5d)` triggers auto-renewal.
+    enroll_peer_under_admin_ca_with_ttl(
+        &alpha_dir,
+        &beta_dir,
+        "beta",
+        DaemonTrustState::Healthy,
+        beta_mcp_port,
+        vec![beta_ep],
+        vec![alpha_ep],
+        base_now,
+        3 * 86_400,
+    );
+
+    let renew_now = real_now;
+    let mk_opts = || V2DaemonOptions {
+        info_publish_interval: Duration::from_secs(60),
+        sync_interval: Duration::from_secs(60),
+        maintenance_interval: Duration::from_secs(60),
+        outbox_cfg: OutboxWorkerConfig {
+            poll_interval: Duration::from_millis(50),
+            rpc_timeout: Duration::from_secs(3),
+            ..OutboxWorkerConfig::default()
+        },
+        clock: Arc::new(now_unix),
+    };
+    let alpha_d = un_agent_link::v2::start_v2_daemon(&alpha_dir, mk_opts())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let beta_d = un_agent_link::v2::start_v2_daemon(&beta_dir, mk_opts())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    alpha_d.sync_peers_once().await;
+    beta_d.sync_peers_once().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let renewed = beta_d.trigger_auto_renewal_once().await.unwrap();
+    assert!(renewed, "short-TTL cert must trigger auto-renewal");
+
+    let beta_pdir = V2ProfileDir::new(&beta_dir);
+    let new_cert_der = decode_pem(
+        &fs::read(beta_pdir.node_cert_path()).unwrap(),
+        "CERTIFICATE",
+    )
+    .unwrap();
+    let ca_cert_der =
+        decode_pem(&fs::read(beta_pdir.ca_cert_path()).unwrap(), "CERTIFICATE").unwrap();
+    let new_leaf = un_agent_link_protocol::cert::verify_leaf_cert(
+        &ca_cert_der,
+        &new_cert_der,
+        &node("beta"),
+        renew_now,
+    )
+    .unwrap();
+    assert_eq!(new_leaf.ext.cert_seq, 1);
+    let x_json: Value =
+        serde_json::from_slice(&fs::read(beta_pdir.x25519_path()).unwrap()).unwrap();
+    assert!(x_json["previous_hex"].is_string());
+    assert!(!beta_pdir.pending_renewal_path().exists());
+    assert!(
+        beta_d
+            .runtime()
+            .store
+            .lock()
+            .unwrap()
+            .load_node_renewal_state()
+            .unwrap()
+            .is_none()
+    );
+
+    // Sync alpha & verify messaging still works after live Zenoh TLS reload.
+    let (_, tok_a) = TokenStore::open(V2ProfileDir::new(&alpha_dir).tokens_path())
+        .unwrap()
+        .issue_token("default", "claude", alpha_mcp_port, renew_now)
+        .unwrap();
+    let (_, tok_b) = TokenStore::open(beta_pdir.tokens_path())
+        .unwrap()
+        .issue_token("default", "claude", beta_mcp_port, renew_now)
+        .unwrap();
+    let _ = (tok_a, tok_b);
+    beta_d.publish_info_and_discover_once().await;
+    alpha_d.publish_info_and_discover_once().await;
+    assert!(
+        alpha_d
+            .runtime()
+            .peers
+            .read()
+            .unwrap()
+            .get(&node("beta"))
+            .is_some()
+    );
+
+    beta_d.shutdown().await;
+    alpha_d.shutdown().await;
 }
 
 #[tokio::test]

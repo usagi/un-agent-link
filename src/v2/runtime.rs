@@ -12,7 +12,7 @@ use crate::v2::artifact_journal::{
 use crate::v2::store::{
     DEFAULT_OUTBOX_IN_FLIGHT_LEASE_SECS, DEFAULT_RECORD_RETENTION_SECS, DeliverApplyOutcome,
     IssuerRenewalOutcome, PersistedReplayOutcome, ProgressApplyOutcome, PruneReport,
-    ReplayCheckResult, V2Store, V2StoreError,
+    ReplayCheckResult, V2Store, V2StoreError, VerifiedSyncEvidence,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -310,6 +310,8 @@ pub struct StateSyncStepOutcome {
     pub cycle_converged: bool,
     pub peer_rev_set_hash: [u8; 32],
     pub peer_iss_set_hash: [u8; 32],
+    pub cycle_id: u64,
+    pub verified_sync: Option<VerifiedSyncEvidence>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -328,6 +330,8 @@ pub struct MaintenanceReport {
 
 #[derive(Debug, Default, Clone)]
 struct SyncCycleProgress {
+    cycle_id: u64,
+    last_req_nonce: Option<[u8; 16]>,
     rev_started_at_none: bool,
     iss_started_at_none: bool,
     rev_scanned: bool,
@@ -336,6 +340,8 @@ struct SyncCycleProgress {
     expected_iss_cursor: Option<[u8; 32]>,
     total_inserted_rev: usize,
     total_inserted_iss: usize,
+    observed_issuer_epoch: bool,
+    observed_cert_epoch: bool,
     had_error: bool,
 }
 
@@ -395,6 +401,7 @@ pub struct V2DaemonRuntime {
     pub local_mailboxes: Arc<RwLock<BTreeSet<String>>>,
     local_active_sessions: RwLock<Vec<SessionClaimV2>>,
     sync_cycles: Mutex<BTreeMap<NodeName, SyncCycleProgress>>,
+    next_sync_cycle_id: AtomicU64,
     snapshot_seq: AtomicU64,
     sse_notifier: RwLock<Option<SseNotifier>>,
 }
@@ -433,6 +440,7 @@ impl V2DaemonRuntime {
             local_mailboxes: Arc::new(RwLock::new(mailboxes)),
             local_active_sessions: RwLock::new(Vec::new()),
             sync_cycles: Mutex::new(BTreeMap::new()),
+            next_sync_cycle_id: AtomicU64::new(0),
             snapshot_seq: AtomicU64::new(0),
             sse_notifier: RwLock::new(None),
         }
@@ -974,6 +982,8 @@ impl V2DaemonRuntime {
             .map_err(V2StoreError::Protocol)?;
 
         // Persist valid CA-signed records even if bundle carried a partial error (§8.3).
+        let got_issuer_epoch = validated.valid_issuer_epoch.is_some();
+        let got_cert_epoch = validated.valid_cert_epoch.is_some();
         let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
         let persist_res: Result<(usize, usize), V2StoreError> = (|| {
             let mut inserted_issuances = 0usize;
@@ -1029,7 +1039,7 @@ impl V2DaemonRuntime {
             pruned_copy.set_hash() == bundle.rev_set_hash
                 && s.issuances().set_hash() == bundle.iss_set_hash
         };
-        let cycle_converged = {
+        let (cycle_converged, cycle_id, observed_issuer_epoch, observed_cert_epoch) = {
             let mut cycles = self.sync_cycles.lock().unwrap_or_else(|e| e.into_inner());
             let restart_both = sent_req.rev_after_digest.is_none()
                 && sent_req.rev_max_entries > 0
@@ -1047,9 +1057,46 @@ impl V2DaemonRuntime {
                         && cur.is_some_and(|c| c.iss_started_at_none))
             };
             if restart_both || restart_one {
-                cycles.insert(expected_peer.clone(), SyncCycleProgress::default());
+                let cid = self.next_sync_cycle_id.fetch_add(1, Ordering::Relaxed) + 1;
+                cycles.insert(
+                    expected_peer.clone(),
+                    SyncCycleProgress {
+                        cycle_id: cid,
+                        ..SyncCycleProgress::default()
+                    },
+                );
+            } else if !cycles.contains_key(expected_peer)
+                && (sent_req.rev_after_digest.is_some() || sent_req.iss_after_digest.is_some())
+                && let Ok(Some(persisted)) = s.load_peer_sync_state(expected_peer)
+                && persisted.cycle_id > 0
+                && (sent_req.rev_max_entries == 0
+                    || persisted.rev_cursor == sent_req.rev_after_digest)
+                && (sent_req.iss_max_entries == 0
+                    || persisted.iss_cursor == sent_req.iss_after_digest)
+            {
+                cycles.insert(
+                    expected_peer.clone(),
+                    SyncCycleProgress {
+                        cycle_id: persisted.cycle_id,
+                        rev_started_at_none: true,
+                        iss_started_at_none: true,
+                        expected_rev_cursor: persisted.rev_cursor,
+                        expected_iss_cursor: persisted.iss_cursor,
+                        ..SyncCycleProgress::default()
+                    },
+                );
             }
             let entry = cycles.entry(expected_peer.clone()).or_default();
+            if entry.cycle_id == 0 {
+                entry.cycle_id = self.next_sync_cycle_id.fetch_add(1, Ordering::Relaxed) + 1;
+            }
+            entry.last_req_nonce = Some(expected_nonce);
+            if got_issuer_epoch {
+                entry.observed_issuer_epoch = true;
+            }
+            if got_cert_epoch {
+                entry.observed_cert_epoch = true;
+            }
             if sent_req.rev_max_entries > 0 {
                 if sent_req.rev_after_digest.is_none() {
                     entry.rev_started_at_none = true;
@@ -1104,12 +1151,17 @@ impl V2DaemonRuntime {
                 && ((entry.total_inserted_rev == 0 && entry.total_inserted_iss == 0)
                     || pruned_hashes_match);
             let done = exact_match || full_scan_done;
+            let cid = entry.cycle_id;
+            let obs_ie = entry.observed_issuer_epoch;
+            let obs_ce = entry.observed_cert_epoch;
             if done {
                 cycles.remove(expected_peer);
             }
-            done
+            (done, cid, obs_ie, obs_ce)
         };
-        if cycle_converged {
+        let has_both_epochs = observed_issuer_epoch && observed_cert_epoch;
+        if cycle_converged && (s.trust_state() != DaemonTrustState::RestoredHold || has_both_epochs)
+        {
             s.mark_verified_sync_completed()?;
         }
         drop(s);
@@ -1118,6 +1170,19 @@ impl V2DaemonRuntime {
             subcode: AckSubcode::None,
             detail_cbor: Vec::new(),
         });
+        let verified_sync = if cycle_converged && validated.page_error.is_none() {
+            Some(VerifiedSyncEvidence {
+                peer: expected_peer.clone(),
+                cycle_id,
+                peer_rev_set_hash: bundle.rev_set_hash,
+                peer_iss_set_hash: bundle.iss_set_hash,
+                hashes_match: hashes_match || pruned_hashes_match,
+                has_issuer_epoch: observed_issuer_epoch,
+                has_cert_epoch: observed_cert_epoch,
+            })
+        } else {
+            None
+        };
         Ok(StateSyncStepOutcome {
             inserted_revocations,
             inserted_issuances,
@@ -1130,6 +1195,8 @@ impl V2DaemonRuntime {
             cycle_converged,
             peer_rev_set_hash: bundle.rev_set_hash,
             peer_iss_set_hash: bundle.iss_set_hash,
+            cycle_id,
+            verified_sync,
         })
     }
 
@@ -1397,6 +1464,7 @@ impl V2DaemonRuntime {
                         };
                         match (rev_res, iss_res) {
                             (Ok((rev_entries, rev_has_more)), Ok((iss_events, iss_has_more))) => {
+                                let serve_epochs = s.trust_state() == DaemonTrustState::Healthy;
                                 Ok(StateSyncBundleV2 {
                                     in_reply_to: meta.nonce,
                                     rev_total: s.revocations().len() as u64,
@@ -1407,13 +1475,16 @@ impl V2DaemonRuntime {
                                     iss_set_hash: s.issuances().set_hash(),
                                     iss_has_more,
                                     iss_events,
-                                    issuer_epoch: s
-                                        .issuer_epochs()
-                                        .current_active()
-                                        .ok()
-                                        .flatten()
-                                        .cloned(),
-                                    cert_epoch: s.latest_cert_epoch().cloned(),
+                                    issuer_epoch: if serve_epochs {
+                                        s.issuer_epochs().current_active().ok().flatten().cloned()
+                                    } else {
+                                        None
+                                    },
+                                    cert_epoch: if serve_epochs {
+                                        s.latest_cert_epoch().cloned()
+                                    } else {
+                                        None
+                                    },
                                     revocation_checkpoint: s.latest_checkpoint().cloned(),
                                 })
                             }

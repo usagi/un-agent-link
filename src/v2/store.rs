@@ -1,4 +1,4 @@
-//! Isolated Protocol v2 SQLite store (`application_id = 0x55414c32`, `user_version = 1`).
+//! Isolated Protocol v2 SQLite store (`application_id = 0x55414c32`, `user_version = 2`).
 //!
 //! Owns verified G-Set CRDT revocations/issuances, multi-admin epoch state,
 //! external trust-floor reconciliation, persistent replay cache, consultations
@@ -33,8 +33,18 @@ use un_agent_link_protocol::{
 };
 
 pub const V2_APPLICATION_ID: i64 = 0x55414c32; // "UAL2"
-pub const V2_SCHEMA_VERSION: i64 = 1;
+pub const V2_SCHEMA_VERSION: i64 = 2;
 const V2_SCHEMA_SQL: &str = include_str!("v2_schema.sql");
+const PEER_SYNC_TABLE_NAME: &str = "peer_sync_state";
+const PEER_SYNC_TABLE_SQL: &str = "CREATE TABLE peer_sync_state (
+    peer_node TEXT PRIMARY KEY,
+    cycle_id INTEGER NOT NULL DEFAULT 0 CHECK(cycle_id >= 0),
+    rev_cursor BLOB CHECK(rev_cursor IS NULL OR length(rev_cursor) = 32),
+    iss_cursor BLOB CHECK(iss_cursor IS NULL OR length(iss_cursor) = 32),
+    consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK(consecutive_failures >= 0),
+    next_retry_at INTEGER NOT NULL DEFAULT 0 CHECK(next_retry_at >= 0),
+    updated_at INTEGER NOT NULL
+) STRICT;";
 const PROGRESS_TOMBSTONE_SECS: u64 = 300;
 const RENEWAL_COMMIT_REVOKE_DELAY_SECS: u64 = 60;
 const RENEWAL_PENDING_TTL_SECS: u64 = 3_600;
@@ -320,6 +330,92 @@ fn check_integrity(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn migrate_v1_to_v2(
+    db: &Connection,
+    v2_ref: &BTreeMap<String, String>,
+    actual: &BTreeMap<String, String>,
+) -> Result<()> {
+    let mut v1_with_iss = v2_ref.clone();
+    v1_with_iss.remove(PEER_SYNC_TABLE_NAME);
+
+    let mut v1_legacy = v1_with_iss.clone();
+    let Some(dm_sql) = v1_legacy.get_mut("daemon_meta") else {
+        return Err(V2StoreError::Corrupt(
+            "reference schema missing daemon_meta",
+        ));
+    };
+    const ISS_COL_LINE: &str = "    recovery_required_iss_digests_json TEXT,\n";
+    if !dm_sql.contains(ISS_COL_LINE) {
+        return Err(V2StoreError::Corrupt(
+            "reference schema missing recovery_required_iss_digests_json",
+        ));
+    }
+    *dm_sql = dm_sql.replace(ISS_COL_LINE, "");
+
+    let is_legacy_v1 = actual == &v1_legacy;
+    let is_iss_v1 = actual == &v1_with_iss;
+    if !is_legacy_v1 && !is_iss_v1 {
+        return Err(V2StoreError::Incompatible("v1 schema structure mismatch"));
+    }
+
+    db.execute_batch("SAVEPOINT v1_to_v2;")?;
+    let res: Result<()> = (|| {
+        if is_legacy_v1 {
+            let Some(canonical_dm) = v2_ref.get("daemon_meta") else {
+                return Err(V2StoreError::Corrupt(
+                    "reference schema missing daemon_meta",
+                ));
+            };
+            db.execute_batch(
+                "CREATE TEMP TABLE daemon_meta_mig_backup AS SELECT
+                    singleton, cluster_id, local_node, initialized, trust_state,
+                    standby_until_promoted, snapshot_generation, floor_generation,
+                    revocation_floor, issuance_floor, revocation_set_hash, issuance_set_hash,
+                    applied_cert_epoch, recovery_expected_rev_hash, recovery_expected_iss_hash,
+                    recovery_required_rev_digests_json,
+                    recovery_reason, recovery_sync_verified, restored_sync_verified,
+                    reload_backoff_json
+                 FROM daemon_meta;
+                 DROP TABLE daemon_meta;",
+            )?;
+            db.execute_batch(canonical_dm)?;
+            db.execute_batch(
+                "INSERT INTO daemon_meta (
+                    singleton, cluster_id, local_node, initialized, trust_state,
+                    standby_until_promoted, snapshot_generation, floor_generation,
+                    revocation_floor, issuance_floor, revocation_set_hash, issuance_set_hash,
+                    applied_cert_epoch, recovery_expected_rev_hash, recovery_expected_iss_hash,
+                    recovery_required_rev_digests_json, recovery_required_iss_digests_json,
+                    recovery_reason, recovery_sync_verified, restored_sync_verified,
+                    reload_backoff_json
+                ) SELECT
+                    singleton, cluster_id, local_node, initialized, trust_state,
+                    standby_until_promoted, snapshot_generation, floor_generation,
+                    revocation_floor, issuance_floor, revocation_set_hash, issuance_set_hash,
+                    applied_cert_epoch, recovery_expected_rev_hash, recovery_expected_iss_hash,
+                    recovery_required_rev_digests_json, NULL,
+                    recovery_reason, recovery_sync_verified, restored_sync_verified,
+                    reload_backoff_json
+                  FROM temp.daemon_meta_mig_backup;
+                 DROP TABLE temp.daemon_meta_mig_backup;",
+            )?;
+        }
+        db.execute_batch(PEER_SYNC_TABLE_SQL)?;
+        db.pragma_update(None, "user_version", V2_SCHEMA_VERSION)?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            db.execute_batch("RELEASE SAVEPOINT v1_to_v2;")?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = db.execute_batch("ROLLBACK TO SAVEPOINT v1_to_v2; RELEASE SAVEPOINT v1_to_v2;");
+            Err(e)
+        }
+    }
+}
+
 fn inspect_or_init_schema(db: &Connection) -> Result<bool> {
     let actual = schema_objects(db)?;
     let app_id: i64 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
@@ -337,19 +433,63 @@ fn inspect_or_init_schema(db: &Connection) -> Result<bool> {
         return Ok(true);
     }
 
-    if app_id != V2_APPLICATION_ID || user_ver != V2_SCHEMA_VERSION {
+    if app_id != V2_APPLICATION_ID {
         return Err(V2StoreError::Incompatible(
-            "database application_id or user_version does not match v2",
+            "database application_id does not match v2",
         ));
     }
 
     let reference = Connection::open_in_memory()?;
     reference.execute_batch(V2_SCHEMA_SQL)?;
-    if actual != schema_objects(&reference)? {
+    let v2_ref = schema_objects(&reference)?;
+
+    if user_ver == 1 {
+        migrate_v1_to_v2(db, &v2_ref, &actual)?;
+        let migrated = schema_objects(db)?;
+        if migrated != v2_ref {
+            return Err(V2StoreError::Incompatible(
+                "v2 schema structure mismatch after v1 migration",
+            ));
+        }
+        check_integrity(db)?;
+        return Ok(false);
+    }
+
+    if user_ver != V2_SCHEMA_VERSION {
+        return Err(V2StoreError::Incompatible(
+            "database user_version does not match v2",
+        ));
+    }
+
+    if actual != v2_ref {
         return Err(V2StoreError::Incompatible("v2 schema structure mismatch"));
     }
     check_integrity(db)?;
     Ok(false)
+}
+
+/// Verified `StateSync` cycle completion evidence required for trust-state transitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedSyncEvidence {
+    pub peer: NodeName,
+    pub cycle_id: u64,
+    pub peer_rev_set_hash: [u8; 32],
+    pub peer_iss_set_hash: [u8; 32],
+    pub hashes_match: bool,
+    pub has_issuer_epoch: bool,
+    pub has_cert_epoch: bool,
+}
+
+/// Persisted per-peer `StateSync` continuation cursor and failure backoff record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerSyncRecord {
+    pub peer_node: NodeName,
+    pub cycle_id: u64,
+    pub rev_cursor: Option<[u8; 32]>,
+    pub iss_cursor: Option<[u8; 32]>,
+    pub consecutive_failures: u64,
+    pub next_retry_at: u64,
+    pub updated_at: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -1349,7 +1489,7 @@ impl V2Store {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn stage_pending_floor(
+    fn stage_pending_floor_full(
         &self,
         next_gen: u64,
         rev_floor: u64,
@@ -1357,8 +1497,10 @@ impl V2Store {
         rev_hash: [u8; 32],
         iss_hash: [u8; 32],
         checkpoint_cbor: Option<&[u8]>,
+        next_rev_digests_hex: Vec<String>,
+        next_iss_digests_hex: Vec<String>,
     ) -> Result<()> {
-        let iss_hex = Self::collect_iss_digests_hex(&self.issuances);
+        let cur_iss_hex = Self::collect_iss_digests_hex(&self.issuances);
         let pending = PendingFloorMarker::new(
             next_gen,
             rev_floor,
@@ -1366,9 +1508,9 @@ impl V2Store {
             rev_hash,
             iss_hash,
             checkpoint_cbor,
-            Self::collect_rev_digests_hex(&self.revocations),
+            next_rev_digests_hex,
         )
-        .with_required_issuance_digests(iss_hex.clone());
+        .with_required_issuance_digests(next_iss_digests_hex);
         let marker = ExternalFloorMarker::new(
             self.cluster_id,
             self.initialized,
@@ -1381,9 +1523,31 @@ impl V2Store {
             Self::collect_rev_digests_hex(&self.revocations),
             Some(pending),
         )
-        .with_required_issuance_digests(iss_hex);
+        .with_required_issuance_digests(cur_iss_hex);
         write_floor_atomic(&self.floor_path, &marker)?;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_pending_floor(
+        &self,
+        next_gen: u64,
+        rev_floor: u64,
+        iss_floor: u64,
+        rev_hash: [u8; 32],
+        iss_hash: [u8; 32],
+        checkpoint_cbor: Option<&[u8]>,
+    ) -> Result<()> {
+        self.stage_pending_floor_full(
+            next_gen,
+            rev_floor,
+            iss_floor,
+            rev_hash,
+            iss_hash,
+            checkpoint_cbor,
+            Self::collect_rev_digests_hex(&self.revocations),
+            Self::collect_iss_digests_hex(&self.issuances),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1397,8 +1561,7 @@ impl V2Store {
         checkpoint_cbor: Option<&[u8]>,
         next_digests_hex: Vec<String>,
     ) -> Result<()> {
-        let iss_hex = Self::collect_iss_digests_hex(&self.issuances);
-        let pending = PendingFloorMarker::new(
+        self.stage_pending_floor_full(
             next_gen,
             rev_floor,
             iss_floor,
@@ -1406,23 +1569,8 @@ impl V2Store {
             iss_hash,
             checkpoint_cbor,
             next_digests_hex,
+            Self::collect_iss_digests_hex(&self.issuances),
         )
-        .with_required_issuance_digests(iss_hex.clone());
-        let marker = ExternalFloorMarker::new(
-            self.cluster_id,
-            self.initialized,
-            self.floor_generation,
-            self.revocation_floor,
-            self.issuance_floor,
-            self.revocations.set_hash(),
-            self.issuances.set_hash(),
-            self.latest_checkpoint_cbor.as_deref(),
-            Self::collect_rev_digests_hex(&self.revocations),
-            Some(pending),
-        )
-        .with_required_issuance_digests(iss_hex);
-        write_floor_atomic(&self.floor_path, &marker)?;
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1504,6 +1652,118 @@ impl V2Store {
             iss_hash,
             self.latest_checkpoint_cbor.as_deref(),
         )
+    }
+
+    /// Load durable `StateSync` continuation cursors and backoff for `peer`.
+    pub fn load_peer_sync_state(&self, peer: &NodeName) -> Result<Option<PeerSyncRecord>> {
+        let row = self
+            .db
+            .query_row(
+                "SELECT cycle_id, rev_cursor, iss_cursor, consecutive_failures, next_retry_at, updated_at
+                 FROM peer_sync_state WHERE peer_node = ?1",
+                params![peer.as_str()],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<Vec<u8>>>(1)?,
+                        r.get::<_, Option<Vec<u8>>>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((cycle_id, rev_cur, iss_cur, fails, next_retry, updated_at)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(PeerSyncRecord {
+            peer_node: peer.clone(),
+            cycle_id: u64::try_from(cycle_id).unwrap_or(0),
+            rev_cursor: rev_cur
+                .map(|b| blob_to_fixed::<32>(b, "bad peer_sync rev_cursor"))
+                .transpose()?,
+            iss_cursor: iss_cur
+                .map(|b| blob_to_fixed::<32>(b, "bad peer_sync iss_cursor"))
+                .transpose()?,
+            consecutive_failures: u64::try_from(fails).unwrap_or(0),
+            next_retry_at: u64::try_from(next_retry).unwrap_or(0),
+            updated_at: u64::try_from(updated_at).unwrap_or(0),
+        }))
+    }
+
+    /// Persist `StateSync` continuation cursors and failure backoff for `peer`.
+    pub fn save_peer_sync_state(&mut self, rec: &PeerSyncRecord) -> Result<()> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO peer_sync_state (
+                peer_node, cycle_id, rev_cursor, iss_cursor,
+                consecutive_failures, next_retry_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            ON CONFLICT(peer_node) DO UPDATE SET
+                cycle_id = excluded.cycle_id,
+                rev_cursor = excluded.rev_cursor,
+                iss_cursor = excluded.iss_cursor,
+                consecutive_failures = excluded.consecutive_failures,
+                next_retry_at = excluded.next_retry_at,
+                updated_at = excluded.updated_at",
+            params![
+                rec.peer_node.as_str(),
+                rec.cycle_id as i64,
+                rec.rev_cursor.as_ref().map(|b| b.as_slice()),
+                rec.iss_cursor.as_ref().map(|b| b.as_slice()),
+                rec.consecutive_failures as i64,
+                rec.next_retry_at as i64,
+                rec.updated_at as i64,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Reset continuation cursors and backoff for `peer` after a converged cycle.
+    pub fn reset_peer_sync_cursors(&mut self, peer: &NodeName, now_unix: u64) -> Result<()> {
+        let rec = PeerSyncRecord {
+            peer_node: peer.clone(),
+            cycle_id: 0,
+            rev_cursor: None,
+            iss_cursor: None,
+            consecutive_failures: 0,
+            next_retry_at: 0,
+            updated_at: now_unix,
+        };
+        self.save_peer_sync_state(&rec)
+    }
+
+    /// Transition `BootstrapSyncRequired -> Healthy` using verified peer sync evidence
+    /// including both `IssuerEpochV2` and `CertEpochV2` from a `Healthy` peer.
+    pub fn complete_bootstrap_sync_verified(
+        &mut self,
+        evidence: &VerifiedSyncEvidence,
+    ) -> Result<()> {
+        if !evidence.hashes_match || !evidence.has_issuer_epoch || !evidence.has_cert_epoch {
+            return Err(V2StoreError::TrustStateViolation(
+                "bootstrap completion requires matching hashes and verified epochs from a healthy peer",
+            ));
+        }
+        self.complete_bootstrap_sync(evidence.peer_rev_set_hash, evidence.peer_iss_set_hash)
+    }
+
+    /// Transition `RestoredHold -> Healthy` standby using verified peer sync evidence
+    /// including both `IssuerEpochV2` and `CertEpochV2` from a `Healthy` peer.
+    pub fn complete_restored_sync_verified(
+        &mut self,
+        evidence: &VerifiedSyncEvidence,
+    ) -> Result<()> {
+        if !evidence.has_issuer_epoch || !evidence.has_cert_epoch {
+            return Err(V2StoreError::TrustStateViolation(
+                "restored_hold exit requires verified issuer and cert epochs from a healthy peer",
+            ));
+        }
+        self.mark_verified_sync_completed()?;
+        self.complete_restored_sync_to_standby()
     }
 
     /// Record that a verified `StateSyncBundleV2` from a peer converged with local state.
@@ -2156,13 +2416,15 @@ impl V2Store {
             self.next_floor_generation()?
         };
         if !in_recovery {
-            self.stage_pending_floor(
+            self.stage_pending_floor_full(
                 next_gen,
                 self.revocation_floor,
                 new_floor,
                 self.revocations.set_hash(),
                 new_hash,
                 self.latest_checkpoint_cbor.as_deref(),
+                Self::collect_rev_digests_hex(&self.revocations),
+                Self::collect_iss_digests_hex(&next_set),
             )?;
         }
         let tx = self
@@ -3246,13 +3508,15 @@ impl V2Store {
         }
 
         if !in_recovery {
-            self.stage_pending_floor(
+            self.stage_pending_floor_full(
                 next_gen,
                 self.revocation_floor,
                 new_iss_floor,
                 self.revocations.set_hash(),
                 new_iss_hash,
                 self.latest_checkpoint_cbor.as_deref(),
+                Self::collect_rev_digests_hex(&self.revocations),
+                Self::collect_iss_digests_hex(&next_issuances),
             )?;
         }
 
@@ -3976,13 +4240,15 @@ impl V2Store {
         self.check_enroll_name_available(joiner_node, &joiner_ed25519_pub)?;
 
         if !in_recovery {
-            self.stage_pending_floor(
+            self.stage_pending_floor_full(
                 next_gen,
                 self.revocation_floor,
                 new_iss_floor,
                 self.revocations.set_hash(),
                 new_iss_hash,
                 self.latest_checkpoint_cbor.as_deref(),
+                Self::collect_rev_digests_hex(&self.revocations),
+                Self::collect_iss_digests_hex(&next_issuances),
             )?;
         }
 
@@ -4168,13 +4434,15 @@ impl V2Store {
             self.next_floor_generation()?
         };
         if !in_recovery {
-            self.stage_pending_floor(
+            self.stage_pending_floor_full(
                 next_gen,
                 self.revocation_floor,
                 new_iss_floor,
                 self.revocations.set_hash(),
                 new_iss_hash,
                 self.latest_checkpoint_cbor.as_deref(),
+                Self::collect_rev_digests_hex(&self.revocations),
+                Self::collect_iss_digests_hex(&next_issuances),
             )?;
         }
         let tx = self

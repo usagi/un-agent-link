@@ -52,6 +52,57 @@ pub trait V2OutboundTransport: Send + Sync + 'static {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<WildcardReply>, TransportError>> + Send + 'a>>;
 }
 
+/// Thread-safe handle allowing live TLS reload to swap the active outbound transport
+/// without holding a lock across any `.await` boundary.
+pub struct SwappableOutboundTransport {
+    inner: std::sync::RwLock<Arc<dyn V2OutboundTransport>>,
+}
+
+impl SwappableOutboundTransport {
+    pub fn new(initial: Arc<dyn V2OutboundTransport>) -> Self {
+        Self {
+            inner: std::sync::RwLock::new(initial),
+        }
+    }
+
+    pub fn swap(&self, next: Arc<dyn V2OutboundTransport>) {
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = next;
+    }
+
+    fn current(&self) -> Arc<dyn V2OutboundTransport> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl V2OutboundTransport for SwappableOutboundTransport {
+    fn put_info<'a>(
+        &'a self,
+        payload: Vec<u8>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + 'a>> {
+        let t = self.current();
+        Box::pin(async move { t.put_info(payload).await })
+    }
+
+    fn get_unicast<'a>(
+        &'a self,
+        key: KeyExprV2,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, TransportError>> + Send + 'a>> {
+        let t = self.current();
+        Box::pin(async move { t.get_unicast(key, payload, timeout).await })
+    }
+
+    fn get_wildcard_info<'a>(
+        &'a self,
+        payload: Vec<u8>,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<WildcardReply>, TransportError>> + Send + 'a>> {
+        let t = self.current();
+        Box::pin(async move { t.get_wildcard_info(payload, timeout).await })
+    }
+}
+
 impl V2OutboundTransport for InMemoryNode {
     fn put_info<'a>(
         &'a self,

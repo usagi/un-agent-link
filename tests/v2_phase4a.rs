@@ -1237,3 +1237,529 @@ async fn ask_artifact_ordering_retry_until_deadline_and_immutable_reply_expiry()
         assert_eq!(pj["consultation_expires_at"].as_u64().unwrap(), orig_exp);
     }
 }
+
+#[test]
+fn schema_v1_to_v2_migration_and_unknown_version_rejection() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("legacy-v1.sqlite3");
+    let floor = dir.path().join("legacy-floor.json");
+    let ca = generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400).unwrap();
+
+    // Build a genuine Phase 3 v1 schema (no `recovery_required_iss_digests_json`, no `peer_sync_state`).
+    let v2_sql = include_str!("../src/v2/v2_schema.sql");
+    let v1_no_iss = v2_sql.replace("    recovery_required_iss_digests_json TEXT,\n", "");
+    let v1_sql = v1_no_iss
+        .split("CREATE TABLE peer_sync_state")
+        .next()
+        .unwrap();
+
+    let empty_revs = un_agent_link_protocol::state::RevocationSet::new();
+    let mut iss_set = un_agent_link_protocol::state::IssuanceSet::new();
+    let iss1 = IssuanceEventV2::sign(
+        &ca.keypair,
+        cluster_id(),
+        node("node-a"),
+        [0x11; 32],
+        [0x11; 32],
+        serial(1),
+        0,
+        IssuanceKind::Enroll,
+        NOW + 86_400,
+        node("node-a"),
+        1,
+        NOW,
+    )
+    .unwrap();
+    let dig1 = iss1.entry_digest().unwrap();
+    let cbor1 = iss1.encode().unwrap();
+    iss_set
+        .insert_verified(iss1.clone(), &ca.keypair.public_bytes(), cluster_id())
+        .unwrap();
+
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(v1_sql).unwrap();
+        conn.pragma_update(None, "application_id", un_agent_link::v2::V2_APPLICATION_ID)
+            .unwrap();
+        conn.pragma_update(None, "user_version", 1i64).unwrap();
+        conn.execute(
+            "INSERT INTO daemon_meta (
+                singleton, cluster_id, local_node, initialized, trust_state,
+                standby_until_promoted, snapshot_generation, floor_generation,
+                revocation_floor, issuance_floor, revocation_set_hash, issuance_set_hash,
+                applied_cert_epoch, recovery_sync_verified, restored_sync_verified
+            ) VALUES (1, ?1, 'node-a', 1, 'healthy', 0, 1, 1, 0, 1, ?2, ?3, 0, 0, 0)",
+            rusqlite::params![
+                cluster_id().0.as_slice(),
+                empty_revs.set_hash().as_slice(),
+                iss_set.set_hash().as_slice(),
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO issuances (
+                entry_digest, node_name, cert_serial, cert_seq,
+                initial_pubkey_sha256, current_pubkey_sha256, not_after, cbor
+            ) VALUES (?1, 'node-a', ?2, 0, ?3, ?3, ?4, ?5)",
+            rusqlite::params![
+                dig1.as_slice(),
+                iss1.cert_serial.as_bytes().as_slice(),
+                iss1.initial_pubkey_sha256.as_slice(),
+                iss1.not_after as i64,
+                cbor1,
+            ],
+        )
+        .unwrap();
+    }
+
+    // Write matching external floor marker so migrated DB opens Healthy.
+    let marker = ExternalFloorMarker::new(
+        cluster_id(),
+        true,
+        1,
+        0,
+        1,
+        empty_revs.set_hash(),
+        iss_set.set_hash(),
+        None,
+        Vec::new(),
+        None,
+    )
+    .with_required_issuance_digests(vec![un_agent_link_protocol::identity::to_lower_hex(&dig1)]);
+    write_floor_atomic(&floor, &marker).unwrap();
+
+    // Open triggers transactional v1 -> v2 migration.
+    {
+        let mut s = V2Store::open(
+            &db,
+            &floor,
+            cluster_id(),
+            node("node-a"),
+            ca.keypair.public_bytes(),
+            DaemonTrustState::Healthy,
+        )
+        .unwrap();
+        assert_eq!(s.trust_state(), DaemonTrustState::Healthy);
+        assert_eq!(s.issuances().len(), 1);
+        s.save_peer_sync_state(&un_agent_link::v2::PeerSyncRecord {
+            peer_node: node("peer-b"),
+            cycle_id: 7,
+            rev_cursor: None,
+            iss_cursor: Some(dig1),
+            consecutive_failures: 0,
+            next_retry_at: 0,
+            updated_at: NOW,
+        })
+        .unwrap();
+        assert_eq!(
+            s.load_peer_sync_state(&node("peer-b"))
+                .unwrap()
+                .unwrap()
+                .cycle_id,
+            7
+        );
+    }
+    let uv: i64 = Connection::open(&db)
+        .unwrap()
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(uv, un_agent_link::v2::V2_SCHEMA_VERSION);
+
+    // Unknown user_version = 99 MUST be rejected.
+    let bad_db = dir.path().join("bad-ver.sqlite3");
+    std::fs::copy(&db, &bad_db).unwrap();
+    Connection::open(&bad_db)
+        .unwrap()
+        .pragma_update(None, "user_version", 99i64)
+        .unwrap();
+    assert!(matches!(
+        V2Store::open(
+            &bad_db,
+            dir.path().join("bad-floor.json"),
+            cluster_id(),
+            node("node-a"),
+            ca.keypair.public_bytes(),
+            DaemonTrustState::Healthy,
+        ),
+        Err(V2StoreError::Incompatible(_))
+    ));
+
+    // Tampered v1 schema MUST be rejected.
+    let tampered = dir.path().join("tampered-v1.sqlite3");
+    {
+        let conn = Connection::open(&tampered).unwrap();
+        conn.execute_batch(v1_sql).unwrap();
+        conn.execute_batch("CREATE TABLE unexpected_junk (id INTEGER PRIMARY KEY) STRICT;")
+            .unwrap();
+        conn.pragma_update(None, "application_id", un_agent_link::v2::V2_APPLICATION_ID)
+            .unwrap();
+        conn.pragma_update(None, "user_version", 1i64).unwrap();
+    }
+    assert!(matches!(
+        V2Store::open(
+            &tampered,
+            dir.path().join("tampered-floor.json"),
+            cluster_id(),
+            node("node-a"),
+            ca.keypair.public_bytes(),
+            DaemonTrustState::Healthy,
+        ),
+        Err(V2StoreError::Incompatible(_))
+    ));
+}
+
+#[test]
+fn pending_issuance_floor_records_post_insert_digests() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("pf.sqlite3");
+    let floor = dir.path().join("pf-floor.json");
+    let ca = generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400).unwrap();
+
+    let iss1 = IssuanceEventV2::sign(
+        &ca.keypair,
+        cluster_id(),
+        node("n1"),
+        [0x10; 32],
+        [0x10; 32],
+        serial(1),
+        0,
+        IssuanceKind::Enroll,
+        NOW + 86_400,
+        node("alpha"),
+        1,
+        NOW,
+    )
+    .unwrap();
+    let iss2 = IssuanceEventV2::sign(
+        &ca.keypair,
+        cluster_id(),
+        node("n2"),
+        [0x20; 32],
+        [0x20; 32],
+        serial(2),
+        0,
+        IssuanceKind::Enroll,
+        NOW + 86_400,
+        node("alpha"),
+        1,
+        NOW,
+    )
+    .unwrap();
+    let dig1_hex = un_agent_link_protocol::identity::to_lower_hex(&iss1.entry_digest().unwrap());
+    let dig2_hex = un_agent_link_protocol::identity::to_lower_hex(&iss2.entry_digest().unwrap());
+
+    let pre_marker: ExternalFloorMarker;
+    let post_hash: [u8; 32];
+    let post_gen: u64;
+    let rev_hash: [u8; 32];
+    {
+        let mut s = V2Store::open(
+            &db,
+            &floor,
+            cluster_id(),
+            node("alpha"),
+            ca.keypair.public_bytes(),
+            DaemonTrustState::Healthy,
+        )
+        .unwrap();
+        s.mark_initialized().unwrap();
+        s.insert_issuance(iss1).unwrap();
+        pre_marker = read_floor(&floor).unwrap().unwrap();
+        assert_eq!(
+            pre_marker.required_issuance_digests_hex,
+            vec![dig1_hex.clone()]
+        );
+
+        s.insert_issuance(iss2).unwrap();
+        let post_marker = read_floor(&floor).unwrap().unwrap();
+        assert!(
+            post_marker
+                .required_issuance_digests_hex
+                .contains(&dig1_hex)
+        );
+        assert!(
+            post_marker
+                .required_issuance_digests_hex
+                .contains(&dig2_hex)
+        );
+        post_hash = post_marker.issuance_set_hash().unwrap();
+        post_gen = post_marker.generation;
+        rev_hash = post_marker.revocation_set_hash().unwrap();
+    }
+
+    // Simulate crash after DB commit with pending marker carrying post-insert digests.
+    let pending = un_agent_link::v2::PendingFloorMarker::new(
+        post_gen,
+        0,
+        2,
+        rev_hash,
+        post_hash,
+        None,
+        Vec::new(),
+    )
+    .with_required_issuance_digests(vec![dig1_hex.clone(), dig2_hex.clone()]);
+    let crashed_marker = ExternalFloorMarker::new(
+        cluster_id(),
+        true,
+        pre_marker.generation,
+        0,
+        1,
+        rev_hash,
+        pre_marker.issuance_set_hash().unwrap(),
+        None,
+        Vec::new(),
+        Some(pending),
+    )
+    .with_required_issuance_digests(vec![dig1_hex.clone()]);
+    write_floor_atomic(&floor, &crashed_marker).unwrap();
+
+    let reopened = V2Store::open(
+        &db,
+        &floor,
+        cluster_id(),
+        node("alpha"),
+        ca.keypair.public_bytes(),
+        DaemonTrustState::Healthy,
+    )
+    .unwrap();
+    assert_eq!(reopened.trust_state(), DaemonTrustState::Healthy);
+    let finalized = read_floor(&floor).unwrap().unwrap();
+    assert!(finalized.pending.is_none());
+    assert!(finalized.required_issuance_digests_hex.contains(&dig1_hex));
+    assert!(finalized.required_issuance_digests_hex.contains(&dig2_hex));
+}
+
+#[tokio::test]
+async fn state_sync_over_16_pages_continuation_backoff_and_healthy_only_bootstrap() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400).unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let beta_dir = dir.path().join("beta");
+    let gamma_dir = dir.path().join("gamma");
+
+    let make_prof = |p: &std::path::Path, name: &str, ser: u8, trust: DaemonTrustState| {
+        let id = make_identity(&ca, name, ser);
+        let pdir = un_agent_link::v2::V2ProfileDir::new(p);
+        std::fs::create_dir_all(pdir.root()).unwrap();
+        std::fs::create_dir_all(pdir.artifacts_dir()).unwrap();
+        std::fs::write(
+            pdir.ca_cert_path(),
+            un_agent_link::v2::encode_pem("CERTIFICATE", &ca.cert_der),
+        )
+        .unwrap();
+        std::fs::write(
+            pdir.node_cert_path(),
+            un_agent_link::v2::encode_pem("CERTIFICATE", &id.leaf_cert_der),
+        )
+        .unwrap();
+        std::fs::write(
+            pdir.node_key_path(),
+            un_agent_link::v2::encode_pem("PRIVATE KEY", &id.ed25519_key.to_pkcs8_der()),
+        )
+        .unwrap();
+        un_agent_link::v2::save_x25519_keys(&pdir.x25519_path(), &id.active_x25519, None).unwrap();
+        let mut s = V2Store::open(
+            pdir.db_path(),
+            pdir.floor_path(),
+            cluster_id(),
+            node(name),
+            ca.keypair.public_bytes(),
+            trust,
+        )
+        .unwrap();
+        let ie = un_agent_link_protocol::state::IssuerEpochV2::sign(
+            &ca.keypair,
+            cluster_id(),
+            1,
+            node("alpha"),
+            NOW,
+        )
+        .unwrap();
+        let ce =
+            un_agent_link_protocol::state::CertEpochV2::sign(&ca.keypair, cluster_id(), 1, NOW)
+                .unwrap();
+        s.insert_issuer_epoch(ie).unwrap();
+        s.insert_cert_epoch(ce).unwrap();
+        if trust == DaemonTrustState::Healthy {
+            s.mark_initialized().unwrap();
+        }
+        let cfg = un_agent_link::v2::V2NodeConfig {
+            version: un_agent_link::v2::V2_CONFIG_VERSION,
+            profile: "default".to_owned(),
+            cluster_id_hex: cluster_id().to_hex(),
+            node_name: name.to_owned(),
+            description: name.to_owned(),
+            tags: vec![],
+            fixed_mailboxes: vec!["codex".to_owned()],
+            listen: vec![],
+            connect: vec![],
+            multicast: false,
+            multicast_address: None,
+            mcp_http_enabled: false,
+            mcp_http_bind: "127.0.0.1".to_owned(),
+            mcp_http_port: 0,
+            mcp_http_sse_enabled: false,
+            allowed_export_dir: None,
+            is_admin: name == "alpha",
+            bootstrap_peers: vec![],
+        };
+        cfg.save(&pdir.config_path()).unwrap();
+        s
+    };
+
+    // 1. Seed 520 issuances (17 pages at STATE_SYNC_ISS_PAGE = 32) on alpha (Healthy).
+    let mut a_store = make_prof(&alpha_dir, "alpha", 1, DaemonTrustState::Healthy);
+    for i in 0..520u32 {
+        let mut sb = [0u8; 16];
+        sb[12..16].copy_from_slice(&(i + 100).to_be_bytes());
+        let ser = CertSerial::from_bytes(sb).unwrap();
+        let mut pk = [0u8; 32];
+        pk[0..4].copy_from_slice(&i.to_be_bytes());
+        let ev = IssuanceEventV2::sign(
+            &ca.keypair,
+            cluster_id(),
+            node(&format!("m{i}")),
+            pk,
+            pk,
+            ser,
+            0,
+            IssuanceKind::Enroll,
+            NOW + 86_400,
+            node("alpha"),
+            1,
+            NOW,
+        )
+        .unwrap();
+        a_store.insert_issuance(ev).unwrap();
+    }
+    drop(a_store);
+
+    // beta & gamma start in BootstrapSyncRequired; beta knows gamma ONLY first.
+    drop(make_prof(
+        &beta_dir,
+        "beta",
+        2,
+        DaemonTrustState::BootstrapSyncRequired,
+    ));
+    drop(make_prof(
+        &gamma_dir,
+        "gamma",
+        3,
+        DaemonTrustState::BootstrapSyncRequired,
+    ));
+    un_agent_link::v2::save_known_peers(
+        &un_agent_link::v2::V2ProfileDir::new(&beta_dir).known_peers_path(),
+        &[node("gamma")],
+    )
+    .unwrap();
+
+    let bus = InMemoryBus::new(cluster_id());
+    let a_net = Arc::new(
+        bus.register_node(
+            node("alpha"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let b_net = Arc::new(
+        bus.register_node(
+            node("beta"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let g_net = Arc::new(
+        bus.register_node(
+            node("gamma"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let clk = Arc::new(AtomicU64::new(NOW));
+    let mk_opts = |c: Arc<AtomicU64>| un_agent_link::v2::V2DaemonOptions {
+        info_publish_interval: Duration::from_secs(60),
+        sync_interval: Duration::from_secs(60),
+        maintenance_interval: Duration::from_secs(60),
+        outbox_cfg: OutboxWorkerConfig {
+            rpc_timeout: Duration::from_millis(200),
+            ..OutboxWorkerConfig::default()
+        },
+        clock: Arc::new(move || c.load(Ordering::Relaxed)),
+    };
+    let a_d =
+        un_agent_link::v2::start_v2_daemon_with_in_memory(&alpha_dir, a_net, mk_opts(clk.clone()))
+            .await
+            .unwrap();
+    let b_d =
+        un_agent_link::v2::start_v2_daemon_with_in_memory(&beta_dir, b_net, mk_opts(clk.clone()))
+            .await
+            .unwrap();
+    let g_d =
+        un_agent_link::v2::start_v2_daemon_with_in_memory(&gamma_dir, g_net, mk_opts(clk.clone()))
+            .await
+            .unwrap();
+
+    // 2. Two BootstrapSyncRequired nodes syncing ONLY with each other MUST remain BootstrapSyncRequired.
+    b_d.sync_peers_once().await;
+    assert_eq!(
+        b_d.runtime().store.lock().unwrap().trust_state(),
+        DaemonTrustState::BootstrapSyncRequired
+    );
+
+    // 3. Partition beta <-> gamma to verify per-peer exponential backoff persistence.
+    bus.partition(&node("beta"), &node("gamma"));
+    b_d.sync_peers_once().await;
+    let bo = b_d
+        .runtime()
+        .store
+        .lock()
+        .unwrap()
+        .load_peer_sync_state(&node("gamma"))
+        .unwrap()
+        .unwrap();
+    assert!(bo.consecutive_failures >= 1);
+    assert!(bo.next_retry_at > NOW);
+
+    // 4. Point beta at alpha (Healthy, 520 issuances = 17 pages):
+    //    First sync hits 16-page cap and persists continuation cursor; second sync completes!
+    un_agent_link::v2::save_known_peers(
+        &un_agent_link::v2::V2ProfileDir::new(&beta_dir).known_peers_path(),
+        &[node("alpha")],
+    )
+    .unwrap();
+    b_d.sync_peers_once().await;
+    assert_eq!(
+        b_d.runtime().store.lock().unwrap().trust_state(),
+        DaemonTrustState::BootstrapSyncRequired
+    );
+    let mid = b_d
+        .runtime()
+        .store
+        .lock()
+        .unwrap()
+        .load_peer_sync_state(&node("alpha"))
+        .unwrap()
+        .unwrap();
+    assert!(mid.iss_cursor.is_some());
+    assert!(b_d.runtime().store.lock().unwrap().issuances().len() >= 512);
+
+    b_d.sync_peers_once().await;
+    assert_eq!(
+        b_d.runtime().store.lock().unwrap().trust_state(),
+        DaemonTrustState::Healthy
+    );
+    assert_eq!(b_d.runtime().store.lock().unwrap().issuances().len(), 520);
+
+    a_d.shutdown().await;
+    b_d.shutdown().await;
+    g_d.shutdown().await;
+}

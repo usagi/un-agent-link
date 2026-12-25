@@ -1,4 +1,4 @@
--- Protocol v2 isolated SQLite schema (`application_id = 0x55414c32`, `user_version = 1`).
+-- Protocol v2 isolated SQLite schema (`application_id = 0x55414c32`, `user_version = 2`).
 -- Kept completely separate from Protocol v1 so v1 binaries refuse to open v2 databases.
 
 CREATE TABLE daemon_meta (
@@ -256,3 +256,13 @@ CREATE TABLE artifacts (
 ) STRICT;
 
 CREATE INDEX artifacts_sender ON artifacts(sender_node);
+
+CREATE TABLE peer_sync_state (
+    peer_node TEXT PRIMARY KEY,
+    cycle_id INTEGER NOT NULL DEFAULT 0 CHECK(cycle_id >= 0),
+    rev_cursor BLOB CHECK(rev_cursor IS NULL OR length(rev_cursor) = 32),
+    iss_cursor BLOB CHECK(iss_cursor IS NULL OR length(iss_cursor) = 32),
+    consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK(consecutive_failures >= 0),
+    next_retry_at INTEGER NOT NULL DEFAULT 0 CHECK(next_retry_at >= 0),
+    updated_at INTEGER NOT NULL
+) STRICT;
