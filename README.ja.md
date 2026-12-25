@@ -14,8 +14,8 @@
 
 最新の公式ビルドは [GitHub Releases（最新版）](https://github.com/usagi/un-agent-link/releases/latest) からダウンロードできます。
 
-- **Windows x64**: `un-agent-link-<VER>-windows-x86_64.zip`（UNPM 2.0 管理版）
-- **Linux x64（UNPM 2.0 管理版）**: `un-agent-link-<VER>-linux-x86_64.tar.gz`
+- **Windows x64**: `un-agent-link-<VER>-windows-x86_64.zip`（UNPM 管理版）
+- **Linux x64（UNPM 管理版）**: `un-agent-link-<VER>-linux-x86_64.tar.gz`
 - **Linux x64（ポータブル版）**: `un-agent-link-<VER>-linux-x86_64-portable.tar.gz`
 - **チェックサム**: `SHA256SUMS`（`sha256sum -c SHA256SUMS` で検証できます）
 
@@ -48,6 +48,7 @@ flowchart LR
 - **90 日証明書の自動更新＋ワンクリック一括更新**：有効期間は 90 日で、残り 30 日以下になると既存 mTLS メッシュ上から無停止で自動更新します。GUI の設定タブまたは `un-agent-link renew` で全端末を一括再発行することもできます。
 - **暗号化 CA バックアップと自動保持期限**：`ca export / import` で CA 秘密鍵をパスフレーズ暗号化（PBKDF2-HMAC-SHA256 + AES-256-GCM）して退避・復旧できます。古い相談履歴と添付ファイルは `retention_days`（既定 30 日）で自動削除されます。
 - **本文を渡さない汎用イベントフック**：`config.toml` の `[hooks] on_incoming` を設定すると、本文を漏らさずメタデータ（`UAL_EVENT`, `UAL_REQUEST_ID`, `UAL_FROM`, `UAL_TO`, `UAL_NODE`）だけで外部通知ツール等と疎結合に連携できます。
+- **Protocol v2 CLI・リファレンスクレート（プレビュー）**：既存の v1 CLI / GUI との互換性を維持したまま、CBOR + zstd + HPKE エンベロープ、SPAKE2 オンボーディング、ローカル Streamable HTTP MCP（`127.0.0.1`）、独立クレート（`un-agent-link-protocol` / `un-agent-link-zenoh`）を備えた新スタックを `un-agent-link v2` サブコマンドから利用できます。
 
 ## CLI クイックスタート
 
@@ -128,6 +129,9 @@ cargo build --locked --release --bin un-agent-link
 - [はじめての 3 ステップ](docs/manual.ja.md) — ダウンロード、クラスタ作成、AI アプリ連携の最短手順
 - [ネットワーク・証明書管理](docs/network.md) — 自動検出、招待、静的接続、90 日自動更新、CA バックアップ、失効
 - [アーキテクチャと仕様](docs/architecture.md) — SQLite 永続化、保持期限、IPC 署名、MCP ツール、イベントフック
+- [Protocol v2 仕様書](docs/protocol.md) — CBOR/zstd/HPKE ワイヤ形式、SPAKE2 オンボーディング、証明書更新、失効、状態同期
+- [Zenoh トランスポート仕様（v2）](docs/zenoh-transport.md) — mTLS セッション構成、キー表現、キュー制御、無停止リロード
+- [Streamable HTTP MCP 仕様（v2）](docs/mcp-http.md) — ローカル `127.0.0.1` MCP エンドポイント、トークン管理、SSE 通知
 - [運用とトラブルシュート](docs/operations.md) — `service`、`doctor`、`top`、GUI テーマ、カスタムエージェント
 - [ビルドと配布](docs/packaging.md) — ポータブル版と UNPM 連携
 - [セキュリティ方針](SECURITY.md)

@@ -14,8 +14,8 @@ One self-contained Rust binary provides network creation, zero-config Zenoh auto
 
 Prebuilt binaries are available on [GitHub Releases (Latest)](https://github.com/usagi/un-agent-link/releases/latest):
 
-- **Windows x64**: `un-agent-link-<VER>-windows-x86_64.zip` (UNPM 2.0 managed package)
-- **Linux x64 (UNPM 2.0 managed)**: `un-agent-link-<VER>-linux-x86_64.tar.gz`
+- **Windows x64**: `un-agent-link-<VER>-windows-x86_64.zip` (UNPM managed package)
+- **Linux x64 (UNPM managed)**: `un-agent-link-<VER>-linux-x86_64.tar.gz`
 - **Linux x64 (portable)**: `un-agent-link-<VER>-linux-x86_64-portable.tar.gz`
 - **Checksums**: `SHA256SUMS` (verify with `sha256sum -c SHA256SUMS`)
 
@@ -48,6 +48,7 @@ flowchart LR
 - **Automatic 90-day certificate renewal**: Leaf certificates renew automatically within 30 days of expiry over the existing mTLS mesh without dropping local IPC or SQLite. One-click cluster-wide reissue is available via GUI and `un-agent-link renew`.
 - **Encrypted CA backup & retention**: Export/import the cluster CA key with passphrase encryption (PBKDF2-HMAC-SHA256 + AES-256-GCM). Old consultations and artifacts expire cleanly via `retention_days`.
 - **Event hooks without leaking payloads**: Configure `[hooks] on_incoming` in `config.toml` to notify external tools using only metadata (`UAL_EVENT`, `UAL_REQUEST_ID`, `UAL_FROM`, `UAL_TO`, `UAL_NODE`).
+- **Protocol v2 CLI & reference crates (preview)**: Run `un-agent-link v2 --help` for the new Protocol v2 stack featuring CBOR + zstd + HPKE envelopes, SPAKE2 onboarding, local Streamable HTTP MCP (`127.0.0.1`), and independent `un-agent-link-protocol` / `un-agent-link-zenoh` crates alongside the existing v1 CLI and GUI.
 
 ## CLI Quick Start
 
@@ -128,6 +129,9 @@ UN-AgentLink uses a cluster-scoped Ed25519 CA with mutual TLS between peers, sig
 - [Quick Start Manual](docs/manual.en.md) — 3-step setup from download to AI app integration
 - [Network & Certificate Management](docs/network.md) — auto-discovery, invites, static peers, 90-day auto-renewal, CA backup, revocation
 - [Architecture & Protocol](docs/architecture.md) — SQLite persistence, retention, IPC signing, MCP tools, event hooks
+- [Protocol v2 Specification](docs/protocol.md) — CBOR/zstd/HPKE wire format, SPAKE2 onboarding, certificate renewal, revocation, and state sync
+- [Zenoh Transport Binding (v2)](docs/zenoh-transport.md) — mTLS session layout, key expressions, queues, and dual-reload
+- [Streamable HTTP MCP (v2)](docs/mcp-http.md) — local `127.0.0.1` MCP endpoint, bearer tokens, and SSE notifications
 - [Operations & Troubleshooting](docs/operations.md) — `service`, `doctor`, `top`, GUI themes, custom agents
 - [Packaging & Distribution](docs/packaging.md) — portable builds and UNPM integration
 - [Security Policy](SECURITY.md)
