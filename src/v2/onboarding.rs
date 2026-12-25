@@ -261,9 +261,8 @@ pub struct InviteIssuerParams<'a> {
     pub ca_pem: &'a [u8],
     pub ca_key: &'a Ed25519Keypair,
     pub cluster_description: &'a str,
-    pub now_unix: u64,
-    pub readiness_check: Option<crate::v2::runtime::IssuerReadinessCheck>,
-    pub clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+    pub readiness_check: crate::v2::runtime::IssuerReadinessCheck,
+    pub clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 /// Run the issuer side of RFC 9382 SPAKE2 invite onboarding over an async TCP stream (§7.1).
@@ -315,7 +314,7 @@ where
         .await;
         return Err(OnboardingTransportError::Rejected("invite not found"));
     };
-    if invite.expires_at <= p.now_unix {
+    if invite.expires_at <= (p.clock)() {
         let _ = write_frame(
             stream,
             &OnboardingFrame::Error {
@@ -426,12 +425,8 @@ where
                 )),
             },
             Ok(None) => {
-                let issue_now = p.clock.as_ref().map_or(p.now_unix, |c| c());
-                if !s.can_issue()
-                    || p.readiness_check
-                        .as_ref()
-                        .is_some_and(|check| !check(&s, issue_now))
-                {
+                let issue_now = (p.clock)();
+                if !s.can_issue() || !(p.readiness_check)(&s, issue_now) {
                     Err((
                         OnboardingErrorCode::NotActiveIssuer,
                         "issuer unavailable".to_owned(),
@@ -518,7 +513,7 @@ where
         }
     };
 
-    let (issued, cert_resp) = auth_invite.seal_bundle(&bundle, p.now_unix)?;
+    let (issued, cert_resp) = auth_invite.seal_bundle(&bundle, (p.clock)())?;
     write_frame(stream, &cert_resp, ONBOARDING_IO_TIMEOUT).await?;
 
     let commit = read_frame(stream, OnboardingFrameStage::PreAuth, ONBOARDING_IO_TIMEOUT).await?;
@@ -526,7 +521,7 @@ where
     let confirm_res = {
         let cert_sha = sha256(&node_cert_der);
         let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
-        s.confirm_invite_enrollment(invite.invite_id, cert_sha, p.now_unix)
+        s.confirm_invite_enrollment(invite.invite_id, cert_sha, (p.clock)())
     };
     if let Err(err) = confirm_res {
         let (code, msg) = error_code_for_store(&err);
@@ -610,22 +605,22 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnOnce(&EnrolledNodeArtifacts) -> Result<(), String>,
 {
-    run_invite_joiner_tcp_with_hooks(stream, p, before_commit, || {}).await
+    run_invite_joiner_tcp_with_hooks(stream, p, before_commit, || Ok(())).await
 }
 
-/// Variant of `run_invite_joiner_tcp_with_hook` that additionally invokes `on_commit_attempted`
-/// as soon as `EnrollCommit` transmission completes or errors so callers can distinguish
-/// pre-send staged credentials from uncertain commit attempts.
+/// Variant of `run_invite_joiner_tcp_with_hook` that additionally invokes `before_commit_send`
+/// immediately BEFORE sending `EnrollCommit` so callers can durably mark the commit uncertain
+/// before any bytes leave the host (and abort cleanly if persistence fails).
 pub async fn run_invite_joiner_tcp_with_hooks<S, F, C>(
     stream: &mut S,
     p: InviteJoinerParams<'_>,
     before_commit: F,
-    on_commit_attempted: C,
+    before_commit_send: C,
 ) -> Result<EnrolledNodeArtifacts, OnboardingTransportError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnOnce(&EnrolledNodeArtifacts) -> Result<(), String>,
-    C: FnOnce(),
+    C: FnOnce() -> Result<(), String>,
 {
     write_frame(
         stream,
@@ -699,9 +694,10 @@ where
     })?;
 
     let commit = Spake2Joiner::build_enroll_commit(&keys, &bundle.node_cert_der);
-    let write_res = write_frame(stream, &commit, ONBOARDING_IO_TIMEOUT).await;
-    on_commit_attempted();
-    write_res?;
+    before_commit_send().map_err(|_| {
+        OnboardingTransportError::Rejected("failed to persist commit-uncertain state before commit")
+    })?;
+    write_frame(stream, &commit, ONBOARDING_IO_TIMEOUT).await?;
     let ack = read_frame(stream, OnboardingFrameStage::PreAuth, ONBOARDING_IO_TIMEOUT).await?;
     let expected_sha = sha256(&bundle.node_cert_der);
     if !matches!(ack, OnboardingFrame::EnrollCommitAck { cert_sha256 } if cert_sha256 == expected_sha)
@@ -842,16 +838,17 @@ pub struct ApproveAdminParams<'a> {
     pub ca_pem: &'a [u8],
     pub ca_key: &'a Ed25519Keypair,
     pub cluster_description: &'a str,
-    pub now_unix: u64,
     pub readiness_check: crate::v2::runtime::IssuerReadinessCheck,
-    pub clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+    pub clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 /// Offline / test-only variant of `run_approve_admin_tcp_with_hook` with a no-op ACL hook.
-/// Live daemons MUST use `run_approve_admin_tcp_with_hook` so pre-ACK ACL reload is enforced.
+/// Callers must hold an exclusive offline `ProfileLock`. Live daemons MUST use
+/// `run_approve_admin_tcp_with_hook` so pre-ACK ACL reload is enforced.
 pub async fn run_approve_admin_tcp_offline<S, F, Fut>(
     stream: &mut S,
     store: Arc<Mutex<V2Store>>,
+    _offline_lock: &crate::v2::daemon::ProfileLock,
     p: ApproveAdminParams<'_>,
     confirm_sas: F,
 ) -> Result<NodeName, OnboardingTransportError>
@@ -935,7 +932,7 @@ where
                 )),
             },
             Ok(None) => {
-                let issue_now = p.clock.as_ref().map_or(p.now_unix, |c| c());
+                let issue_now = (p.clock)();
                 if !s.can_issue() || !(p.readiness_check)(&s, issue_now) {
                     Err((
                         OnboardingErrorCode::NotActiveIssuer,
@@ -1022,7 +1019,7 @@ where
         }
     };
 
-    let (issued, cert_resp) = approved.seal_bundle(&bundle, p.now_unix)?;
+    let (issued, cert_resp) = approved.seal_bundle(&bundle, (p.clock)())?;
     write_frame(stream, &cert_resp, ONBOARDING_IO_TIMEOUT).await?;
 
     let commit = read_frame(stream, OnboardingFrameStage::PreAuth, ONBOARDING_IO_TIMEOUT).await?;
@@ -1030,7 +1027,7 @@ where
     let confirm_res = {
         let cert_sha = sha256(&node_cert_der);
         let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
-        s.confirm_enrollment_by_cert_sha256(cert_sha, p.now_unix)
+        s.confirm_enrollment_by_cert_sha256(cert_sha, (p.clock)())
     };
     if let Err(err) = confirm_res {
         let (code, msg) = error_code_for_store(&err);

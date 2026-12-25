@@ -870,9 +870,8 @@ async fn tcp_onboarding_invite_and_attempt_capped_sas_approve() {
                 ca_pem: &ca_pem_s1,
                 ca_key: &ca_kp,
                 cluster_description: "test cluster",
-                now_unix: NOW,
-                readiness_check: None,
-                clock: None,
+                readiness_check: Arc::new(|_, _| true),
+                clock: Arc::new(|| NOW),
             },
         )
         .await
@@ -927,9 +926,8 @@ async fn tcp_onboarding_invite_and_attempt_capped_sas_approve() {
                 ca_pem: &ca_pem_s1b,
                 ca_key: &ca_kp,
                 cluster_description: "test cluster",
-                now_unix: NOW + 1,
-                readiness_check: None,
-                clock: None,
+                readiness_check: Arc::new(|_, _| true),
+                clock: Arc::new(|| NOW + 1),
             },
         )
         .await
@@ -979,9 +977,8 @@ async fn tcp_onboarding_invite_and_attempt_capped_sas_approve() {
                 ca_pem: &ca_pem_s1c,
                 ca_key: &ca_kp,
                 cluster_description: "test cluster",
-                now_unix: NOW + 2,
-                readiness_check: None,
-                clock: None,
+                readiness_check: Arc::new(|_, _| true),
+                clock: Arc::new(|| NOW + 2),
             },
         )
         .await
@@ -1034,9 +1031,8 @@ async fn tcp_onboarding_invite_and_attempt_capped_sas_approve() {
                 ca_pem: &ca_pem_s1d,
                 ca_key: &ca_kp,
                 cluster_description: "test cluster",
-                now_unix: NOW,
-                readiness_check: None,
-                clock: None,
+                readiness_check: Arc::new(|_, _| true),
+                clock: Arc::new(|| NOW),
             },
         )
         .await
@@ -1094,9 +1090,16 @@ async fn tcp_onboarding_invite_and_attempt_capped_sas_approve() {
 
     let mut admin_sock = TcpStream::connect(addr2).await.unwrap();
     let ca_kp2 = Ed25519Keypair::from_seed(ca_key_bytes2);
+    let admin_pdir = un_agent_link::v2::V2ProfileDir::new(dir.path());
+    let un_agent_link::v2::ProfileAccess::Offline(offline_lock) =
+        un_agent_link::v2::acquire_profile_access(&admin_pdir).unwrap()
+    else {
+        panic!("expected offline profile lock");
+    };
     let approved_name = run_approve_admin_tcp_offline(
         &mut admin_sock,
         admin_store.clone(),
+        &offline_lock,
         ApproveAdminParams {
             request_id: req_id,
             expected_joiner: node("delta"),
@@ -1104,9 +1107,8 @@ async fn tcp_onboarding_invite_and_attempt_capped_sas_approve() {
             ca_pem: &ca_pem2,
             ca_key: &ca_kp2,
             cluster_description: "test cluster",
-            now_unix: NOW,
             readiness_check: Arc::new(|_, _| true),
-            clock: None,
+            clock: Arc::new(|| NOW),
         },
         |admin_sas, _joiner| async move {
             let waiter_sas = sas_rx.await.unwrap();

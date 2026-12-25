@@ -4738,6 +4738,21 @@ impl V2Store {
         Ok(())
     }
 
+    pub fn invite_enrolled_nodes(&self, invite_id: [u8; 16]) -> Result<BTreeSet<NodeName>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT joiner_node FROM invite_enrollments WHERE invite_id = ?1")?;
+        let rows = stmt.query_map(params![invite_id.as_slice()], |r| r.get::<_, String>(0))?;
+        let mut out = BTreeSet::new();
+        for row in rows {
+            let name = row?;
+            let node = NodeName::parse(&name)
+                .map_err(|_| V2StoreError::Corrupt("invalid joiner_node in invite_enrollments"))?;
+            out.insert(node);
+        }
+        Ok(out)
+    }
+
     pub fn lookup_invite_enrollment(
         &self,
         invite_id: [u8; 16],

@@ -193,6 +193,7 @@ struct CliFlags {
     url: Option<String>,
     bearer_env: Option<String>,
     allow_git_tracked: bool,
+    reset_pending: bool,
     scope: Option<String>,
     serial: Option<String>,
     pubkey_hash: Option<String>,
@@ -320,6 +321,10 @@ fn parse_flags(args: &[&str]) -> Result<CliFlags, String> {
                 f.allow_git_tracked = true;
                 rest = tail;
             }
+            "--reset-pending" => {
+                f.reset_pending = true;
+                rest = tail;
+            }
             "--scope" => {
                 let (&v, t) = tail.split_first().ok_or("missing value for --scope")?;
                 f.scope = Some(v.to_owned());
@@ -374,7 +379,7 @@ fn v2_usage() -> &'static str {
     "un-agent-link v2 init|invite|join|start|doctor|token|mcp|revoke|ca [OPTIONS]\n\
   v2 init [--dir DIR] [--name NODE] [--description TEXT] [--tag TAG ...] [--listen EP ...] [--connect EP ...] [--no-multicast] [--mcp-port PORT] [--json]\n\
   v2 invite [--dir DIR] [--bind IP:PORT] [--minutes N] [--uses N] [--json]  (NDJSON: listening, then completed; includes ca_pubkey_hash_hex for --uses > 1)\n\
-  v2 join CODE --host IP:PORT [--dir DIR] [--name NODE] [--ca-pin HEX] [--listen EP ...] [--connect EP ...] [--no-multicast] [--mcp-port PORT] [--json]\n\
+  v2 join CODE --host IP:PORT [--dir DIR] [--name NODE] [--ca-pin HEX] [--listen EP ...] [--connect EP ...] [--no-multicast] [--mcp-port PORT] [--reset-pending] [--json]\n\
   v2 start [--dir DIR] [--json]\n\
   v2 doctor [--dir DIR] [--json]\n\
   v2 token issue|rotate|revoke|list [--dir DIR] [--profile PROFILE] [--agent AGENT] [--port PORT] [--token-id ID] [--grace-secs N] [--json]\n\
@@ -383,7 +388,8 @@ fn v2_usage() -> &'static str {
   v2 ca export FILE [--dir DIR] [--passphrase-env VAR] [--iterations N] [--json]\n\
   v2 ca import FILE --dir DIR [--passphrase-env VAR] [--json]\n\
   v2 ca promote --dir DIR [--json]\n\
-  v2 recover-override --dir DIR [--json]"
+  v2 recover-override --dir DIR [--json]\n\
+  v2 recover-ack --dir DIR [--json]"
 }
 
 fn build_rt() -> Result<tokio::runtime::Runtime, String> {
@@ -628,7 +634,6 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                                         let desc_c = desc_arc.clone();
                                         let local_node_chk = id.local_node.clone();
                                         let known_peers_chk = pdir.known_peers_path();
-                                        let session_started_at = now;
                                         join_set.spawn(async move {
                                             let _permit = permit;
                                             let key = Ed25519Keypair::from_seed(ca_seed);
@@ -637,6 +642,11 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                                                     if !s.can_issue() {
                                                         return false;
                                                     }
+                                                    let Ok(this_invite_nodes) =
+                                                        s.invite_enrolled_nodes(invite_id)
+                                                    else {
+                                                        return false;
+                                                    };
                                                     let mut revoked = std::collections::BTreeSet::new();
                                                     let mut rcur = None;
                                                     while let Ok((page, more)) =
@@ -660,7 +670,8 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                                                             cur = ev.entry_digest().ok();
                                                             if ev.node_name != local_node_chk
                                                                 && !revoked.contains(&ev.node_name)
-                                                                && ev.issued_at < session_started_at
+                                                                && !this_invite_nodes
+                                                                    .contains(&ev.node_name)
                                                             {
                                                                 return false;
                                                             }
@@ -672,6 +683,7 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                                                     for n in load_known_peers(&known_peers_chk) {
                                                         if n != local_node_chk
                                                             && !revoked.contains(&n)
+                                                            && !this_invite_nodes.contains(&n)
                                                         {
                                                             return false;
                                                         }
@@ -688,9 +700,8 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                                                     ca_pem: &pem_c,
                                                     ca_key: &key,
                                                     cluster_description: &desc_c,
-                                                    now_unix: system_now_unix(),
-                                                    readiness_check: Some(offline_readiness),
-                                                    clock: Some(Arc::new(system_now_unix)),
+                                                    readiness_check: offline_readiness,
+                                                    clock: Arc::new(system_now_unix),
                                                 },
                                             )
                                             .await
@@ -817,6 +828,18 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                 leaf_cert_sha256_hex: String,
             }
 
+            // Explicit cleanup when caller asks to discard a stale pending join state/keys.
+            if flags.reset_pending {
+                if pending_dir.exists() {
+                    std::fs::remove_dir_all(&pending_dir)
+                        .map_err(|e| err("save_failed", e.to_string()))?;
+                }
+                if pending_keys_path.exists() {
+                    std::fs::remove_file(&pending_keys_path)
+                        .map_err(|e| err("save_failed", e.to_string()))?;
+                }
+            }
+
             // Resume a previously staged enrollment without re-contacting the issuer,
             // validating typed metadata, CA hash, invite hash, and full profile BEFORE moving into dir.
             if V2ProfileDir::new(&pending_dir).is_v2_dir() {
@@ -849,7 +872,7 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                     PendingJoinState::Staged => {
                         return Err(err(
                             "pending_join_uncommitted",
-                            "staged join never attempted EnrollCommit; clean pending directory or retry enrollment"
+                            "staged join never attempted EnrollCommit; re-run with --reset-pending to discard staged state and retry enrollment"
                                 .to_owned(),
                         ));
                     }
@@ -954,7 +977,7 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                 let _ = std::fs::remove_file(&pending_keys_path);
                 let (cfg_done, id_done, store_done) = load_v2_identity_and_store(&dir, now)
                     .map_err(|e| err("load_failed", e.to_string()))?;
-                let out = json!({
+                let mut out = json!({
                     "dir": dir.display().to_string(),
                     "cluster_id_hex": id_done.cluster_id.to_hex(),
                     "ca_pubkey_hash_hex": to_lower_hex(&pubkey_sha256(&id_done.ca_pub)),
@@ -966,6 +989,14 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                     "resumed": true,
                     "resumed_state": meta.state,
                 });
+                if meta.state == PendingJoinState::CommitUncertain
+                    && let Some(obj) = out.as_object_mut()
+                {
+                    obj.insert(
+                        "warning".to_owned(),
+                        json!("resumed_from_commit_uncertain_verify_cluster_sync"),
+                    );
+                }
                 print_ok(cmd_name, out, as_json);
                 return Ok(());
             }
@@ -1043,6 +1074,9 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
             let staging_tmp = parent.join(format!(".v2-join-{}", to_lower_hex(&stage_nonce)));
             let staged_ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let staged_ok_hook = staged_ok.clone();
+            let commit_uncertain_persisted =
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let commit_uncertain_hook = commit_uncertain_persisted.clone();
             let staged_meta: std::sync::Arc<std::sync::Mutex<Option<PendingJoinMeta>>> =
                 std::sync::Arc::new(std::sync::Mutex::new(None));
             let staged_meta_hook = staged_meta.clone();
@@ -1116,22 +1150,25 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                         let mut g = staged_meta_attempt
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
-                        if let Some(ref mut meta) = *g {
-                            meta.state = PendingJoinState::CommitUncertain;
-                            if let Ok(val) = serde_json::to_value(&*meta) {
-                                let _ = write_private_json_atomic(
-                                    &pending_for_attempt.join("pending-join-meta.json"),
-                                    &val,
-                                );
-                            }
-                        }
+                        let meta = g
+                            .as_mut()
+                            .ok_or_else(|| "missing staged join metadata".to_owned())?;
+                        meta.state = PendingJoinState::CommitUncertain;
+                        let val = serde_json::to_value(&*meta).map_err(|e| e.to_string())?;
+                        write_private_json_atomic(
+                            &pending_for_attempt.join("pending-join-meta.json"),
+                            &val,
+                        )?;
+                        commit_uncertain_hook.store(true, std::sync::atomic::Ordering::Release);
+                        Ok(())
                     },
                 )
                 .await;
                 if let Err(e) = join_res {
-                    // Once credentials are staged (or on transient/unauthenticated errors),
-                    // NEVER wipe pending_dir or pending_keys_path.
-                    if staged_ok_hook.load(std::sync::atomic::Ordering::Acquire) {
+                    // Once CommitUncertain is persisted (EnrollCommit may be sent), NEVER wipe
+                    // pending_dir or pending_keys_path. Before send, always keep pending_keys_path
+                    // intact on any RemoteError so idempotent retries can reuse the same keys.
+                    if commit_uncertain_hook.load(std::sync::atomic::Ordering::Acquire) {
                         return Err(JoinAttemptError::Uncertain(e.to_string()));
                     }
                     return match e {
@@ -1156,13 +1193,14 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                 Ok(s) => s,
                 Err(JoinAttemptError::ExplicitRejection(msg)) => {
                     let _ = std::fs::remove_dir_all(&staging_tmp);
-                    let _ = std::fs::remove_dir_all(&pending_dir);
-                    let _ = std::fs::remove_file(&pending_keys_path);
+                    if staged_ok.load(std::sync::atomic::Ordering::Acquire) {
+                        let _ = std::fs::remove_dir_all(&pending_dir);
+                    }
                     return Err(err("join_rejected", msg));
                 }
                 Err(JoinAttemptError::Uncertain(e)) => {
                     let _ = std::fs::remove_dir_all(&staging_tmp);
-                    if staged_ok.load(std::sync::atomic::Ordering::Acquire) {
+                    if commit_uncertain_persisted.load(std::sync::atomic::Ordering::Acquire) {
                         // Preserve pending_dir & metadata after EnrollCommit may have reached issuer!
                         return Err(err(
                             "join_commit_uncertain",
@@ -1172,17 +1210,33 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                             ),
                         ));
                     }
+                    if staged_ok.load(std::sync::atomic::Ordering::Acquire) {
+                        let _ = std::fs::remove_dir_all(&pending_dir);
+                    }
                     return Err(err("join_failed", e));
                 }
             };
             if let Some(mut meta) = staged_meta.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 meta.state = PendingJoinState::Confirmed;
-                if let Ok(val) = serde_json::to_value(&meta) {
-                    let _ = write_private_json_atomic(
-                        &pending_dir.join("pending-join-meta.json"),
-                        &val,
-                    );
-                }
+                let val = serde_json::to_value(&meta).map_err(|e| {
+                    err(
+                        "save_failed",
+                        format!(
+                            "enrollment credentials preserved at '{}'; failed to encode confirmed metadata: {e}",
+                            pending_dir.display()
+                        ),
+                    )
+                })?;
+                write_private_json_atomic(&pending_dir.join("pending-join-meta.json"), &val)
+                    .map_err(|e| {
+                        err(
+                            "save_failed",
+                            format!(
+                                "enrollment credentials preserved at '{}'; failed to persist confirmed metadata: {e}",
+                                pending_dir.display()
+                            ),
+                        )
+                    })?;
             }
             // Keep pending-join-meta.json intact across final rename so move failures remain resumable.
             if let Err(e) = commit_dir_atomic(&pending_dir, &dir) {
@@ -1680,6 +1734,34 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
             };
             let out = override_v2_recovery_single_peer(&dir, now)
                 .map_err(|e| err("recover_override_failed", e.to_string()))?;
+            print_ok(cmd_name, out, as_json);
+            Ok(())
+        }
+        "recover-ack" => {
+            let dir = resolve_dir(flags.dir).map_err(|e| err("invalid_dir", e))?;
+            let pdir = V2ProfileDir::new(&dir);
+            let _profile_lock = match acquire_profile_access(&pdir)
+                .map_err(|e| err("lock_error", e.to_string()))?
+            {
+                ProfileAccess::RunningDaemon => {
+                    let out = call_admin_ipc(&pdir.ipc_path(), AdminIpcCommand::RecoverAck)
+                        .map_err(|(c, m)| err(&c, m))?;
+                    print_ok(cmd_name, out, as_json);
+                    return Ok(());
+                }
+                ProfileAccess::Offline(lock) => lock,
+            };
+            let (_, _, mut store) = load_v2_identity_and_store(&dir, now)
+                .map_err(|e| err("recover_ack_failed", e.to_string()))?;
+            let had_unacked = store.floorless_recovery_warning().is_some();
+            store
+                .acknowledge_recovery_audit()
+                .map_err(|e| err("recover_ack_failed", e.to_string()))?;
+            let out = json!({
+                "acknowledged": true,
+                "was_unacknowledged": had_unacked,
+                "trust_state": format!("{:?}", store.trust_state()).to_lowercase(),
+            });
             print_ok(cmd_name, out, as_json);
             Ok(())
         }

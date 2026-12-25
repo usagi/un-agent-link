@@ -1095,7 +1095,7 @@ impl V2DaemonRuntime {
                 );
             } else if !cycles.contains_key(expected_peer)
                 && (sent_req.rev_after_digest.is_some() || sent_req.iss_after_digest.is_some())
-                && let Ok(Some(persisted)) = s.load_peer_sync_state(expected_peer)
+                && let Some(persisted) = s.load_peer_sync_state(expected_peer)?
                 && persisted.cycle_id > 0
                 && (sent_req.rev_max_entries == 0
                     || persisted.rev_cursor == sent_req.rev_after_digest)

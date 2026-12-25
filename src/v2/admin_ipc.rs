@@ -106,6 +106,7 @@ pub enum AdminIpcCommand {
         iterations: u32,
     },
     RecoverOverride,
+    RecoverAck,
     InviteRun {
         bind_addr: String,
         minutes: u64,
@@ -176,6 +177,7 @@ impl std::fmt::Debug for AdminIpcCommand {
                 .field("iterations", iterations)
                 .finish(),
             Self::RecoverOverride => f.write_str("RecoverOverride"),
+            Self::RecoverAck => f.write_str("RecoverAck"),
             Self::InviteRun {
                 bind_addr,
                 minutes,

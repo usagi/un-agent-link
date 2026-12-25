@@ -3040,16 +3040,27 @@ async fn sync_with_known_peers_once(
                 }
             };
             peer_reachable = true;
-            let Ok(step) = runtime.apply_state_sync_reply(
+            let step = match runtime.apply_state_sync_reply(
                 &reply_bytes,
                 &peer,
                 &req_payload,
                 req_nonce,
                 clock(),
-            ) else {
-                failed_this_peer = true;
-                hit_page_cap = false;
-                break;
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    if matches!(
+                        e,
+                        V2StoreError::Database(_) | V2StoreError::Floor(_) | V2StoreError::Io(_)
+                    ) {
+                        outcome
+                            .persist_errors
+                            .push(format!("apply_state_sync_reply({peer}): {e}"));
+                    }
+                    failed_this_peer = true;
+                    hit_page_cap = false;
+                    break;
+                }
             };
             cycle_id = step.cycle_id;
             rev_cursor = step.next_rev_cursor.or(rev_cursor);
@@ -5731,6 +5742,29 @@ fn build_admin_ipc_handler(
                         }
                     }
                 }
+                AdminIpcCommand::RecoverAck => {
+                    let res = {
+                        let mut store = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+                        let had_unacked = store.floorless_recovery_warning().is_some();
+                        store.acknowledge_recovery_audit().map(|()| {
+                            json!({
+                                "acknowledged": true,
+                                "was_unacknowledged": had_unacked,
+                                "trust_state": format!("{:?}", store.trust_state()).to_lowercase(),
+                            })
+                        })
+                    };
+                    match res {
+                        Ok(val) => {
+                            let _ = sink.send(&AdminIpcResponse::ok(val)).await;
+                        }
+                        Err(e) => {
+                            let _ = sink
+                                .send(&AdminIpcResponse::err("recover_ack_failed", e.to_string()))
+                                .await;
+                        }
+                    }
+                }
                 AdminIpcCommand::InviteRun {
                     bind_addr,
                     minutes,
@@ -5993,9 +6027,8 @@ fn build_admin_ipc_handler(
                                                     ca_pem: &pem_c,
                                                     ca_key: &key,
                                                     cluster_description: &desc_c,
-                                                    now_unix: clk_c(),
-                                                    readiness_check: Some(invite_readiness),
-                                                    clock: Some(clk_c.clone()),
+                                                    readiness_check: invite_readiness,
+                                                    clock: clk_c.clone(),
                                                 },
                                                 |joined| {
                                                     let joined_name = joined.clone();
@@ -6112,10 +6145,25 @@ fn build_admin_ipc_handler(
                     }
                     if !client_disconnected {
                         if !acl_reload_failures.is_empty() {
+                            let failed_nodes: Vec<String> =
+                                acl_reload_failures.keys().cloned().collect();
                             let details: Vec<String> = acl_reload_failures
                                 .iter()
                                 .map(|(n, e)| format!("{n}: {e}"))
                                 .collect();
+                            let _ = sink
+                                .send(&AdminIpcResponse::event(
+                                    "acl_reload_summary",
+                                    json!({
+                                        "event": "acl_reload_summary",
+                                        "joined": accepted,
+                                        "acl_reloaded": false,
+                                        "acl_reload_failed": failed_nodes,
+                                        "acl_reload_pending": pending_reloads,
+                                        "pending_connections": pending_connections,
+                                    }),
+                                ))
+                                .await;
                             let _ = sink
                                 .send(&AdminIpcResponse::err(
                                     "acl_reload_failed",

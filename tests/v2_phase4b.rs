@@ -1506,9 +1506,8 @@ async fn zero_manual_seeding_invite_join_sync_and_ask_reply_over_zenoh_mtls() {
                 ca_pem: &ca_pem,
                 ca_key: &ca_key,
                 cluster_description: "test cluster",
-                now_unix: now,
-                readiness_check: None,
-                clock: None,
+                readiness_check: Arc::new(|_, _| true),
+                clock: Arc::new(move || now),
             },
         )
         .await
@@ -5723,9 +5722,8 @@ async fn approve_pre_ack_hook_blocks_ack_and_dual_session_commit_runs_before_clo
             ca_pem: &ca_pem,
             ca_key: &ca_kp1,
             cluster_description: "test",
-            now_unix: now,
             readiness_check: Arc::new(|_, _| false),
-            clock: None,
+            clock: Arc::new(move || now),
         },
         |admin_sas, _| async move {
             let _ = sas_rx1.await.unwrap();
@@ -5778,9 +5776,8 @@ async fn approve_pre_ack_hook_blocks_ack_and_dual_session_commit_runs_before_clo
             ca_pem: &ca_pem,
             ca_key: &ca_kp2,
             cluster_description: "test",
-            now_unix: now,
             readiness_check: Arc::new(|_, _| true),
-            clock: None,
+            clock: Arc::new(move || now),
         },
         |admin_sas, _| async move {
             let _ = sas_rx2.await.unwrap();
@@ -7880,9 +7877,8 @@ async fn live_invite_clock_and_startup_x25519_mirror_reconciliation() {
                 ca_pem: &ca_pem,
                 ca_key: &ca_key,
                 cluster_description: "test",
-                now_unix: now,
-                readiness_check: Some(Arc::new(move |_, issue_now| issue_now <= now + 10)),
-                clock: Some(clk_fn),
+                readiness_check: Arc::new(move |_, issue_now| issue_now <= now + 10),
+                clock: clk_fn,
             },
         )
         .await
@@ -8726,4 +8722,440 @@ async fn promoted_standby_preserves_uncertain_member_commit_pending() {
         g_s2_der
     );
     gamma_d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn join_preserves_keys_on_expired_and_auth_failed_resets_and_aborts_before_commit_send() {
+    use std::sync::Mutex;
+    use tokio::net::TcpListener as TokioTcpListener;
+    use un_agent_link::v2::{
+        InviteIssuerParams, InviteJoinerParams, OnboardingTransportError, run_invite_issuer_tcp,
+        run_invite_joiner_tcp_with_hooks, write_frame,
+    };
+    use un_agent_link_protocol::onboarding::{
+        InviteMode, OnboardingErrorCode, OnboardingFrame, OnboardingFrameStage,
+    };
+
+    let now = now_unix();
+    let dir = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_un-agent-link");
+
+    // (1) Unauthenticated Expired and AuthFailed errors MUST preserve pending_keys_path.
+    for (name, err_code) in [
+        ("expnode", OnboardingErrorCode::Expired),
+        ("authnode", OnboardingErrorCode::AuthFailed),
+    ] {
+        let target_dir = dir.path().join(name);
+        let keys_path = dir.path().join(format!(".{name}.v2-join-keys.json"));
+        let lst = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = lst.local_addr().unwrap();
+        let mock_srv = tokio::spawn(async move {
+            let (mut sock, _) = lst.accept().await.unwrap();
+            let _ = un_agent_link::v2::read_frame(
+                &mut sock,
+                OnboardingFrameStage::PreAuth,
+                Duration::from_secs(5),
+            )
+            .await;
+            let _ = write_frame(
+                &mut sock,
+                &OnboardingFrame::Error {
+                    code: err_code,
+                    message: "rejected".to_owned(),
+                },
+                Duration::from_secs(5),
+            )
+            .await;
+        });
+        let out = tokio::task::spawn_blocking({
+            let td = target_dir.clone();
+            let nm = name.to_owned();
+            move || {
+                Command::new(bin)
+                    .args([
+                        "v2",
+                        "join",
+                        "123456",
+                        "--host",
+                        &addr.to_string(),
+                        "--dir",
+                        td.to_str().unwrap(),
+                        "--name",
+                        &nm,
+                        "--no-multicast",
+                        "--json",
+                    ])
+                    .output()
+                    .unwrap()
+            }
+        })
+        .await
+        .unwrap();
+        let _ = mock_srv.await;
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(!out.status.success(), "{v}");
+        assert_eq!(v["error"]["code"], "join_rejected", "{v}");
+        assert!(
+            keys_path.exists(),
+            "{err_code:?} must preserve pending_keys_path"
+        );
+    }
+
+    // (2) --reset-pending explicitly removes stale pending dir & keys before fresh join.
+    let reset_dir = dir.path().join("rst");
+    let reset_pending = dir.path().join(".rst.v2-join-pending");
+    let reset_keys = dir.path().join(".rst.v2-join-keys.json");
+    fs::create_dir_all(&reset_pending).unwrap();
+    fs::write(&reset_keys, b"{}").unwrap();
+    let out = Command::new(bin)
+        .args([
+            "v2",
+            "join",
+            "123456",
+            "--host",
+            "127.0.0.1:1",
+            "--dir",
+            reset_dir.to_str().unwrap(),
+            "--name",
+            "rst",
+            "--no-multicast",
+            "--reset-pending",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        !reset_pending.exists(),
+        "--reset-pending must clear pending dir"
+    );
+
+    // (3) before_commit_send error MUST abort BEFORE EnrollCommit is written to stream.
+    let alpha_dir = dir.path().join("alpha");
+    let mut init_opts = V2InitOptions::with_node(node("alpha"));
+    init_opts.mcp_http_enabled = false;
+    init_opts.mcp_http_port = 0;
+    init_opts.multicast = false;
+    let _ = init_v2_cluster(&alpha_dir, init_opts, now).unwrap();
+    let (_, a_id, mut a_s) = load_v2_identity_and_store(&alpha_dir, now).unwrap();
+    let ca_pin = pubkey_sha256(&a_id.ca_pub);
+    let ca_der = a_id.ca_cert_der.clone();
+    let ca_pem = fs::read(V2ProfileDir::new(&alpha_dir).ca_cert_path()).unwrap();
+    let ca_key = Ed25519Keypair::from_seed(*a_id.ca_key.unwrap().seed_bytes());
+    let invite_id = [0x61u8; 16];
+    a_s.create_invite(invite_id, "ABCDEFGH23", now + 600, 2, now)
+        .unwrap();
+    let shared_s = Arc::new(Mutex::new(a_s));
+    let limiter = Arc::new(Mutex::new(
+        un_agent_link_protocol::onboarding::InviteAttemptLimiter::new(invite_id, 5),
+    ));
+    let lst = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = lst.local_addr().unwrap();
+    let srv_s = shared_s.clone();
+    let srv = tokio::spawn(async move {
+        let (mut sock, _) = lst.accept().await.unwrap();
+        run_invite_issuer_tcp(
+            &mut sock,
+            srv_s,
+            limiter,
+            InviteIssuerParams {
+                invite_id,
+                ca_cert_der: &ca_der,
+                ca_pem: &ca_pem,
+                ca_key: &ca_key,
+                cluster_description: "test",
+                readiness_check: Arc::new(|_, _| true),
+                clock: Arc::new(move || now),
+            },
+        )
+        .await
+    });
+    let mut cli = TcpStream::connect(addr).await.unwrap();
+    let j_ed = Ed25519Keypair::generate().unwrap();
+    let j_x = X25519Secret::generate().unwrap();
+    let join_err = run_invite_joiner_tcp_with_hooks(
+        &mut cli,
+        InviteJoinerParams {
+            invite_id: Some(invite_id),
+            mode: InviteMode::SingleUse {
+                ca_pubkey_hash: Some(ca_pin),
+            },
+            code: "ABCDEFGH23",
+            joiner_node: node("beta"),
+            joiner_ed_key: &j_ed,
+            joiner_enc_x25519_pub: j_x.public_bytes(),
+            now_unix: now,
+        },
+        |_| Ok(()),
+        || Err("disk full".to_owned()),
+    )
+    .await;
+    drop(cli);
+    assert!(matches!(
+        join_err,
+        Err(OnboardingTransportError::Rejected(msg))
+            if msg.contains("commit-uncertain")
+    ));
+    // Issuer MUST NOT have seen EnrollCommit (enrollment must remain unconfirmed).
+    assert!(srv.await.unwrap().is_err());
+    let confirmed_state: String =
+        rusqlite::Connection::open(V2ProfileDir::new(&alpha_dir).db_path())
+            .unwrap()
+            .query_row(
+                "SELECT state FROM invite_enrollments WHERE joiner_node = 'beta'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+    assert_eq!(confirmed_state, "issued");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recover_ack_clears_persistent_audit_warning_offline_and_live_ipc() {
+    use un_agent_link::v2::{AdminIpcCommand, call_admin_ipc};
+
+    let now = now_unix();
+    let dir = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_un-agent-link");
+
+    // Helper: create a Healthy profile with an unacknowledged single_peer_override audit record.
+    let make_audited_profile = |name: &str| {
+        let p = dir.path().join(name);
+        let mut init_opts = V2InitOptions::with_node(node(name));
+        init_opts.mcp_http_enabled = false;
+        init_opts.mcp_http_port = 0;
+        init_opts.multicast = false;
+        let _ = init_v2_cluster(&p, init_opts, now).unwrap();
+        let (_, _, s) = load_v2_identity_and_store(&p, now).unwrap();
+        let empty_revs = un_agent_link_protocol::state::RevocationSet::default();
+        let iss = s.issuances().clone();
+        let pdir = V2ProfileDir::new(&p);
+        let marker = un_agent_link::v2::ExternalFloorMarker::new(
+            s.cluster_id(),
+            true,
+            s.floor_generation(),
+            0,
+            iss.len() as u64,
+            empty_revs.set_hash(),
+            iss.set_hash(),
+            None,
+            Vec::new(),
+            None,
+        );
+        un_agent_link::v2::write_floor_atomic(&pdir.floor_path(), &marker).unwrap();
+        drop(s);
+        // Simulate missing floor -> reopen enters RecoverySyncOnly -> override records unacked audit.
+        let _ = fs::remove_file(pdir.floor_path());
+        let (_, _, mut s2) = load_v2_identity_and_store(&p, now).unwrap();
+        assert_eq!(s2.trust_state(), DaemonTrustState::RecoverySyncOnly);
+        s2.override_recovery_single_peer(now + 10).unwrap();
+        assert!(s2.floorless_recovery_warning().is_some());
+        p
+    };
+
+    // (1) Offline `v2 recover-ack` clears persistent warning across reopen.
+    let off_dir = make_audited_profile("off");
+    let out = Command::new(bin)
+        .args([
+            "v2",
+            "recover-ack",
+            "--dir",
+            off_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(out.status.success(), "{v}");
+    assert_eq!(v["data"]["acknowledged"], true, "{v}");
+    assert_eq!(v["data"]["was_unacknowledged"], true, "{v}");
+    {
+        let (_, _, s) = load_v2_identity_and_store(&off_dir, now).unwrap();
+        assert!(s.floorless_recovery_warning().is_none());
+    }
+
+    // (2) Live IPC `v2 recover-ack` clears warning across daemon restart.
+    let live_dir = make_audited_profile("live");
+    let cluster_id = load_v2_identity_and_store(&live_dir, now)
+        .unwrap()
+        .1
+        .cluster_id;
+    let bus = InMemoryBus::new(cluster_id);
+    let net = Arc::new(
+        bus.register_node(
+            node("live"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let daemon = start_v2_daemon_with_in_memory(
+        &live_dir,
+        net,
+        V2DaemonOptions {
+            clock: Arc::new(move || now + 20),
+            ..V2DaemonOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let live_pdir = V2ProfileDir::new(&live_dir);
+    let ack_res = call_admin_ipc(&live_pdir.ipc_path(), AdminIpcCommand::RecoverAck).unwrap();
+    assert_eq!(ack_res["acknowledged"], true, "{ack_res}");
+    assert_eq!(ack_res["was_unacknowledged"], true, "{ack_res}");
+    let ack_res2 = call_admin_ipc(&live_pdir.ipc_path(), AdminIpcCommand::RecoverAck).unwrap();
+    assert_eq!(ack_res2["was_unacknowledged"], false, "{ack_res2}");
+    daemon.shutdown().await;
+    {
+        let (_, _, s) = load_v2_identity_and_store(&live_dir, now + 30).unwrap();
+        assert!(s.floorless_recovery_warning().is_none());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invite_enrolled_nodes_distinguishes_current_invite_and_approve_offline_uses_lock() {
+    use std::sync::Mutex;
+    use tokio::net::TcpListener as TokioTcpListener;
+    use un_agent_link::v2::{
+        ApproveAdminParams, InviteIssuerParams, InviteJoinerParams, ProfileAccess,
+        acquire_profile_access, run_approve_admin_tcp_offline, run_approve_waiter_tcp,
+        run_invite_issuer_tcp, run_invite_joiner_tcp,
+    };
+    use un_agent_link_protocol::onboarding::{
+        ApproveWaiterSession, InviteAttemptLimiter, InviteMode,
+    };
+
+    let now = now_unix();
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let mut init_opts = V2InitOptions::with_node(node("alpha"));
+    init_opts.mcp_http_enabled = false;
+    init_opts.mcp_http_port = 0;
+    init_opts.multicast = false;
+    let _ = init_v2_cluster(&alpha_dir, init_opts, now).unwrap();
+    let (_, a_id, mut a_s) = load_v2_identity_and_store(&alpha_dir, now).unwrap();
+    let ca_pin = pubkey_sha256(&a_id.ca_pub);
+    let ca_der = a_id.ca_cert_der.clone();
+    let ca_pem = fs::read(V2ProfileDir::new(&alpha_dir).ca_cert_path()).unwrap();
+    let ca_seed = *a_id.ca_key.unwrap().seed_bytes();
+
+    // Enroll one node via invite_a and verify invite_enrolled_nodes separates invite_a vs invite_b.
+    let inv_a = [0x71u8; 16];
+    let inv_b = [0x72u8; 16];
+    a_s.create_invite(inv_a, "ABCDEFGH23", now + 600, 2, now)
+        .unwrap();
+    a_s.create_invite(inv_b, "JKLMNPQR34", now + 600, 2, now)
+        .unwrap();
+    let shared_s = Arc::new(Mutex::new(a_s));
+    let lim_a = Arc::new(Mutex::new(InviteAttemptLimiter::new(inv_a, 5)));
+    let lst = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = lst.local_addr().unwrap();
+    let srv_s = shared_s.clone();
+    let ca_der_c = ca_der.clone();
+    let ca_pem_c = ca_pem.clone();
+    let srv = tokio::spawn(async move {
+        let (mut sock, _) = lst.accept().await.unwrap();
+        let ca_kp = Ed25519Keypair::from_seed(ca_seed);
+        run_invite_issuer_tcp(
+            &mut sock,
+            srv_s,
+            lim_a,
+            InviteIssuerParams {
+                invite_id: inv_a,
+                ca_cert_der: &ca_der_c,
+                ca_pem: &ca_pem_c,
+                ca_key: &ca_kp,
+                cluster_description: "test",
+                readiness_check: Arc::new(|_, _| true),
+                clock: Arc::new(move || now),
+            },
+        )
+        .await
+        .unwrap()
+    });
+    let mut cli = TcpStream::connect(addr).await.unwrap();
+    let b_ed = Ed25519Keypair::generate().unwrap();
+    let b_x = X25519Secret::generate().unwrap();
+    let _ = run_invite_joiner_tcp(
+        &mut cli,
+        InviteJoinerParams {
+            invite_id: Some(inv_a),
+            mode: InviteMode::SingleUse {
+                ca_pubkey_hash: Some(ca_pin),
+            },
+            code: "ABCDEFGH23",
+            joiner_node: node("beta"),
+            joiner_ed_key: &b_ed,
+            joiner_enc_x25519_pub: b_x.public_bytes(),
+            now_unix: now,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(srv.await.unwrap(), node("beta"));
+    {
+        let s = shared_s.lock().unwrap();
+        let nodes_a = s.invite_enrolled_nodes(inv_a).unwrap();
+        let nodes_b = s.invite_enrolled_nodes(inv_b).unwrap();
+        assert!(nodes_a.contains(&node("beta")));
+        assert!(!nodes_b.contains(&node("beta")));
+    }
+
+    // run_approve_admin_tcp_offline requires an exclusive offline ProfileLock.
+    let ProfileAccess::Offline(offline_lock) =
+        acquire_profile_access(&V2ProfileDir::new(&alpha_dir)).unwrap()
+    else {
+        panic!("expected offline lock");
+    };
+    let lst2 = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = lst2.local_addr().unwrap();
+    let req_id = [0x73u8; 16];
+    let (sas_tx, sas_rx) = tokio::sync::oneshot::channel::<String>();
+    let waiter = tokio::spawn(async move {
+        let mut w = ApproveWaiterSession::new(req_id, node("gamma"));
+        let (mut sock, _) = lst2.accept().await.unwrap();
+        let g_ed = Ed25519Keypair::generate().unwrap();
+        let g_x = X25519Secret::generate().unwrap();
+        run_approve_waiter_tcp(
+            &mut sock,
+            &mut w,
+            &g_ed,
+            g_x.public_bytes(),
+            now,
+            |sas, _, _| async move {
+                let _ = sas_tx.send(sas);
+                true
+            },
+        )
+        .await
+        .unwrap()
+    });
+    let mut admin_sock = TcpStream::connect(addr2).await.unwrap();
+    let ca_kp2 = Ed25519Keypair::from_seed(ca_seed);
+    let approved = run_approve_admin_tcp_offline(
+        &mut admin_sock,
+        shared_s,
+        &offline_lock,
+        ApproveAdminParams {
+            request_id: req_id,
+            expected_joiner: node("gamma"),
+            ca_cert_der: &ca_der,
+            ca_pem: &ca_pem,
+            ca_key: &ca_kp2,
+            cluster_description: "test",
+            readiness_check: Arc::new(|_, _| true),
+            clock: Arc::new(move || now),
+        },
+        |admin_sas, _| async move {
+            let ws = sas_rx.await.unwrap();
+            assert_eq!(admin_sas, ws);
+            Some(admin_sas)
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(approved, node("gamma"));
+    let _ = waiter.await.unwrap();
 }
