@@ -55,7 +55,7 @@ pub(crate) fn parse_windows_run_command(content: &str) -> Option<(String, String
     Some((exe.to_owned(), dir.to_owned()))
 }
 
-#[cfg(any(test, windows))]
+#[cfg(test)]
 pub fn render_windows_vbs(exe: &Path, dir: &Path) -> String {
     let exe_s = exe.display().to_string().replace('"', "\"\"");
     let dir_s = dir.display().to_string().replace('"', "\"\"");
