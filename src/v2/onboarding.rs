@@ -273,6 +273,23 @@ pub async fn run_invite_issuer_tcp<S: AsyncRead + AsyncWrite + Unpin>(
     limiter: Arc<Mutex<InviteAttemptLimiter>>,
     p: InviteIssuerParams<'_>,
 ) -> Result<NodeName, OnboardingTransportError> {
+    run_invite_issuer_tcp_with_hook(stream, store, limiter, p, |_| async { Ok(()) }).await
+}
+
+/// Variant of `run_invite_issuer_tcp` that invokes `before_ack` after enrollment is persisted
+/// and confirmed, and BEFORE writing `EnrollCommitAck` (e.g., to reload live Zenoh ACL first).
+pub async fn run_invite_issuer_tcp_with_hook<S, F, Fut>(
+    stream: &mut S,
+    store: Arc<Mutex<V2Store>>,
+    limiter: Arc<Mutex<InviteAttemptLimiter>>,
+    p: InviteIssuerParams<'_>,
+    before_ack: F,
+) -> Result<NodeName, OnboardingTransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(&NodeName) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
     let ca_pubkey_hash = pubkey_sha256(&p.ca_key.public_bytes());
     let req = read_frame(stream, OnboardingFrameStage::PreAuth, ONBOARDING_IO_TIMEOUT).await?;
     if !matches!(req, OnboardingFrame::InviteInfoReq { .. }) {
@@ -516,6 +533,21 @@ pub async fn run_invite_issuer_tcp<S: AsyncRead + AsyncWrite + Unpin>(
         )
         .await;
         return Err(OnboardingTransportError::Store(err));
+    }
+    if let Err(msg) = before_ack(&joiner_node).await {
+        let _ = write_frame(
+            stream,
+            &OnboardingFrame::Error {
+                code: OnboardingErrorCode::Internal,
+                message: msg.clone(),
+            },
+            ONBOARDING_IO_TIMEOUT,
+        )
+        .await;
+        return Err(OnboardingTransportError::RemoteError {
+            code: OnboardingErrorCode::Internal,
+            message: msg,
+        });
     }
     write_frame(stream, &ack, ONBOARDING_IO_TIMEOUT).await?;
     Ok(joiner_node)

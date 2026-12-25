@@ -13,7 +13,9 @@ use crate::v2::mcp_http::{
     DEFAULT_MCP_HTTP_PORT, McpHttpConfig, McpHttpError, McpHttpHandle, McpHttpServer,
     system_now_unix,
 };
-use crate::v2::onboarding::{EnrolledNodeArtifacts, InviteIssuerParams, run_invite_issuer_tcp};
+use crate::v2::onboarding::{
+    EnrolledNodeArtifacts, InviteIssuerParams, run_invite_issuer_tcp_with_hook,
+};
 use crate::v2::outbox_worker::{
     OutboxWorkerConfig, OutboxWorkerHandle, SwappableOutboundTransport, V2OutboundTransport,
     spawn_outbox_worker,
@@ -2030,6 +2032,33 @@ async fn sync_live_reload_if_needed(
     }
 }
 
+const MAX_DIAGNOSTIC_WARNINGS: usize = 32;
+
+fn push_diagnostic_warning(slot: &Arc<Mutex<Vec<String>>>, msg: String) {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_DIAGNOSTIC_WARNINGS {
+        guard.remove(0);
+    }
+    guard.push(msg);
+}
+
+fn attach_acl_reload_status(val: &mut Value, res: Result<bool, V2DaemonError>) {
+    if let Some(obj) = val.as_object_mut() {
+        match res {
+            Ok(reloaded) => {
+                obj.insert("acl_reloaded".to_owned(), Value::Bool(reloaded));
+            }
+            Err(e) => {
+                obj.insert("acl_reloaded".to_owned(), Value::Bool(false));
+                obj.insert(
+                    "acl_reload_warning".to_owned(),
+                    Value::String(e.to_string()),
+                );
+            }
+        }
+    }
+}
+
 /// Handle to a running Protocol v2 daemon (inbound workers, outbox worker,
 /// optional loopback MCP HTTP server, authenticated admin IPC server,
 /// coordinator loop, profile lock, and optional live Zenoh manager).
@@ -2051,6 +2080,7 @@ pub struct V2DaemonHandle {
     in_flight_lease_secs: u64,
     pending_x25519_flush: Arc<AtomicBool>,
     readiness: Arc<Mutex<IssuerReadinessState>>,
+    diagnostic_warnings: Arc<Mutex<Vec<String>>>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     pdir: V2ProfileDir,
     bootstrap_peers: Vec<NodeName>,
@@ -2117,6 +2147,19 @@ impl V2DaemonHandle {
             for err in m.errors {
                 rep.warnings.push(format!("maintenance_error: {err}"));
             }
+        }
+        let outbox_db_errs = self.outbox_worker.db_error_count();
+        if outbox_db_errs > 0 {
+            rep.warnings
+                .push(format!("outbox_db_errors: {outbox_db_errs}"));
+        }
+        for w in self
+            .diagnostic_warnings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            rep.warnings.push(w.clone());
         }
         rep
     }
@@ -2568,7 +2611,7 @@ async fn sync_with_known_peers_once(
                 {
                     converged_this_peer = true;
                     outcome.synced_any = true;
-                    if ev.has_issuer_epoch {
+                    if ev.has_issuer_epoch() {
                         outcome.synced_issuer_epoch = true;
                     }
                     synced_peers.push(peer.clone());
@@ -2619,6 +2662,21 @@ async fn sync_with_known_peers_once(
                 iss_cursor,
                 consecutive_failures: 0,
                 next_retry_at: 0,
+                updated_at: now_end,
+            });
+        } else {
+            // Terminal non-converged scan: clear cycle & cursors and apply backoff so next pass restarts cleanly.
+            runtime.clear_sync_cycle(&peer);
+            consecutive_failures = consecutive_failures.saturating_add(1);
+            let exp = consecutive_failures.min(8) as u32;
+            let delay = (1u64 << exp).min(300);
+            let _ = s.save_peer_sync_state(&PeerSyncRecord {
+                peer_node: peer,
+                cycle_id: 0,
+                rev_cursor: None,
+                iss_cursor: None,
+                consecutive_failures,
+                next_retry_at: now_end.saturating_add(delay),
                 updated_at: now_end,
             });
         }
@@ -3268,19 +3326,56 @@ async fn run_auto_renewal_once(
             ));
         };
         let req_key = KeyExprV2::ca_renew(cluster_id, admin_node.clone());
-        let ack_bytes = swappable
+        let ack_bytes = match swappable
             .get_unicast(req_key, sealed_req.encoded, rpc_timeout)
             .await
-            .map_err(|e| {
+        {
+            Ok(b) => b,
+            Err(e) => {
+                // zenoh-transport §2.2: rediscover active issuer epoch on timeout / no responder.
+                publish_and_discover_once(
+                    runtime,
+                    swappable.as_ref(),
+                    rpc_timeout,
+                    clock(),
+                    &pdir.known_peers_path(),
+                )
+                .await;
+                let _ = sync_with_known_peers_once(
+                    runtime,
+                    swappable.as_ref(),
+                    rpc_timeout,
+                    clock,
+                    &pdir.known_peers_path(),
+                    bootstrap_peers,
+                    false,
+                )
+                .await;
+                let newer_admin = {
+                    let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+                    s.issuer_epochs()
+                        .current_active()
+                        .ok()
+                        .flatten()
+                        .map(|ie| ie.active_issuer_node.clone())
+                        .filter(|n| n != &local_node)
+                };
+                if let Some(next_admin) = newer_admin
+                    && next_admin != admin_node
+                {
+                    st.admin_node = Some(next_admin);
+                    let _ = save_pending_renewal_state(&pend_path, &st);
+                }
                 #[cfg(feature = "zenoh")]
                 {
-                    V2DaemonError::Transport(e)
+                    return Err(V2DaemonError::Transport(e));
                 }
                 #[cfg(not(feature = "zenoh"))]
                 {
-                    V2DaemonError::InvalidConfig(e.to_string())
+                    return Err(V2DaemonError::InvalidConfig(e.to_string()));
                 }
-            })?;
+            }
+        };
         let revocations_snap = {
             let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
             s.revocations().clone()
@@ -3581,6 +3676,7 @@ fn build_admin_ipc_handler(
     mcp_handle: Arc<Mutex<Option<McpHttpHandle>>>,
     mcp_addr: Option<SocketAddr>,
     latest_maintenance: Arc<Mutex<Option<MaintenanceReport>>>,
+    diagnostic_warnings: Arc<Mutex<Vec<String>>>,
     bootstrap_peers: Vec<NodeName>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 ) -> AdminIpcHandler {
@@ -3594,6 +3690,7 @@ fn build_admin_ipc_handler(
         let readiness = readiness.clone();
         let mcp_handle = mcp_handle.clone();
         let latest_maintenance = latest_maintenance.clone();
+        let diagnostic_warnings = diagnostic_warnings.clone();
         let bootstrap_peers = bootstrap_peers.clone();
         let clock = clock.clone();
         Box::pin(async move {
@@ -3644,6 +3741,13 @@ fn build_admin_ipc_handler(
                             rep.warnings.push(format!("maintenance_error: {e}"));
                         }
                     }
+                    for w in diagnostic_warnings
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                    {
+                        rep.warnings.push(w.clone());
+                    }
                     let val = serde_json::to_value(rep).unwrap_or(Value::Null);
                     let _ = sink.send(&AdminIpcResponse::ok(val)).await;
                 }
@@ -3689,10 +3793,10 @@ fn build_admin_ipc_handler(
                         )
                     };
                     match res {
-                        Ok(val) => {
+                        Ok(mut val) => {
                             #[cfg(feature = "zenoh")]
                             if let Some(ref mgr) = zenoh_mgr {
-                                let _ = sync_live_reload_if_needed(
+                                let r = sync_live_reload_if_needed(
                                     mgr,
                                     &pdir,
                                     &runtime,
@@ -3703,7 +3807,18 @@ fn build_admin_ipc_handler(
                                     false,
                                 )
                                 .await;
+                                if let Err(ref e) = r {
+                                    push_diagnostic_warning(
+                                        &diagnostic_warnings,
+                                        format!("acl_reload_failed: {e}"),
+                                    );
+                                }
+                                attach_acl_reload_status(&mut val, r);
+                            } else {
+                                attach_acl_reload_status(&mut val, Ok(true));
                             }
+                            #[cfg(not(feature = "zenoh"))]
+                            attach_acl_reload_status(&mut val, Ok(true));
                             let _ = sink.send(&AdminIpcResponse::ok(val)).await;
                         }
                         Err(e) => {
@@ -3917,10 +4032,10 @@ fn build_admin_ipc_handler(
                         }))
                     })();
                     match res {
-                        Ok(val) => {
+                        Ok(mut val) => {
                             #[cfg(feature = "zenoh")]
                             if let Some(ref mgr) = zenoh_mgr {
-                                let _ = sync_live_reload_if_needed(
+                                let r = sync_live_reload_if_needed(
                                     mgr,
                                     &pdir,
                                     &runtime,
@@ -3931,7 +4046,18 @@ fn build_admin_ipc_handler(
                                     false,
                                 )
                                 .await;
+                                if let Err(ref e) = r {
+                                    push_diagnostic_warning(
+                                        &diagnostic_warnings,
+                                        format!("acl_reload_failed: {e}"),
+                                    );
+                                }
+                                attach_acl_reload_status(&mut val, r);
+                            } else {
+                                attach_acl_reload_status(&mut val, Ok(true));
                             }
+                            #[cfg(not(feature = "zenoh"))]
+                            attach_acl_reload_status(&mut val, Ok(true));
                             let _ = sink.send(&AdminIpcResponse::ok(val)).await;
                         }
                         Err(e) => {
@@ -3995,10 +4121,14 @@ fn build_admin_ipc_handler(
                         })
                     };
                     match res {
-                        Ok(val) => {
+                        Ok(mut val) => {
+                            push_diagnostic_warning(
+                                &diagnostic_warnings,
+                                "single_peer_recovery_override_used".to_owned(),
+                            );
                             #[cfg(feature = "zenoh")]
                             if let Some(ref mgr) = zenoh_mgr {
-                                let _ = sync_live_reload_if_needed(
+                                let r = sync_live_reload_if_needed(
                                     mgr,
                                     &pdir,
                                     &runtime,
@@ -4009,7 +4139,18 @@ fn build_admin_ipc_handler(
                                     false,
                                 )
                                 .await;
+                                if let Err(ref e) = r {
+                                    push_diagnostic_warning(
+                                        &diagnostic_warnings,
+                                        format!("acl_reload_failed: {e}"),
+                                    );
+                                }
+                                attach_acl_reload_status(&mut val, r);
+                            } else {
+                                attach_acl_reload_status(&mut val, Ok(true));
                             }
+                            #[cfg(not(feature = "zenoh"))]
+                            attach_acl_reload_status(&mut val, Ok(true));
                             let _ = sink.send(&AdminIpcResponse::ok(val)).await;
                         }
                         Err(e) => {
@@ -4147,57 +4288,113 @@ fn build_admin_ipc_handler(
                         ))
                         .await;
                     let limiter = Arc::new(Mutex::new(InviteAttemptLimiter::new(invite_id, 5)));
+                    let ca_der_arc = Arc::new(ca_der);
+                    let ca_pem_arc = Arc::new(ca_pem);
+                    let desc_arc = Arc::new(cfg.description);
+                    let conn_sem = Arc::new(tokio::sync::Semaphore::new(8));
+                    let mut join_set: tokio::task::JoinSet<
+                        Result<NodeName, crate::v2::onboarding::OnboardingTransportError>,
+                    > = tokio::task::JoinSet::new();
                     let mut accepted = Vec::new();
                     let deadline = tokio::time::Instant::now()
                         + Duration::from_secs(minutes.max(1).saturating_mul(60));
+                    let mut client_disconnected = false;
                     while accepted.len() < max_uses as usize {
-                        let accept_res = tokio::time::timeout_at(deadline, listener.accept()).await;
-                        let Ok(Ok((mut sock, _))) = accept_res else {
-                            break;
-                        };
-                        match run_invite_issuer_tcp(
-                            &mut sock,
-                            runtime.store.clone(),
-                            limiter.clone(),
-                            InviteIssuerParams {
-                                invite_id,
-                                ca_cert_der: &ca_der,
-                                ca_pem: &ca_pem,
-                                ca_key: &ca_key,
-                                cluster_description: &cfg.description,
-                                now_unix: clock(),
-                            },
-                        )
-                        .await
-                        {
-                            Ok(name) => {
-                                accepted.push(name.as_str().to_owned());
-                                #[cfg(feature = "zenoh")]
-                                if let Some(ref mgr) = zenoh_mgr {
-                                    let _ = sync_live_reload_if_needed(
-                                        mgr,
-                                        &pdir,
-                                        &runtime,
-                                        &swappable,
-                                        &readiness,
-                                        &bootstrap_peers,
-                                        &clock,
-                                        false,
-                                    )
-                                    .await;
+                        tokio::select! {
+                            _ = sink.closed() => {
+                                client_disconnected = true;
+                                break;
+                            }
+                            done = join_set.join_next(), if !join_set.is_empty() => {
+                                if let Some(Ok(Ok(name))) = done {
+                                    accepted.push(name.as_str().to_owned());
                                 }
                             }
-                            Err(_) => {
-                                // Survive bad/aborted connections without aborting valid invites.
+                            accept_res = tokio::time::timeout_at(deadline, listener.accept()) => {
+                                match accept_res {
+                                    Err(_) => break,
+                                    Ok(Err(_)) => {
+                                        tokio::time::sleep(Duration::from_millis(50)).await;
+                                        continue;
+                                    }
+                                    Ok(Ok((mut sock, _))) => {
+                                        let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                                            continue;
+                                        };
+                                        let st_c = runtime.store.clone();
+                                        let lim_c = limiter.clone();
+                                        let der_c = ca_der_arc.clone();
+                                        let pem_c = ca_pem_arc.clone();
+                                        let desc_c = desc_arc.clone();
+                                        let pdir_c = pdir.clone();
+                                        let rt_c = runtime.clone();
+                                        let sw_c = swappable.clone();
+                                        let rd_c = readiness.clone();
+                                        let bp_c = bootstrap_peers.clone();
+                                        let clk_c = clock.clone();
+                                        let dw_c = diagnostic_warnings.clone();
+                                        #[cfg(feature = "zenoh")]
+                                        let mgr_c = zenoh_mgr.clone();
+                                        join_set.spawn(async move {
+                                            let _permit = permit;
+                                            let key = Ed25519Keypair::from_seed(seed);
+                                            run_invite_issuer_tcp_with_hook(
+                                                &mut sock,
+                                                st_c,
+                                                lim_c,
+                                                InviteIssuerParams {
+                                                    invite_id,
+                                                    ca_cert_der: &der_c,
+                                                    ca_pem: &pem_c,
+                                                    ca_key: &key,
+                                                    cluster_description: &desc_c,
+                                                    now_unix: clk_c(),
+                                                },
+                                                |_joined| async move {
+                                                    #[cfg(feature = "zenoh")]
+                                                    if let Some(ref mgr) = mgr_c {
+                                                        if let Err(e) = sync_live_reload_if_needed(
+                                                            mgr,
+                                                            &pdir_c,
+                                                            &rt_c,
+                                                            &sw_c,
+                                                            &rd_c,
+                                                            &bp_c,
+                                                            &clk_c,
+                                                            false,
+                                                        )
+                                                        .await
+                                                        {
+                                                            push_diagnostic_warning(
+                                                                &dw_c,
+                                                                format!("invite_acl_reload_failed: {e}"),
+                                                            );
+                                                            return Err(format!("ACL reload failed: {e}"));
+                                                        }
+                                                    } else {
+                                                        let _ = (&pdir_c, &rt_c, &sw_c, &rd_c, &bp_c, &dw_c);
+                                                    }
+                                                    #[cfg(not(feature = "zenoh"))]
+                                                    let _ = (&pdir_c, &rt_c, &sw_c, &rd_c, &bp_c, &dw_c);
+                                                    Ok(())
+                                                },
+                                            )
+                                            .await
+                                        });
+                                    }
+                                }
                             }
                         }
                     }
-                    let _ = sink
-                        .send(&AdminIpcResponse::ok(json!({
-                            "event": "completed",
-                            "joined": accepted,
-                        })))
-                        .await;
+                    join_set.abort_all();
+                    if !client_disconnected {
+                        let _ = sink
+                            .send(&AdminIpcResponse::ok(json!({
+                                "event": "completed",
+                                "joined": accepted,
+                            })))
+                            .await;
+                    }
                 }
             }
         })
@@ -4271,6 +4468,7 @@ async fn start_v2_daemon_core(
     let readiness = Arc::new(Mutex::new(IssuerReadinessState::new(
         opts.issuer_isolation_timeout_secs,
     )));
+    let diagnostic_warnings = Arc::new(Mutex::new(Vec::new()));
     let ipc_handler = build_admin_ipc_handler(
         pdir.clone(),
         cfg.clone(),
@@ -4282,6 +4480,7 @@ async fn start_v2_daemon_core(
         mcp_handle.clone(),
         mcp_addr,
         latest_maintenance.clone(),
+        diagnostic_warnings.clone(),
         bootstrap_peers.clone(),
         opts.clock.clone(),
     );
@@ -4308,6 +4507,7 @@ async fn start_v2_daemon_core(
         let mcp_c = mcp_handle.clone();
         let flush_x = pending_x25519_flush.clone();
         let readiness_c = readiness.clone();
+        let diag_c = diagnostic_warnings.clone();
         #[cfg(feature = "zenoh")]
         let mgr_c = zenoh_mgr.clone();
         let info_iv = opts.info_publish_interval.max(Duration::from_millis(50));
@@ -4402,7 +4602,7 @@ async fn start_v2_daemon_core(
                             eprintln!("v2 maintenance errors: {:?}", rep.errors);
                         }
                         *maint_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(rep);
-                        let _ = run_auto_renewal_once(
+                        if let Err(e) = run_auto_renewal_once(
                             &pdir_c,
                             &r,
                             &t,
@@ -4413,7 +4613,10 @@ async fn start_v2_daemon_core(
                             rpc_timeout,
                             &clk,
                         )
-                        .await;
+                        .await
+                        {
+                            push_diagnostic_warning(&diag_c, format!("auto_renewal_error: {e}"));
+                        }
                         #[cfg(feature = "zenoh")]
                         if let Some(ref mgr) = mgr_c {
                             let _ = sync_live_reload_if_needed(
@@ -4444,6 +4647,7 @@ async fn start_v2_daemon_core(
         in_flight_lease_secs,
         pending_x25519_flush,
         readiness,
+        diagnostic_warnings,
         clock: opts.clock,
         pdir,
         bootstrap_peers,

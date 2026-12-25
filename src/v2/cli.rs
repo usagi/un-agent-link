@@ -534,32 +534,64 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                         as_json,
                     );
                     let limiter = Arc::new(Mutex::new(InviteAttemptLimiter::new(invite_id, 5)));
+                    let ca_der_arc = Arc::new(ca_der);
+                    let ca_pem_arc = Arc::new(ca_pem);
+                    let ca_seed = *ca_key.seed_bytes();
+                    let desc_arc = Arc::new(cfg.description);
+                    let conn_sem = Arc::new(tokio::sync::Semaphore::new(8));
+                    let mut join_set: tokio::task::JoinSet<
+                        Result<NodeName, crate::v2::onboarding::OnboardingTransportError>,
+                    > = tokio::task::JoinSet::new();
                     let mut accepted = Vec::new();
                     let deadline = tokio::time::Instant::now()
                         + Duration::from_secs(minutes.saturating_mul(60));
                     while accepted.len() < max_uses as usize {
-                        let accept_res = tokio::time::timeout_at(deadline, listener.accept()).await;
-                        let Ok(Ok((mut sock, _))) = accept_res else {
-                            break;
-                        };
-                        if let Ok(name) = run_invite_issuer_tcp(
-                            &mut sock,
-                            shared_store.clone(),
-                            limiter.clone(),
-                            InviteIssuerParams {
-                                invite_id,
-                                ca_cert_der: &ca_der,
-                                ca_pem: &ca_pem,
-                                ca_key: &ca_key,
-                                cluster_description: &cfg.description,
-                                now_unix: system_now_unix(),
-                            },
-                        )
-                        .await
-                        {
-                            accepted.push(name.as_str().to_owned());
+                        tokio::select! {
+                            done = join_set.join_next(), if !join_set.is_empty() => {
+                                if let Some(Ok(Ok(name))) = done {
+                                    accepted.push(name.as_str().to_owned());
+                                }
+                            }
+                            accept_res = tokio::time::timeout_at(deadline, listener.accept()) => {
+                                match accept_res {
+                                    Err(_) => break,
+                                    Ok(Err(_)) => {
+                                        tokio::time::sleep(Duration::from_millis(50)).await;
+                                        continue;
+                                    }
+                                    Ok(Ok((mut sock, _))) => {
+                                        let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                                            continue;
+                                        };
+                                        let st_c = shared_store.clone();
+                                        let lim_c = limiter.clone();
+                                        let der_c = ca_der_arc.clone();
+                                        let pem_c = ca_pem_arc.clone();
+                                        let desc_c = desc_arc.clone();
+                                        join_set.spawn(async move {
+                                            let _permit = permit;
+                                            let key = Ed25519Keypair::from_seed(ca_seed);
+                                            run_invite_issuer_tcp(
+                                                &mut sock,
+                                                st_c,
+                                                lim_c,
+                                                InviteIssuerParams {
+                                                    invite_id,
+                                                    ca_cert_der: &der_c,
+                                                    ca_pem: &pem_c,
+                                                    ca_key: &key,
+                                                    cluster_description: &desc_c,
+                                                    now_unix: system_now_unix(),
+                                                },
+                                            )
+                                            .await
+                                        });
+                                    }
+                                }
+                            }
                         }
                     }
+                    join_set.abort_all();
                     Ok::<Vec<String>, String>(accepted)
                 })
                 .map_err(|e| err("invite_failed", e))?;

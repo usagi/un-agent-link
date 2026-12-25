@@ -17,9 +17,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::sync::{Semaphore, watch};
+use tokio::task::{JoinHandle, JoinSet};
 use un_agent_link_protocol::crypto::random_bytes;
 use un_agent_link_protocol::identity::to_lower_hex;
 use un_agent_link_protocol::state::RevocationScope;
@@ -27,6 +28,7 @@ use zeroize::Zeroizing;
 
 pub const ADMIN_IPC_VERSION: u32 = 1;
 pub const MAX_ADMIN_IPC_FRAME: usize = 256 * 1024;
+pub const MAX_ADMIN_IPC_CONNECTIONS: usize = 16;
 pub const ADMIN_IPC_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,12 +161,24 @@ impl AdminIpcResponse {
 }
 
 pub struct AdminIpcReplySink {
-    stream: TcpStream,
+    reader: OwnedReadHalf,
+    writer: OwnedWriteHalf,
 }
 
 impl AdminIpcReplySink {
     pub async fn send(&mut self, resp: &AdminIpcResponse) -> Result<(), String> {
-        write_frame_async(&mut self.stream, resp).await
+        write_frame_async_writer(&mut self.writer, resp).await
+    }
+
+    /// Completes once the connected CLI client closes or disconnects the IPC socket.
+    pub async fn closed(&mut self) {
+        let mut buf = [0u8; 1];
+        loop {
+            match self.reader.read(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
     }
 }
 
@@ -239,6 +253,25 @@ async fn read_frame_async<T: serde::de::DeserializeOwned>(
         .map_err(|_| "ipc body timeout".to_owned())?
         .map_err(|e| format!("ipc read body: {e}"))?;
     serde_json::from_slice(&buf).map_err(|e| format!("ipc parse json: {e}"))
+}
+
+async fn write_frame_async_writer<T: Serialize>(
+    stream: &mut OwnedWriteHalf,
+    msg: &T,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec(msg).map_err(|e| format!("ipc serialize: {e}"))?;
+    if bytes.len() > MAX_ADMIN_IPC_FRAME {
+        return Err("ipc response exceeds max frame size".to_owned());
+    }
+    let len_buf = (bytes.len() as u32).to_be_bytes();
+    tokio::time::timeout(ADMIN_IPC_IO_TIMEOUT, async {
+        stream.write_all(&len_buf).await?;
+        stream.write_all(&bytes).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| "ipc write timeout".to_owned())?
+    .map_err(|e| format!("ipc write: {e}"))
 }
 
 async fn write_frame_async<T: Serialize>(stream: &mut TcpStream, msg: &T) -> Result<(), String> {
@@ -317,17 +350,30 @@ impl AdminIpcServer {
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let expected_secret = Arc::new(secret_hex);
+        let conn_sem = Arc::new(Semaphore::new(MAX_ADMIN_IPC_CONNECTIONS));
         let task = tokio::spawn(async move {
+            let mut join_set = JoinSet::new();
             loop {
+                while join_set.try_join_next().is_some() {}
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
                     accept_res = listener.accept() => {
                         let Ok((mut stream, _)) = accept_res else {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        };
+                        let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                            let _ = write_frame_async(
+                                &mut stream,
+                                &AdminIpcResponse::err("overloaded", "too many concurrent admin IPC connections"),
+                            )
+                            .await;
                             continue;
                         };
                         let h = handler.clone();
                         let exp = expected_secret.clone();
-                        tokio::spawn(async move {
+                        join_set.spawn(async move {
+                            let _permit = permit;
                             let req: AdminIpcRequest = match read_frame_async(&mut stream).await {
                                 Ok(r) => r,
                                 Err(_) => return,
@@ -340,10 +386,21 @@ impl AdminIpcServer {
                                 .await;
                                 return;
                             }
-                            let sink = AdminIpcReplySink { stream };
+                            let (reader, writer) = stream.into_split();
+                            let sink = AdminIpcReplySink { reader, writer };
                             h(req.command, sink).await;
                         });
                     }
+                }
+            }
+            let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !join_set.is_empty() {
+                if tokio::time::timeout_at(drain_deadline, join_set.join_next())
+                    .await
+                    .is_err()
+                {
+                    join_set.abort_all();
+                    break;
                 }
             }
         });
@@ -460,11 +517,7 @@ pub fn call_admin_ipc_invite<F>(
 where
     F: FnOnce(Value),
 {
-    let timeout_secs = minutes
-        .max(1)
-        .saturating_mul(60)
-        .saturating_add(30)
-        .min(3_600);
+    let timeout_secs = minutes.max(1).saturating_mul(60).saturating_add(30);
     let (mut stream, secret_hex) = connect_endpoint(ipc_path, Duration::from_secs(timeout_secs))?;
     let req = AdminIpcRequest {
         secret_hex,

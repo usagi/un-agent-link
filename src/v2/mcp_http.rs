@@ -181,6 +181,7 @@ struct ConversationSlot {
     mailbox_id: MailboxId,
     thread_id: Option<String>,
     banner: Option<String>,
+    revision: u64,
 }
 
 struct McpSession {
@@ -1566,6 +1567,7 @@ async fn handle_post(
                                             mailbox_id: default_mb,
                                             thread_id: None,
                                             banner: None,
+                                            revision: 1,
                                         },
                                     );
                                     let (sse_tx, sse_rx) = mpsc::channel(32);
@@ -2054,11 +2056,13 @@ fn tool_announce(
         AllocatedNew {
             slot_id: String,
             mailbox_str: String,
+            expected_revision: u64,
         },
         UpdatedExisting {
             slot_id: String,
             prev_banner: Option<String>,
             prev_thread_id: Option<String>,
+            expected_revision: u64,
         },
     }
 
@@ -2084,6 +2088,7 @@ fn tool_announce(
                 mailbox_id: mb,
                 thread_id: thread_id.clone(),
                 banner: (!banner.is_empty()).then_some(banner.clone()),
+                revision: 1,
             };
             let Some(sess) = reg.sessions.get_mut(sid) else {
                 reg.active_leases.remove(&mb_str);
@@ -2099,6 +2104,7 @@ fn tool_announce(
                 AnnounceRollback::AllocatedNew {
                     slot_id,
                     mailbox_str: mb_str,
+                    expected_revision: 1,
                 },
             )
         } else {
@@ -2126,10 +2132,12 @@ fn tool_announce(
             };
             let prev_banner = mut_slot.banner.clone();
             let prev_thread_id = mut_slot.thread_id.clone();
+            let next_rev = mut_slot.revision.wrapping_add(1);
             mut_slot.banner = (!banner.is_empty()).then_some(banner.clone());
             if let Some(ref tid) = eff_tid {
                 mut_slot.thread_id = Some(tid.clone());
             }
+            mut_slot.revision = next_rev;
             (
                 mut_slot.clone(),
                 eff_tid,
@@ -2137,6 +2145,7 @@ fn tool_announce(
                     slot_id: resolved.slot_id,
                     prev_banner,
                     prev_thread_id,
+                    expected_revision: next_rev,
                 },
             )
         };
@@ -2184,25 +2193,36 @@ fn tool_announce(
             AnnounceRollback::AllocatedNew {
                 slot_id,
                 mailbox_str,
+                expected_revision,
             } => {
-                if let Some(sess) = reg.sessions.get_mut(sid) {
-                    sess.slots.remove(&slot_id);
-                }
-                reg.active_leases.remove(&mailbox_str);
-                if let Some(ref rt) = shared.runtime {
-                    rt.unregister_local_mailbox(&mailbox_str);
+                let should_remove = reg
+                    .sessions
+                    .get(sid)
+                    .and_then(|sess| sess.slots.get(&slot_id))
+                    .is_some_and(|s| s.revision == expected_revision);
+                if should_remove {
+                    if let Some(sess) = reg.sessions.get_mut(sid) {
+                        sess.slots.remove(&slot_id);
+                    }
+                    reg.active_leases.remove(&mailbox_str);
+                    if let Some(ref rt) = shared.runtime {
+                        rt.unregister_local_mailbox(&mailbox_str);
+                    }
                 }
             }
             AnnounceRollback::UpdatedExisting {
                 slot_id,
                 prev_banner,
                 prev_thread_id,
+                expected_revision,
             } => {
                 if let Some(sess) = reg.sessions.get_mut(sid)
                     && let Some(mut_slot) = sess.slots.get_mut(&slot_id)
+                    && mut_slot.revision == expected_revision
                 {
                     mut_slot.banner = prev_banner;
                     mut_slot.thread_id = prev_thread_id;
+                    mut_slot.revision = mut_slot.revision.wrapping_add(1);
                 }
             }
         }

@@ -469,15 +469,74 @@ fn inspect_or_init_schema(db: &Connection) -> Result<bool> {
 }
 
 /// Verified `StateSync` cycle completion evidence required for trust-state transitions.
+/// Fields are private so only verified runtime sync handlers can construct instances.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedSyncEvidence {
-    pub peer: NodeName,
-    pub cycle_id: u64,
-    pub peer_rev_set_hash: [u8; 32],
-    pub peer_iss_set_hash: [u8; 32],
-    pub hashes_match: bool,
-    pub has_issuer_epoch: bool,
-    pub has_cert_epoch: bool,
+    peer: NodeName,
+    cycle_id: u64,
+    last_req_nonce: [u8; 16],
+    peer_rev_set_hash: [u8; 32],
+    peer_iss_set_hash: [u8; 32],
+    hashes_match: bool,
+    has_issuer_epoch: bool,
+    has_cert_epoch: bool,
+}
+
+impl VerifiedSyncEvidence {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        peer: NodeName,
+        cycle_id: u64,
+        last_req_nonce: [u8; 16],
+        peer_rev_set_hash: [u8; 32],
+        peer_iss_set_hash: [u8; 32],
+        hashes_match: bool,
+        has_issuer_epoch: bool,
+        has_cert_epoch: bool,
+    ) -> Self {
+        Self {
+            peer,
+            cycle_id,
+            last_req_nonce,
+            peer_rev_set_hash,
+            peer_iss_set_hash,
+            hashes_match,
+            has_issuer_epoch,
+            has_cert_epoch,
+        }
+    }
+
+    pub fn peer(&self) -> &NodeName {
+        &self.peer
+    }
+
+    pub const fn cycle_id(&self) -> u64 {
+        self.cycle_id
+    }
+
+    pub const fn last_req_nonce(&self) -> [u8; 16] {
+        self.last_req_nonce
+    }
+
+    pub const fn peer_rev_set_hash(&self) -> [u8; 32] {
+        self.peer_rev_set_hash
+    }
+
+    pub const fn peer_iss_set_hash(&self) -> [u8; 32] {
+        self.peer_iss_set_hash
+    }
+
+    pub const fn hashes_match(&self) -> bool {
+        self.hashes_match
+    }
+
+    pub const fn has_issuer_epoch(&self) -> bool {
+        self.has_issuer_epoch
+    }
+
+    pub const fn has_cert_epoch(&self) -> bool {
+        self.has_cert_epoch
+    }
 }
 
 /// Persisted per-peer `StateSync` continuation cursor and failure backoff record.
@@ -1767,6 +1826,7 @@ impl V2Store {
     }
 
     /// Record that a verified `StateSyncBundleV2` from a peer converged with local state.
+    #[doc(hidden)]
     pub fn mark_verified_sync_completed(&mut self) -> Result<()> {
         let tx = self
             .db
@@ -5000,7 +5060,7 @@ impl V2Store {
                            WHERE a.kind = 'ask'
                              AND a.asker_node = o.asker_node
                              AND a.request_id = o.request_id
-                             AND a.state IN ('pending', 'in_flight')
+                             AND a.state IN ('pending', 'in_flight', 'failed')
                        )
                    )
                  ORDER BY o.next_attempt_at ASC, o.id ASC
@@ -5211,6 +5271,12 @@ impl V2Store {
                 "UPDATE consultations SET delivery_state = 'failed'
                  WHERE asker_node = ?1 AND request_id = ?2 AND delivery_state != 'delivered'",
                 params![asker_node, request_id],
+            )?;
+            tx.execute(
+                "UPDATE outbox SET state = 'failed', updated_at = ?3
+                 WHERE kind = 'artifact' AND asker_node = ?1 AND request_id = ?2
+                   AND state = 'pending'",
+                params![asker_node, request_id, now_unix as i64],
             )?;
         }
         tx.commit()?;

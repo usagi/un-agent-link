@@ -4163,3 +4163,383 @@ async fn join_preserves_staged_credentials_on_ack_loss_and_resumes_atomically() 
     assert!(V2ProfileDir::new(&beta_dir).is_v2_dir());
     assert!(!pending_dir.exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invite_concurrent_stalled_probe_and_acl_reload_status_and_override_audit() {
+    use un_agent_link::v2::{
+        AdminIpcCommand, AdminIpcRevokeScope, call_admin_ipc, call_admin_ipc_invite,
+    };
+
+    let now = now_unix();
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let beta_dir = dir.path().join("beta");
+    let gamma_dir = dir.path().join("gamma");
+
+    let mut init_opts = V2InitOptions::with_node(node("alpha"));
+    init_opts.mcp_http_enabled = false;
+    init_opts.mcp_http_port = 0;
+    init_opts.multicast = false;
+    let summary = init_v2_cluster(&alpha_dir, init_opts, now).unwrap();
+    let cluster_id = parse_cluster_id_hex(&summary.cluster_id_hex);
+
+    enroll_peer_under_admin_ca(
+        &alpha_dir,
+        &gamma_dir,
+        "gamma",
+        DaemonTrustState::Healthy,
+        free_port(),
+        vec![],
+        vec![],
+        now,
+    );
+
+    let bus = InMemoryBus::new(cluster_id);
+    let alpha_net = Arc::new(
+        bus.register_node(
+            node("alpha"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let d = start_v2_daemon_with_in_memory(
+        &alpha_dir,
+        alpha_net,
+        V2DaemonOptions {
+            info_publish_interval: Duration::from_secs(60),
+            sync_interval: Duration::from_secs(60),
+            maintenance_interval: Duration::from_secs(60),
+            outbox_cfg: OutboxWorkerConfig {
+                rpc_timeout: Duration::from_millis(200),
+                ..OutboxWorkerConfig::default()
+            },
+            clock: Arc::new(move || now),
+            ..V2DaemonOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    // Mark readiness via unreachable-peer sync pass so live InviteRun proceeds.
+    d.sync_peers_once().await;
+
+    let ipc_path = V2ProfileDir::new(&alpha_dir).ipc_path();
+    let (tx, rx) = tokio::sync::oneshot::channel::<(String, String, String)>();
+    let inv_task = tokio::task::spawn_blocking(move || {
+        let mut tx_opt = Some(tx);
+        call_admin_ipc_invite(&ipc_path, "127.0.0.1:0".to_owned(), 1, 1, |listening| {
+            let addr = listening["listen"].as_str().unwrap().to_owned();
+            let code = listening["invite_code"].as_str().unwrap().to_owned();
+            let pin = listening["ca_pubkey_hash_hex"].as_str().unwrap().to_owned();
+            if let Some(t) = tx_opt.take() {
+                let _ = t.send((addr, code, pin));
+            }
+        })
+    });
+    let (addr, code, pin) = rx.await.unwrap();
+
+    // Hold a completely silent TCP connection open against the invite listener.
+    let _stalled = TcpStream::connect(&addr).await.unwrap();
+
+    // Concurrent valid joiner MUST still finish immediately without waiting on `_stalled`!
+    let bin = env!("CARGO_BIN_EXE_un-agent-link");
+    let join_out = tokio::task::spawn_blocking(move || {
+        Command::new(bin)
+            .args([
+                "v2",
+                "join",
+                &code,
+                "--host",
+                &addr,
+                "--dir",
+                beta_dir.to_str().unwrap(),
+                "--name",
+                "beta",
+                "--ca-pin",
+                &pin,
+                "--no-multicast",
+                "--json",
+            ])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    let jv: Value = serde_json::from_slice(&join_out.stdout).unwrap();
+    assert!(join_out.status.success(), "{jv}");
+    let inv_done = inv_task.await.unwrap().unwrap();
+    assert_eq!(inv_done["joined"], json!(["beta"]));
+
+    // Revoke and CaPromote IPC responses MUST carry `acl_reloaded`.
+    let rev_val = call_admin_ipc(
+        &V2ProfileDir::new(&alpha_dir).ipc_path(),
+        AdminIpcCommand::Revoke {
+            target_node: "gamma".to_owned(),
+            scope: AdminIpcRevokeScope::Node,
+            reason: "acl status check".to_owned(),
+        },
+    )
+    .unwrap();
+    assert_eq!(rev_val["acl_reloaded"], true);
+    let prom_val = call_admin_ipc(
+        &V2ProfileDir::new(&alpha_dir).ipc_path(),
+        AdminIpcCommand::CaPromote,
+    )
+    .unwrap();
+    assert_eq!(prom_val["acl_reloaded"], true);
+
+    d.shutdown().await;
+
+    // Verify RecoverOverride records explicit audit warning in doctor_report().
+    let r_dir = dir.path().join("recover");
+    enroll_peer_under_admin_ca(
+        &alpha_dir,
+        &r_dir,
+        "delta",
+        DaemonTrustState::Healthy,
+        free_port(),
+        vec![],
+        vec![],
+        now,
+    );
+    let r_pdir = V2ProfileDir::new(&r_dir);
+    let _ = fs::remove_file(r_pdir.db_path());
+    let _ = fs::remove_file(r_pdir.floor_path());
+    let bus2 = InMemoryBus::new(cluster_id);
+    let d_net = Arc::new(
+        bus2.register_node(
+            node("delta"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let rd = start_v2_daemon_with_in_memory(
+        &r_dir,
+        d_net,
+        V2DaemonOptions {
+            clock: Arc::new(move || now),
+            ..V2DaemonOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let _ = call_admin_ipc(&r_pdir.ipc_path(), AdminIpcCommand::RecoverOverride).unwrap();
+    assert!(
+        rd.doctor_report()
+            .warnings
+            .iter()
+            .any(|w| w == "single_peer_recovery_override_used")
+    );
+    rd.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_converged_terminal_sync_resets_cursor_and_renewal_rediscovers_issuer() {
+    use un_agent_link::v2::store::PeerSyncRecord;
+
+    let now = now_unix();
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let beta_dir = dir.path().join("beta");
+    let gamma_dir = dir.path().join("gamma");
+
+    let mut init_opts = V2InitOptions::with_node(node("alpha"));
+    init_opts.mcp_http_enabled = false;
+    init_opts.mcp_http_port = 0;
+    init_opts.multicast = false;
+    let summary = init_v2_cluster(&alpha_dir, init_opts, now).unwrap();
+    let cluster_id = parse_cluster_id_hex(&summary.cluster_id_hex);
+
+    enroll_peer_under_admin_ca(
+        &alpha_dir,
+        &beta_dir,
+        "beta",
+        DaemonTrustState::Healthy,
+        free_port(),
+        vec![],
+        vec![],
+        now,
+    );
+    enroll_peer_under_admin_ca(
+        &alpha_dir,
+        &gamma_dir,
+        "gamma",
+        DaemonTrustState::Healthy,
+        free_port(),
+        vec![],
+        vec![],
+        now,
+    );
+
+    // 1. Seed a stale continuation cursor AND a local revocation divergence on beta for alpha
+    //    (so terminal page has hashes_match=false & cursor discontinuity, forcing the explicit
+    //    non-converged terminal reset + backoff branch rather than exact-match convergence).
+    {
+        let (_, aid, _) = load_v2_identity_and_store(&alpha_dir, now).unwrap();
+        let ca_k = aid.ca_key.unwrap();
+        let extra_rev = RevocationEntryV2::sign(
+            &ca_k,
+            cluster_id,
+            RevocationScope::Node,
+            node("diverged-peer"),
+            None,
+            None,
+            node("alpha"),
+            now,
+            "divergence for non-converged scan".to_owned(),
+            0,
+        )
+        .unwrap();
+        let (_, _, mut bs) = load_v2_identity_and_store(&beta_dir, now).unwrap();
+        bs.insert_revocation(extra_rev, now).unwrap();
+        bs.save_peer_sync_state(&PeerSyncRecord {
+            peer_node: node("alpha"),
+            cycle_id: 99,
+            rev_cursor: Some([0xFF; 32]),
+            iss_cursor: Some([0xFF; 32]),
+            consecutive_failures: 0,
+            next_retry_at: 0,
+            updated_at: now,
+        })
+        .unwrap();
+    }
+    let bus = InMemoryBus::new(cluster_id);
+    let alpha_net = Arc::new(
+        bus.register_node(
+            node("alpha"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let beta_net = Arc::new(
+        bus.register_node(
+            node("beta"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let d_opts = V2DaemonOptions {
+        info_publish_interval: Duration::from_secs(60),
+        sync_interval: Duration::from_secs(60),
+        maintenance_interval: Duration::from_secs(60),
+        outbox_cfg: OutboxWorkerConfig {
+            rpc_timeout: Duration::from_millis(200),
+            ..OutboxWorkerConfig::default()
+        },
+        clock: Arc::new(move || now),
+        ..V2DaemonOptions::default()
+    };
+    let alpha_d = start_v2_daemon_with_in_memory(&alpha_dir, alpha_net, d_opts.clone())
+        .await
+        .unwrap();
+    let beta_d = start_v2_daemon_with_in_memory(&beta_dir, beta_net, d_opts.clone())
+        .await
+        .unwrap();
+    beta_d.sync_peers_once().await;
+    let rec = beta_d
+        .runtime()
+        .store
+        .lock()
+        .unwrap()
+        .load_peer_sync_state(&node("alpha"))
+        .unwrap()
+        .expect("non-converged terminal scan must persist backoff record");
+    assert_eq!(rec.cycle_id, 0);
+    assert_eq!(rec.rev_cursor, None);
+    assert_eq!(rec.iss_cursor, None);
+    assert!(rec.next_retry_at > now);
+
+    // 2. Renewal timeout/NoResponder rediscovers newly promoted active issuer (gamma).
+    let backup = dir.path().join("ca.ual2");
+    un_agent_link::v2::export_v2_ca_backup(
+        &alpha_dir,
+        &backup,
+        "rediscover-passphrase-1234",
+        600_000,
+        now,
+    )
+    .unwrap();
+    un_agent_link::v2::import_v2_ca_backup(&gamma_dir, &backup, "rediscover-passphrase-1234", now)
+        .unwrap();
+    // Bump cert_epoch on gamma (and alpha) to trigger beta renewal, then promote gamma.
+    let ca_key_seed = {
+        let rt_a = alpha_d.runtime();
+        *rt_a
+            .identity
+            .read()
+            .unwrap()
+            .ca_key
+            .as_ref()
+            .unwrap()
+            .seed_bytes()
+    };
+    let ca_key = Ed25519Keypair::from_seed(ca_key_seed);
+    let ce2 =
+        un_agent_link_protocol::state::CertEpochV2::sign(&ca_key, cluster_id, 2, now).unwrap();
+    let ie2 = un_agent_link_protocol::state::IssuerEpochV2::sign(
+        &ca_key,
+        cluster_id,
+        2,
+        node("gamma"),
+        now,
+    )
+    .unwrap();
+    {
+        let rt_b = beta_d.runtime();
+        rt_b.store
+            .lock()
+            .unwrap()
+            .insert_cert_epoch(ce2.clone())
+            .unwrap();
+    }
+    {
+        let (_, _, mut gs) = load_v2_identity_and_store(&gamma_dir, now).unwrap();
+        gs.insert_cert_epoch(ce2).unwrap();
+        gs.mark_verified_sync_completed().unwrap();
+        gs.complete_restored_sync_to_standby().unwrap();
+        gs.promote_active_issuer(ie2).unwrap();
+    }
+    let gamma_net = Arc::new(
+        bus.register_node(
+            node("gamma"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    gamma_net.set_active_issuer(true).unwrap();
+    let gamma_d = start_v2_daemon_with_in_memory(&gamma_dir, gamma_net, d_opts)
+        .await
+        .unwrap();
+    // Shut down alpha (old issuer), ensure beta knows gamma, then trigger renewal:
+    // 1st attempt hits alpha (NoResponder) -> rediscovers gamma epoch 2 and updates pending file!
+    // 2nd attempt immediately succeeds against gamma!
+    alpha_d.shutdown().await;
+    un_agent_link::v2::save_known_peers(
+        &V2ProfileDir::new(&beta_dir).known_peers_path(),
+        &[node("alpha"), node("gamma")],
+    )
+    .unwrap();
+    let first_err = beta_d.trigger_auto_renewal_once().await;
+    assert!(first_err.is_err());
+    let pend_raw = fs::read_to_string(V2ProfileDir::new(&beta_dir).pending_renewal_path()).unwrap();
+    let pend_v: Value = serde_json::from_str(&pend_raw).unwrap();
+    assert_eq!(pend_v["admin_node"], "gamma");
+    assert!(beta_d.trigger_auto_renewal_once().await.unwrap());
+
+    beta_d.shutdown().await;
+    gamma_d.shutdown().await;
+}

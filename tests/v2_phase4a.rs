@@ -1948,3 +1948,422 @@ async fn artifact_direction_symmetry_saved_sessions_key_and_streaming_outbox_ref
     assert_eq!(stats.retried, 1);
     assert_eq!(stats.db_errors, 0);
 }
+
+#[tokio::test]
+async fn rejected_quota_and_clock_skew_are_terminal_and_failed_ask_cascades_artifact() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use un_agent_link::v2::outbox_worker::V2OutboundTransport;
+    use un_agent_link_protocol::envelope::sign_ack;
+    use un_agent_link_protocol::{AckStatus, AckSubcode, Purpose};
+    use un_agent_link_zenoh::{KeyExprV2, TransportError, WildcardReply};
+
+    struct RejectingTransport {
+        ca_der: Vec<u8>,
+        responder_cert: Vec<u8>,
+        responder_key: Ed25519Keypair,
+        responder_node: NodeName,
+        subcode: AckSubcode,
+        now: u64,
+    }
+
+    impl V2OutboundTransport for RejectingTransport {
+        fn put_info<'a>(
+            &'a self,
+            _payload: Vec<u8>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn get_unicast<'a>(
+            &'a self,
+            _key: KeyExprV2,
+            payload: Vec<u8>,
+            _timeout: Duration,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, TransportError>> + Send + 'a>> {
+            let empty_rev = un_agent_link_protocol::state::RevocationSet::new();
+            let empty_iss = un_agent_link_protocol::state::IssuanceSet::new();
+            let vctx = un_agent_link_protocol::envelope::VerifyEnvelopeContext {
+                expected_purpose: Purpose::Deliver,
+                expected_cluster: cluster_id(),
+                ca_cert_der: &self.ca_der,
+                revocations: &empty_rev,
+                issuances: &empty_iss,
+                local_node: &self.responder_node,
+                trust_state: DaemonTrustState::Healthy,
+                now_unix: self.now,
+            };
+            let verified =
+                un_agent_link_protocol::envelope::verify_envelope(&payload, &vctx).unwrap();
+            let (_, bytes) = sign_ack(
+                &verified.meta(),
+                &self.responder_node,
+                &self.responder_cert,
+                &self.responder_key,
+                AckStatus::Rejected,
+                self.subcode,
+                self.now,
+                Vec::new(),
+            )
+            .unwrap();
+            Box::pin(async move { Ok(bytes) })
+        }
+
+        fn get_wildcard_info<'a>(
+            &'a self,
+            _payload: Vec<u8>,
+            _timeout: Duration,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<WildcardReply>, TransportError>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    let ca = generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_id = make_identity(&ca, "alpha", 10);
+    let beta_id = make_identity(&ca, "beta", 11);
+    let alpha_rt = make_runtime(&dir, "alpha", alpha_id);
+    let beta_leaf = un_agent_link_protocol::cert::verify_leaf_cert(
+        &beta_id.ca_cert_der,
+        &beta_id.leaf_cert_der,
+        &node("beta"),
+        NOW,
+    )
+    .unwrap();
+    alpha_rt
+        .store
+        .lock()
+        .unwrap()
+        .issuances_mut()
+        .observe_leaf(&beta_leaf);
+    alpha_rt.peers.write().unwrap().observe_cert(
+        node("beta"),
+        beta_id.leaf_cert_der.clone(),
+        beta_leaf,
+        NOW,
+    );
+
+    for (idx, subcode) in [AckSubcode::QuotaExceeded, AckSubcode::ClockSkew]
+        .into_iter()
+        .enumerate()
+    {
+        let req_id = rid(&format!("f100000000000000000000000000000{idx}"));
+        let art = un_agent_link_protocol::payloads::ArtifactV2 {
+            request_id: req_id.clone(),
+            safe_filename: un_agent_link_protocol::identity::SafeFilename::parse("doc.txt")
+                .unwrap(),
+            sha256: un_agent_link_protocol::crypto::sha256(b"payload"),
+            content: b"payload".to_vec(),
+        };
+        {
+            let mut s = alpha_rt.store.lock().unwrap();
+            s.create_local_ask_with_retry(AskRetryRequest {
+                profile: "default",
+                agent: "codex",
+                retry_key: None,
+                request_id: &req_id,
+                transfer_id: [0x90 + idx as u8; 16],
+                target_node: &node("beta"),
+                from_mailbox_id: &mb("codex"),
+                to_mailbox_id: &mb("claude"),
+                body_utf8: "reject me",
+                from_banner: None,
+                ttl_secs: 600,
+                now_unix: NOW,
+            })
+            .unwrap();
+        }
+        assert!(matches!(
+            stage_and_commit_artifact_with_outbox_shared(
+                &alpha_rt.store,
+                &alpha_rt.artifact_cfg,
+                &node("alpha"),
+                &node("alpha"),
+                &art,
+                Some(&node("beta")),
+                NOW,
+            )
+            .unwrap(),
+            ArtifactStoreOutcome::Committed(_)
+        ));
+        let rej_t = Arc::new(RejectingTransport {
+            ca_der: beta_id.ca_cert_der.clone(),
+            responder_cert: beta_id.leaf_cert_der.clone(),
+            responder_key: Ed25519Keypair::from_seed(*beta_id.ed25519_key.seed_bytes()),
+            responder_node: node("beta"),
+            subcode,
+            now: NOW,
+        });
+        let cfg = OutboxWorkerConfig {
+            batch_size: 4,
+            max_concurrent_deliveries: 2,
+            rpc_timeout: Duration::from_secs(2),
+            ..OutboxWorkerConfig::default()
+        };
+        let stats = process_due_outbox_once(alpha_rt.clone(), rej_t, &cfg, Arc::new(|| NOW)).await;
+        assert_eq!(stats.failed, 1, "subcode={subcode:?} must be terminal");
+        assert_eq!(stats.retried, 0, "subcode={subcode:?} must NOT retry");
+        let rows = alpha_rt
+            .store
+            .lock()
+            .unwrap()
+            .list_outbox_for_request(&node("alpha"), &req_id)
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter()
+                .all(|r| r.state == un_agent_link::v2::OutboxState::Failed),
+            "dependent artifact must cascade to Failed when ask fails: {rows:?}"
+        );
+    }
+
+    // Reverse artifact for an inbound consultation (no local ask outbox row) MUST still be claimable.
+    let inbound_rid = rid("f2000000000000000000000000000001");
+    {
+        let mut allowed = std::collections::BTreeSet::new();
+        allowed.insert("codex".to_owned());
+        let inbound_ask = un_agent_link_protocol::payloads::DeliverV2 {
+            kind: un_agent_link_protocol::payloads::DeliverKind::Ask,
+            transfer_id: [0x99; 16],
+            request_id: inbound_rid.clone(),
+            from_mailbox_id: mb("claude"),
+            to_mailbox_id: mb("codex"),
+            body_utf8: "inbound ask".to_owned(),
+            consultation_expires_at: NOW + 600,
+            from_banner: None,
+        };
+        alpha_rt
+            .store
+            .lock()
+            .unwrap()
+            .apply_inbound_deliver(
+                &node("beta"),
+                &node("alpha"),
+                &inbound_ask,
+                &allowed,
+                NOW,
+                NOW,
+            )
+            .unwrap();
+    }
+    let rev_art = un_agent_link_protocol::payloads::ArtifactV2 {
+        request_id: inbound_rid.clone(),
+        safe_filename: un_agent_link_protocol::identity::SafeFilename::parse("reply.txt").unwrap(),
+        sha256: un_agent_link_protocol::crypto::sha256(b"reply"),
+        content: b"reply".to_vec(),
+    };
+    assert!(matches!(
+        stage_and_commit_artifact_with_outbox_shared(
+            &alpha_rt.store,
+            &alpha_rt.artifact_cfg,
+            &node("beta"),
+            &node("beta"),
+            &rev_art,
+            Some(&node("beta")),
+            NOW,
+        )
+        .unwrap(),
+        ArtifactStoreOutcome::Committed(_)
+    ));
+    let claimed = alpha_rt
+        .store
+        .lock()
+        .unwrap()
+        .claim_due_outbox(4, NOW)
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].request_id, inbound_rid);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outbox_persistent_joinset_does_not_stall_healthy_peer_behind_slow_peer() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use un_agent_link::v2::outbox_worker::{V2OutboundTransport, spawn_outbox_worker};
+    use un_agent_link_protocol::envelope::sign_ack;
+    use un_agent_link_protocol::{AckStatus, AckSubcode, Purpose};
+    use un_agent_link_zenoh::{KeyExprV2, TransportError, WildcardReply};
+
+    struct SlowFastTransport {
+        ca_der: Vec<u8>,
+        fast_cert: Vec<u8>,
+        fast_key: Ed25519Keypair,
+        now: u64,
+    }
+
+    impl V2OutboundTransport for SlowFastTransport {
+        fn put_info<'a>(
+            &'a self,
+            _payload: Vec<u8>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn get_unicast<'a>(
+            &'a self,
+            key: KeyExprV2,
+            payload: Vec<u8>,
+            _timeout: Duration,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, TransportError>> + Send + 'a>> {
+            let dest = key.destination_node().map(|n| n.as_str().to_owned());
+            if dest.as_deref() == Some("slow") {
+                return Box::pin(async {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    Err(TransportError::NoResponder)
+                });
+            }
+            let empty_rev = un_agent_link_protocol::state::RevocationSet::new();
+            let empty_iss = un_agent_link_protocol::state::IssuanceSet::new();
+            let vctx = un_agent_link_protocol::envelope::VerifyEnvelopeContext {
+                expected_purpose: Purpose::Deliver,
+                expected_cluster: cluster_id(),
+                ca_cert_der: &self.ca_der,
+                revocations: &empty_rev,
+                issuances: &empty_iss,
+                local_node: &node("fast"),
+                trust_state: DaemonTrustState::Healthy,
+                now_unix: self.now,
+            };
+            let verified =
+                un_agent_link_protocol::envelope::verify_envelope(&payload, &vctx).unwrap();
+            let (_, bytes) = sign_ack(
+                &verified.meta(),
+                &node("fast"),
+                &self.fast_cert,
+                &self.fast_key,
+                AckStatus::Ok,
+                AckSubcode::None,
+                self.now,
+                Vec::new(),
+            )
+            .unwrap();
+            Box::pin(async move { Ok(bytes) })
+        }
+
+        fn get_wildcard_info<'a>(
+            &'a self,
+            _payload: Vec<u8>,
+            _timeout: Duration,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<WildcardReply>, TransportError>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    let ca = generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_id = make_identity(&ca, "alpha", 20);
+    let slow_id = make_identity(&ca, "slow", 21);
+    let fast_id = make_identity(&ca, "fast", 22);
+    let alpha_rt = make_runtime(&dir, "alpha", alpha_id);
+    for (name, pid) in [("slow", &slow_id), ("fast", &fast_id)] {
+        let leaf = un_agent_link_protocol::cert::verify_leaf_cert(
+            &pid.ca_cert_der,
+            &pid.leaf_cert_der,
+            &node(name),
+            NOW,
+        )
+        .unwrap();
+        alpha_rt
+            .store
+            .lock()
+            .unwrap()
+            .issuances_mut()
+            .observe_leaf(&leaf);
+        alpha_rt.peers.write().unwrap().observe_cert(
+            node(name),
+            pid.leaf_cert_der.clone(),
+            leaf,
+            NOW,
+        );
+    }
+    let slow_rid = rid("f3000000000000000000000000000001");
+    let fast_rid = rid("f3000000000000000000000000000002");
+    alpha_rt
+        .store
+        .lock()
+        .unwrap()
+        .create_local_ask_with_retry(AskRetryRequest {
+            profile: "default",
+            agent: "codex",
+            retry_key: None,
+            request_id: &slow_rid,
+            transfer_id: [0xA1; 16],
+            target_node: &node("slow"),
+            from_mailbox_id: &mb("codex"),
+            to_mailbox_id: &mb("claude"),
+            body_utf8: "slow",
+            from_banner: None,
+            ttl_secs: 600,
+            now_unix: NOW,
+        })
+        .unwrap();
+
+    let t = Arc::new(SlowFastTransport {
+        ca_der: fast_id.ca_cert_der.clone(),
+        fast_cert: fast_id.leaf_cert_der.clone(),
+        fast_key: Ed25519Keypair::from_seed(*fast_id.ed25519_key.seed_bytes()),
+        now: NOW,
+    });
+    let worker = spawn_outbox_worker(
+        alpha_rt.clone(),
+        t,
+        OutboxWorkerConfig {
+            poll_interval: Duration::from_millis(50),
+            max_concurrent_deliveries: 2,
+            rpc_timeout: Duration::from_secs(4),
+            ..OutboxWorkerConfig::default()
+        },
+        Arc::new(|| NOW),
+        None,
+    );
+    // Let slow occupy 1 slot first.
+    worker.notify.notify_one();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Enqueue fast while slow is still blocked for ~3s; fast MUST complete immediately via refill!
+    alpha_rt
+        .store
+        .lock()
+        .unwrap()
+        .create_local_ask_with_retry(AskRetryRequest {
+            profile: "default",
+            agent: "codex",
+            retry_key: None,
+            request_id: &fast_rid,
+            transfer_id: [0xA2; 16],
+            target_node: &node("fast"),
+            from_mailbox_id: &mb("codex"),
+            to_mailbox_id: &mb("claude"),
+            body_utf8: "fast",
+            from_banner: None,
+            ttl_secs: 600,
+            now_unix: NOW,
+        })
+        .unwrap();
+    let start = tokio::time::Instant::now();
+    worker.notify.notify_one();
+    let mut delivered = false;
+    while start.elapsed() < Duration::from_millis(800) {
+        let rows = alpha_rt
+            .store
+            .lock()
+            .unwrap()
+            .list_outbox_for_request(&node("alpha"), &fast_rid)
+            .unwrap();
+        if rows
+            .iter()
+            .any(|r| r.state == un_agent_link::v2::OutboxState::Delivered)
+        {
+            delivered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        delivered,
+        "fast peer delivery must NOT wait behind stalled slow peer"
+    );
+    worker.shutdown(Duration::from_millis(200)).await;
+}

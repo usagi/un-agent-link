@@ -64,8 +64,8 @@ pub use onboarding::{
     ApproveAdminParams, EnrolledNodeArtifacts, InviteIssuerParams, InviteJoinerParams,
     ONBOARDING_IO_TIMEOUT, OnboardingTransportError, SAS_CONFIRM_TIMEOUT, read_frame,
     read_frame_after_wait, run_approve_admin_tcp, run_approve_waiter_tcp, run_invite_issuer_tcp,
-    run_invite_joiner_tcp, run_invite_joiner_tcp_with_artifacts, run_invite_joiner_tcp_with_hook,
-    write_frame,
+    run_invite_issuer_tcp_with_hook, run_invite_joiner_tcp, run_invite_joiner_tcp_with_artifacts,
+    run_invite_joiner_tcp_with_hook, write_frame,
 };
 pub use outbox_worker::{
     OutboxDispatchStats, OutboxWorkerConfig, OutboxWorkerHandle, SwappableOutboundTransport,

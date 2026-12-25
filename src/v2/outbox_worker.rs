@@ -17,6 +17,7 @@ use serde::Deserialize;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
@@ -212,10 +213,15 @@ enum ItemOutcome {
 pub struct OutboxWorkerHandle {
     pub notify: Arc<Notify>,
     shutdown_tx: watch::Sender<bool>,
+    db_errors: Arc<AtomicU64>,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl OutboxWorkerHandle {
+    pub fn db_error_count(&self) -> u64 {
+        self.db_errors.load(Ordering::Relaxed)
+    }
+
     pub fn abort_all(&self) {
         let _ = self.shutdown_tx.send(true);
         for t in &self.tasks {
@@ -767,8 +773,7 @@ async fn deliver_single_outbox_item<T: V2OutboundTransport>(
             .await;
             mark_retry_until_deadline(&runtime, &item, &cfg, clock(), deadline_unix, Some(1))
         }
-        (AckStatus::Overloaded, _)
-        | (AckStatus::Rejected, AckSubcode::QuotaExceeded | AckSubcode::ClockSkew) => {
+        (AckStatus::Overloaded, _) => {
             mark_retry_until_deadline(&runtime, &item, &cfg, now_after, deadline_unix, None)
         }
         (AckStatus::Rejected | AckStatus::Invalid | AckStatus::Revoked, _) => {
@@ -877,6 +882,7 @@ pub fn spawn_outbox_worker<T: V2OutboundTransport>(
 ) -> OutboxWorkerHandle {
     let notify = Arc::new(Notify::new());
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let db_errors = Arc::new(AtomicU64::new(0));
     let mut tasks = Vec::new();
 
     if let Some(mut rx) = outbound_rx {
@@ -903,24 +909,86 @@ pub fn spawn_outbox_worker<T: V2OutboundTransport>(
         let t = transport;
         let c = cfg;
         let clk = clock;
+        let db_err_c = db_errors.clone();
         tasks.push(tokio::spawn(async move {
             {
                 let mut s = r.store.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = s.reset_in_flight_outbox_on_startup(clk());
             }
+            let max_conc = c.max_concurrent_deliveries.max(1);
+            let sem = Arc::new(Semaphore::new(max_conc));
+            let mut join_set: JoinSet<ItemOutcome> = JoinSet::new();
             let mut interval =
                 tokio::time::interval(c.poll_interval.max(Duration::from_millis(20)));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            let refill = |js: &mut JoinSet<ItemOutcome>| {
+                if !r.allows_outbound(Purpose::Deliver) && !r.allows_outbound(Purpose::Artifact) {
+                    return;
+                }
+                while js.len() < max_conc {
+                    let needed = 1usize;
+                    let claim_res = {
+                        let mut s = r.store.lock().unwrap_or_else(|e| e.into_inner());
+                        s.claim_due_outbox(needed, clk())
+                    };
+                    match claim_res {
+                        Ok(mut list) => {
+                            let Some(item) = list.pop() else {
+                                break;
+                            };
+                            let rr = r.clone();
+                            let tt = t.clone();
+                            let cc = c.clone();
+                            let cclk = clk.clone();
+                            let ss = sem.clone();
+                            js.spawn(async move {
+                                let Ok(_permit) = ss.acquire_owned().await else {
+                                    return ItemOutcome::StaleDiscarded;
+                                };
+                                deliver_single_outbox_item(rr, tt, cc, item, cclk).await
+                            });
+                        }
+                        Err(_) => {
+                            db_err_c.fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+            };
+
             loop {
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
-                    _ = n.notified() => {}
-                    _ = interval.tick() => {}
+                    _ = n.notified() => {
+                        refill(&mut join_set);
+                    }
+                    _ = interval.tick() => {
+                        refill(&mut join_set);
+                    }
+                    res = join_set.join_next(), if !join_set.is_empty() => {
+                        if let Some(Ok(ItemOutcome::DbError)) = res {
+                            db_err_c.fetch_add(1, Ordering::Relaxed);
+                        }
+                        refill(&mut join_set);
+                    }
                 }
                 if *shutdown_rx.borrow() {
                     break;
                 }
-                let _ = process_due_outbox_once(r.clone(), t.clone(), &c, clk.clone()).await;
+            }
+            let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while !join_set.is_empty() {
+                match tokio::time::timeout_at(drain_deadline, join_set.join_next()).await {
+                    Ok(Some(Ok(ItemOutcome::DbError))) => {
+                        db_err_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(Some(_)) => {}
+                    _ => {
+                        join_set.abort_all();
+                        break;
+                    }
+                }
             }
         }));
     }
@@ -928,6 +996,7 @@ pub fn spawn_outbox_worker<T: V2OutboundTransport>(
     OutboxWorkerHandle {
         notify,
         shutdown_tx,
+        db_errors,
         tasks,
     }
 }
