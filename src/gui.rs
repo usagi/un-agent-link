@@ -196,6 +196,13 @@ struct JobDraft {
 #[derive(Clone)]
 enum ReplyPayload {
     Status(Value, Option<Value>),
+    SetupCompleted {
+        status: Value,
+        activity: Option<Value>,
+        service_installed: bool,
+        service_warning: Option<String>,
+    },
+    ServiceSynced(bool),
     InviteCode(String),
     InviteDone(Vec<String>),
     WaitingList(Vec<WaitingNode>),
@@ -2097,6 +2104,59 @@ impl Model {
                 };
                 self.info = Some((Severity::Success, msg.into()));
             }
+            Ok(ReplyPayload::SetupCompleted {
+                status,
+                activity,
+                service_installed,
+                service_warning,
+            }) => {
+                self.status = status;
+                if activity.is_some() {
+                    self.activity = activity;
+                }
+                self.service_installed = service_installed;
+                if self.tab == Tab::Setup {
+                    self.tab = Tab::Mesh;
+                    entered_workspace = true;
+                }
+                self.active_invite = None;
+                self.waiting_confirm = None;
+                let base = match job {
+                    Some(Job::Create) => self.t("clusterCreated"),
+                    Some(Job::Join | Job::Wait) => self.t("clusterJoined"),
+                    _ => self.t("ready"),
+                };
+                self.info = Some(if let Some(err) = service_warning {
+                    let msg = if self.lang == Lang::Ja {
+                        format!(
+                            "{base}（常駐サービスの自動登録に失敗しました: {err} — 端末と設定タブから再試行できます）"
+                        )
+                    } else {
+                        format!(
+                            "{base} (autostart registration failed: {err} — retry from Devices & Settings)"
+                        )
+                    };
+                    (Severity::Warning, msg)
+                } else if service_installed {
+                    let msg = if self.lang == Lang::Ja {
+                        format!("{base}（常駐サービスを登録・起動しました）")
+                    } else {
+                        format!("{base} (autostart service registered and started)")
+                    };
+                    (Severity::Success, msg)
+                } else {
+                    (Severity::Success, base.into())
+                });
+            }
+            Ok(ReplyPayload::ServiceSynced(installed)) => {
+                self.service_installed = installed;
+                let msg = if self.lang == Lang::Ja {
+                    "常駐サービスの実行パスを現在のアプリへ更新しました"
+                } else {
+                    "Updated autostart service to the current executable"
+                };
+                self.info = Some((Severity::Info, msg.into()));
+            }
             Ok(ReplyPayload::InviteCode(code)) => {
                 self.active_invite = Some(code);
                 self.info = Some((Severity::Info, self.t("clusterInviteReady").into()));
@@ -2324,13 +2384,8 @@ fn spawn_job(job: Job, m: &mut Model, reply: ReplySender) {
                 multicast: true,
                 ..Default::default()
             })
-            .and_then(|_| {
-                let st = cluster::status(&dir)?;
-                let act = cluster::fetch_activity(&dir).ok();
-                Ok((st, act))
-            })
-            .map(|(st, act)| ReplyPayload::Status(st, act))
-            .map_err(|e| e.to_string()),
+            .map_err(|e| e.to_string())
+            .and_then(|_| finalize_setup_with_service(&dir)),
             Job::Join => rt().and_then(|r| {
                 r.block_on(cluster::join_with_code(JoinOptions {
                     dir: Some(dir.clone()),
@@ -2348,13 +2403,8 @@ fn spawn_job(job: Job, m: &mut Model, reply: ReplySender) {
                     multicast_interface: None,
                     beacon_ip: None,
                 }))
-                .and_then(|_| {
-                    let st = cluster::status(&dir)?;
-                    let act = cluster::fetch_activity(&dir).ok();
-                    Ok((st, act))
-                })
-                .map(|(st, act)| ReplyPayload::Status(st, act))
                 .map_err(|e| e.to_string())
+                .and_then(|_| finalize_setup_with_service(&dir))
             }),
             Job::Wait => rt().and_then(|r| {
                 let progress = reply.clone();
@@ -2374,13 +2424,8 @@ fn spawn_job(job: Job, m: &mut Model, reply: ReplySender) {
                         ));
                     },
                 ))
-                .and_then(|_| {
-                    let st = cluster::status(&dir)?;
-                    let act = cluster::fetch_activity(&dir).ok();
-                    Ok((st, act))
-                })
-                .map(|(st, act)| ReplyPayload::Status(st, act))
                 .map_err(|e| e.to_string())
+                .and_then(|_| finalize_setup_with_service(&dir))
             }),
             Job::Invite => rt().and_then(|r| {
                 let progress = reply.clone();
@@ -2476,6 +2521,65 @@ fn spawn_job(job: Job, m: &mut Model, reply: ReplySender) {
         };
         reply.post((Some(job), outcome));
     });
+}
+
+fn finalize_setup_with_service(dir: &Path) -> Result<ReplyPayload, String> {
+    let (service_installed, service_warning, activity) = match crate::service::install(dir) {
+        Ok(sv) => {
+            let installed = sv["installed"] == true;
+            let mut act = None;
+            if installed {
+                for _ in 0..10 {
+                    if let Ok(snap) = cluster::fetch_activity(dir) {
+                        act = Some(snap);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            }
+            (installed, None, act)
+        }
+        Err(e) => (
+            false,
+            Some(e.to_string()),
+            cluster::fetch_activity(dir).ok(),
+        ),
+    };
+    let status = cluster::status(dir).map_err(|e| e.to_string())?;
+    Ok(ReplyPayload::SetupCompleted {
+        status,
+        activity,
+        service_installed,
+        service_warning,
+    })
+}
+
+fn trigger_service_path_sync(m: &Model, reply: &ReplySender) {
+    if m.tab == Tab::Setup || m.draft_folder.trim().is_empty() {
+        return;
+    }
+    let dir = PathBuf::from(m.draft_folder.trim());
+    let tx = reply.clone();
+    let _ =
+        std::thread::Builder::new().spawn(move || match crate::service::sync_installed_executable(
+            &dir,
+        ) {
+            Ok(crate::service::ServiceSyncOutcome::Updated(st)) => {
+                let installed = st["installed"] == true;
+                let _ = tx.post((None, Ok(ReplyPayload::ServiceSynced(installed))));
+                std::thread::sleep(Duration::from_millis(300));
+                let snap = cluster::fetch_activity(&dir).ok();
+                let _ = tx.post((None, Ok(ReplyPayload::ActivityTick(snap))));
+            }
+            Ok(
+                crate::service::ServiceSyncOutcome::NotInstalled
+                | crate::service::ServiceSyncOutcome::UpToDate
+                | crate::service::ServiceSyncOutcome::DifferentProfile,
+            ) => {}
+            Err(e) => {
+                let _ = tx.post((None, Err(e.to_string())));
+            }
+        });
 }
 
 fn trigger_refresh(m: &Model, reply: &ReplySender) {

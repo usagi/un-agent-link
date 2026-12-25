@@ -184,6 +184,7 @@ impl App {
         self.output = Some(Output { window, surface });
         self._instance = instance::start_listener(&self.profile_dir, self.wake.clone());
         let sender = self.sender();
+        super::trigger_service_path_sync(&self.model, &sender);
         super::ensure_monitor_loop(&mut self.model, &sender);
         Ok(())
     }
@@ -703,6 +704,8 @@ impl ApplicationHandler<HostEvent> for App {
                     if job.is_none() {
                         if matches!(res, Ok(ReplyPayload::ActivityTick(Some(_)))) {
                             had_snapshot = true;
+                        } else if matches!(res, Ok(ReplyPayload::ServiceSynced(_)) | Err(_)) {
+                            had_non_tick = true;
                         }
                     } else {
                         had_non_tick = true;
