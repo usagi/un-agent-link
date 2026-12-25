@@ -597,17 +597,19 @@ pub fn call_admin_ipc(
     }
 }
 
-/// Stream a live `InviteRun` command through the running v2 daemon: invokes `on_listening`
-/// once the listener is bound, then waits up to `minutes * 60 + 30` seconds for completion.
+/// Stream a live `InviteRun` command through the running v2 daemon: invokes `on_event`
+/// for every intermediate event frame (including `listening`, `acl_reload_failed`, and
+/// `acl_reload_summary`), then waits up to `minutes * 60 + 30` seconds for the terminal
+/// response frame (`event == None`).
 pub fn call_admin_ipc_invite<F>(
     ipc_path: &Path,
     bind_addr: String,
     minutes: u64,
     uses: u32,
-    on_listening: F,
+    mut on_event: F,
 ) -> Result<Value, (String, String)>
 where
-    F: FnOnce(Value),
+    F: FnMut(Value),
 {
     let timeout_secs = minutes.max(1).saturating_mul(60).saturating_add(30);
     let (mut stream, secret_hex) = connect_endpoint(ipc_path, Duration::from_secs(timeout_secs))?;
@@ -620,30 +622,20 @@ where
         },
     };
     write_frame_sync(&mut stream, &req).map_err(|e| ("ipc_write_failed".to_owned(), e))?;
-    let first: AdminIpcResponse =
-        read_frame_sync(&mut stream).map_err(|e| ("ipc_read_failed".to_owned(), e))?;
-    if !first.ok {
-        return Err((
-            first.code.unwrap_or_else(|| "invite_failed".to_owned()),
-            first
-                .message
-                .unwrap_or_else(|| "daemon rejected invite".to_owned()),
-        ));
-    }
-    if first.event.as_deref() == Some("listening") {
-        on_listening(first.data.unwrap_or(Value::Null));
-    } else {
-        return Ok(first.data.unwrap_or(Value::Null));
-    }
-    let second: AdminIpcResponse =
-        read_frame_sync(&mut stream).map_err(|e| ("ipc_read_failed".to_owned(), e))?;
-    if second.ok {
-        Ok(second.data.unwrap_or(Value::Null))
-    } else {
-        Err((
-            second.code.unwrap_or_else(|| "invite_failed".to_owned()),
-            second.message.unwrap_or_else(|| "invite failed".to_owned()),
-        ))
+    loop {
+        let frame: AdminIpcResponse =
+            read_frame_sync(&mut stream).map_err(|e| ("ipc_read_failed".to_owned(), e))?;
+        if !frame.ok {
+            return Err((
+                frame.code.unwrap_or_else(|| "invite_failed".to_owned()),
+                frame.message.unwrap_or_else(|| "invite failed".to_owned()),
+            ));
+        }
+        if frame.event.is_some() {
+            on_event(frame.data.unwrap_or(Value::Null));
+            continue;
+        }
+        return Ok(frame.data.unwrap_or(Value::Null));
     }
 }
 

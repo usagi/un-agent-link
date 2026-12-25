@@ -4200,7 +4200,8 @@ async fn join_preserves_staged_credentials_on_ack_loss_and_resumes_atomically() 
     let _ = inv.kill();
     let _ = inv.wait();
 
-    // Re-running `v2 join` (even with issuer dead!) resumes and atomically finalizes beta_dir.
+    // Re-running `v2 join` against a dead issuer MUST fail with join_commit_uncertain and
+    // preserve pending_dir; passing --accept-uncertain adopts it explicitly with a warning.
     let join2 = Command::new(bin)
         .args([
             "v2",
@@ -4220,8 +4221,34 @@ async fn join_preserves_staged_credentials_on_ack_loss_and_resumes_atomically() 
         .output()
         .unwrap();
     let v2: Value = serde_json::from_slice(&join2.stdout).unwrap();
-    assert!(join2.status.success(), "{v2}");
-    assert_eq!(v2["data"]["resumed"], true, "{v2}");
+    assert!(!join2.status.success(), "{v2}");
+    assert_eq!(v2["error"]["code"], "join_commit_uncertain", "{v2}");
+    assert!(pending_dir.exists());
+
+    let join2_acc = Command::new(bin)
+        .args([
+            "v2",
+            "join",
+            &code,
+            "--host",
+            "127.0.0.1:1",
+            "--dir",
+            beta_dir.to_str().unwrap(),
+            "--name",
+            "beta",
+            "--ca-pin",
+            &ca_pin,
+            "--no-multicast",
+            "--accept-uncertain",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let v2a: Value = serde_json::from_slice(&join2_acc.stdout).unwrap();
+    assert!(join2_acc.status.success(), "{v2a}");
+    assert_eq!(v2a["data"]["resumed"], true, "{v2a}");
+    assert_eq!(v2a["data"]["resumed_state"], "commit_uncertain", "{v2a}");
+    assert!(v2a["data"]["warning"].as_str().is_some(), "{v2a}");
     assert!(V2ProfileDir::new(&beta_dir).is_v2_dir());
     assert!(!pending_dir.exists());
 }
@@ -4292,11 +4319,13 @@ async fn invite_concurrent_stalled_probe_and_acl_reload_status_and_override_audi
     let inv_task = tokio::task::spawn_blocking(move || {
         let mut tx_opt = Some(tx);
         call_admin_ipc_invite(&ipc_path, "127.0.0.1:0".to_owned(), 1, 1, |listening| {
-            let addr = listening["listen"].as_str().unwrap().to_owned();
-            let code = listening["invite_code"].as_str().unwrap().to_owned();
-            let pin = listening["ca_pubkey_hash_hex"].as_str().unwrap().to_owned();
-            if let Some(t) = tx_opt.take() {
-                let _ = t.send((addr, code, pin));
+            if listening["event"] == "listening" {
+                let addr = listening["listen"].as_str().unwrap().to_owned();
+                let code = listening["invite_code"].as_str().unwrap().to_owned();
+                let pin = listening["ca_pubkey_hash_hex"].as_str().unwrap().to_owned();
+                if let Some(t) = tx_opt.take() {
+                    let _ = t.send((addr, code, pin));
+                }
             }
         })
     });
@@ -5631,8 +5660,9 @@ async fn join_staging_preserves_keys_rejects_mismatched_pin_or_code_and_resumes_
     assert!(pending_dir.exists());
     assert!(!beta_dir.exists());
 
-    // (e) Matching --ca-pin and invite code resumes and cleans up pending-join-meta.json.
-    let join_ok = Command::new(bin)
+    // (e) Matching --ca-pin and invite code against a dead issuer stays join_commit_uncertain
+    //     until --accept-uncertain is explicitly supplied.
+    let join_dead = Command::new(bin)
         .args([
             "v2",
             "join",
@@ -5650,10 +5680,36 @@ async fn join_staging_preserves_keys_rejects_mismatched_pin_or_code_and_resumes_
         ])
         .output()
         .unwrap();
+    let vd: Value = serde_json::from_slice(&join_dead.stdout).unwrap();
+    assert!(!join_dead.status.success(), "{vd}");
+    assert_eq!(vd["error"]["code"], "join_commit_uncertain", "{vd}");
+    assert!(pending_dir.exists());
+    assert!(odd_keys_path.exists());
+
+    let join_ok = Command::new(bin)
+        .args([
+            "v2",
+            "join",
+            &code,
+            "--host",
+            "127.0.0.1:1",
+            "--dir",
+            beta_dir.to_str().unwrap(),
+            "--name",
+            "beta",
+            "--ca-pin",
+            &ca_pin,
+            "--no-multicast",
+            "--accept-uncertain",
+            "--json",
+        ])
+        .output()
+        .unwrap();
     let vok: Value = serde_json::from_slice(&join_ok.stdout).unwrap();
     assert!(join_ok.status.success(), "{vok}");
     assert_eq!(vok["data"]["resumed"], true, "{vok}");
     assert_eq!(vok["data"]["resumed_state"], "commit_uncertain", "{vok}");
+    assert!(vok["data"]["warning"].as_str().is_some(), "{vok}");
     assert!(V2ProfileDir::new(&beta_dir).is_v2_dir());
     assert!(!beta_dir.join("pending-join-meta.json").exists());
     assert!(!pending_dir.exists());
@@ -9666,4 +9722,535 @@ async fn h1_cross_issuer_duplicate_blocked_missing_record_non_terminal_and_demot
             "unexpected err: {nf_err}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_cli_invite_streams_reload_summary_and_exits_nonzero() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener as TokioTcpListener;
+    use un_agent_link::v2::{AdminIpcEndpoint, AdminIpcResponse};
+
+    let now = now_unix();
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let mut init_opts = V2InitOptions::with_node(node("alpha"));
+    init_opts.mcp_http_enabled = false;
+    init_opts.mcp_http_port = 0;
+    init_opts.multicast = false;
+    let _ = init_v2_cluster(&alpha_dir, init_opts, now).unwrap();
+    let pdir = V2ProfileDir::new(&alpha_dir);
+
+    // Hold the exclusive profile lock so CLI routes InviteRun to our mock IPC endpoint.
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(pdir.lock_path())
+        .unwrap();
+    lock_file.try_lock().unwrap();
+
+    let lst = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = lst.local_addr().unwrap();
+    let secret_hex = "ab".repeat(32);
+    let ep = AdminIpcEndpoint {
+        version: un_agent_link::v2::ADMIN_IPC_VERSION,
+        pid: std::process::id(),
+        addr: addr.to_string(),
+        secret_hex,
+    };
+    fs::write(pdir.ipc_path(), serde_json::to_vec(&ep).unwrap()).unwrap();
+
+    let mock_ipc = tokio::spawn(async move {
+        let (mut sock, _) = lst.accept().await.unwrap();
+        let len = sock.read_u32().await.unwrap() as usize;
+        let mut req_buf = vec![0u8; len];
+        sock.read_exact(&mut req_buf).await.unwrap();
+        let frames = [
+            AdminIpcResponse::event(
+                "listening",
+                json!({ "event": "listening", "listen": "127.0.0.1:1" }),
+            ),
+            AdminIpcResponse::event(
+                "acl_reload_failed",
+                json!({ "event": "acl_reload_failed", "node": "beta", "error": "boom" }),
+            ),
+            AdminIpcResponse::event(
+                "acl_reload_summary",
+                json!({
+                    "event": "acl_reload_summary",
+                    "joined": ["beta", "gamma"],
+                    "acl_reloaded": false,
+                    "acl_reload_failed": ["beta"],
+                    "acl_reload_pending": [],
+                    "pending_connections": 0,
+                }),
+            ),
+            AdminIpcResponse::err("acl_reload_failed", "ACL reload failed for beta"),
+        ];
+        for f in frames {
+            let bytes = serde_json::to_vec(&f).unwrap();
+            sock.write_u32(bytes.len() as u32).await.unwrap();
+            sock.write_all(&bytes).await.unwrap();
+        }
+        sock.flush().await.unwrap();
+    });
+
+    let bin = env!("CARGO_BIN_EXE_un-agent-link");
+    let out = tokio::task::spawn_blocking({
+        let ad = alpha_dir.clone();
+        move || {
+            Command::new(bin)
+                .args([
+                    "v2",
+                    "invite",
+                    "--dir",
+                    ad.to_str().unwrap(),
+                    "--uses",
+                    "2",
+                    "--minutes",
+                    "1",
+                    "--json",
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    mock_ipc.await.unwrap();
+    drop(lock_file);
+
+    assert!(
+        !out.status.success(),
+        "CLI must exit non-zero on terminal acl_reload_failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let lines: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .chain(String::from_utf8_lossy(&out.stderr).lines())
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect();
+    assert!(
+        lines.iter().any(|v| v["data"]["event"] == "listening"),
+        "missing listening event: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|v| v["data"]["event"] == "acl_reload_failed"),
+        "missing intermediate acl_reload_failed event: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|v| {
+            v["data"]["event"] == "acl_reload_summary" && v["data"]["acl_reloaded"] == false
+        }),
+        "missing acl_reload_summary event: {lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|v| v["ok"] == false && v["error"]["code"] == "acl_reload_failed"),
+        "missing terminal acl_reload_failed error: {lines:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_join_rebinds_code_separates_reset_flags_and_confirms_commit_uncertain_online() {
+    use std::io::{BufRead, BufReader};
+    use std::net::SocketAddr;
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener as TokioTcpListener;
+    use un_agent_link::v2::write_frame;
+    use un_agent_link_protocol::onboarding::{
+        OnboardingErrorCode, OnboardingFrame, OnboardingFrameStage,
+    };
+
+    let now = now_unix();
+    let dir = tempfile::tempdir().unwrap();
+    let bin = env!("CARGO_BIN_EXE_un-agent-link");
+
+    // (1) Wrong invite code AuthFailed followed by retry with new code reuses same keypair.
+    let typo_dir = dir.path().join("typo");
+    let typo_keys = dir.path().join(".typo.v2-join-keys.json");
+    let lst = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = lst.local_addr().unwrap();
+    let mock1 = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut sock, _) = lst.accept().await.unwrap();
+            let _ = un_agent_link::v2::read_frame(
+                &mut sock,
+                OnboardingFrameStage::PreAuth,
+                Duration::from_secs(5),
+            )
+            .await;
+            let _ = write_frame(
+                &mut sock,
+                &OnboardingFrame::Error {
+                    code: OnboardingErrorCode::AuthFailed,
+                    message: "bad code".to_owned(),
+                },
+                Duration::from_secs(5),
+            )
+            .await;
+        }
+    });
+    let run_typo = |code: &str| {
+        let td = typo_dir.clone();
+        let c = code.to_owned();
+        let a = addr.to_string();
+        tokio::task::spawn_blocking(move || {
+            Command::new(bin)
+                .args([
+                    "v2",
+                    "join",
+                    &c,
+                    "--host",
+                    &a,
+                    "--dir",
+                    td.to_str().unwrap(),
+                    "--name",
+                    "typo",
+                    "--no-multicast",
+                    "--json",
+                ])
+                .output()
+                .unwrap()
+        })
+    };
+    let out1 = run_typo("ABCDEFGH23").await.unwrap();
+    let v1: Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(v1["error"]["code"], "join_rejected", "{v1}");
+    let k1: Value = serde_json::from_slice(&fs::read(&typo_keys).unwrap()).unwrap();
+
+    // Retry with a different code MUST reuse the exact same ed25519 key (no pending_join_mismatch).
+    let out2 = run_typo("JKLMNPQR34").await.unwrap();
+    let v2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(v2["error"]["code"], "join_rejected", "{v2}");
+    let k2: Value = serde_json::from_slice(&fs::read(&typo_keys).unwrap()).unwrap();
+    assert_eq!(k1["ed25519_pkcs8_hex"], k2["ed25519_pkcs8_hex"]);
+    assert_ne!(k1["invite_code_sha256"], k2["invite_code_sha256"]);
+    mock1.await.unwrap();
+
+    // --reset-keys explicitly removes saved retry keys.
+    let _ = Command::new(bin)
+        .args([
+            "v2",
+            "join",
+            "JKLMNPQR34",
+            "--host",
+            "127.0.0.1:1",
+            "--dir",
+            typo_dir.to_str().unwrap(),
+            "--name",
+            "typo",
+            "--no-multicast",
+            "--reset-keys",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        typo_keys.exists(),
+        "fresh join recreates keys after --reset-keys removes the old keypair"
+    );
+    let k3: Value = serde_json::from_slice(&fs::read(&typo_keys).unwrap()).unwrap();
+    assert_ne!(k2["ed25519_pkcs8_hex"], k3["ed25519_pkcs8_hex"]);
+
+    // (2) --reset-pending clears Staged dir while KEEPING pending_keys_path.
+    let stg_dir = dir.path().join("stg");
+    let stg_pending = dir.path().join(".stg.v2-join-pending");
+    let stg_keys = dir.path().join(".stg.v2-join-keys.json");
+    fs::create_dir_all(&stg_pending).unwrap();
+    fs::write(
+        stg_pending.join("pending-join-meta.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "state": "staged",
+            "node_name": "stg",
+            "admin_node": "alpha",
+            "invite_code_sha256": "00".repeat(32),
+            "ca_pubkey_hash_hex": "11".repeat(32),
+            "cluster_id_hex": "22".repeat(16),
+            "leaf_cert_sha256_hex": "33".repeat(32),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let sentinel_keys = json!({
+        "version": 1,
+        "node_name": "stg",
+        "invite_code_sha256": "00".repeat(32),
+        "ca_pin_hex": null,
+        "ed25519_pkcs8_hex": "aa",
+        "x25519_secret_hex": "bb",
+    });
+    fs::write(&stg_keys, serde_json::to_vec(&sentinel_keys).unwrap()).unwrap();
+    let _ = Command::new(bin)
+        .args([
+            "v2",
+            "join",
+            "123456",
+            "--host",
+            "127.0.0.1:1",
+            "--dir",
+            stg_dir.to_str().unwrap(),
+            "--name",
+            "stg",
+            "--no-multicast",
+            "--reset-pending",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !stg_pending.exists(),
+        "--reset-pending must clear Staged dir"
+    );
+    assert!(
+        stg_keys.exists(),
+        "--reset-pending must preserve pending_keys_path"
+    );
+
+    // (3) --reset-pending refuses CommitUncertain without --force-reset.
+    let cu_dir = dir.path().join("cu");
+    let cu_pending = dir.path().join(".cu.v2-join-pending");
+    fs::create_dir_all(&cu_pending).unwrap();
+    fs::write(
+        cu_pending.join("pending-join-meta.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "state": "commit_uncertain",
+            "node_name": "cu",
+            "admin_node": "alpha",
+            "invite_code_sha256": "00".repeat(32),
+            "ca_pubkey_hash_hex": "11".repeat(32),
+            "cluster_id_hex": "22".repeat(16),
+            "leaf_cert_sha256_hex": "33".repeat(32),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let out_refuse = Command::new(bin)
+        .args([
+            "v2",
+            "join",
+            "123456",
+            "--host",
+            "127.0.0.1:1",
+            "--dir",
+            cu_dir.to_str().unwrap(),
+            "--name",
+            "cu",
+            "--no-multicast",
+            "--reset-pending",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let vr: Value = serde_json::from_slice(&out_refuse.stdout).unwrap();
+    assert!(!out_refuse.status.success(), "{vr}");
+    assert_eq!(vr["error"]["code"], "reset_requires_force", "{vr}");
+    assert!(cu_pending.exists());
+
+    // (4) CommitUncertain retry against live issuer confirms into resumed_state: "confirmed".
+    let alpha_dir = dir.path().join("alpha");
+    let beta_dir = dir.path().join("beta");
+    let mut init_opts = V2InitOptions::with_node(node("alpha"));
+    init_opts.mcp_http_enabled = false;
+    init_opts.mcp_http_port = 0;
+    init_opts.multicast = false;
+    let summary = init_v2_cluster(&alpha_dir, init_opts, now).unwrap();
+    let ca_pin = summary.ca_pubkey_hash_hex;
+    let mut inv = Command::new(bin)
+        .args([
+            "v2",
+            "invite",
+            "--dir",
+            alpha_dir.to_str().unwrap(),
+            "--bind",
+            "127.0.0.1:0",
+            "--minutes",
+            "2",
+            "--uses",
+            "2",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut inv_reader = BufReader::new(inv.stdout.take().unwrap());
+    let mut first_line = String::new();
+    inv_reader.read_line(&mut first_line).unwrap();
+    let listening: Value = serde_json::from_str(&first_line).unwrap();
+    let real_addr: SocketAddr = listening["data"]["listen"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let code = listening["data"]["invite_code"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Proxy drops connection right after EnrollCommit reaches issuer (or before ACK returns).
+    let proxy_lst = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_lst.local_addr().unwrap();
+    let proxy_task = tokio::spawn(async move {
+        let (mut cli_s, _) = proxy_lst.accept().await.unwrap();
+        let mut srv_s = TcpStream::connect(real_addr).await.unwrap();
+        let (mut cr, mut cw) = cli_s.split();
+        let (mut sr, mut sw) = srv_s.split();
+        let mut cbuf = [0u8; 4096];
+        let mut sbuf = [0u8; 4096];
+        let mut seen_c2s = 0usize;
+        loop {
+            tokio::select! {
+                n = cr.read(&mut cbuf) => {
+                    let n = n.unwrap_or(0);
+                    if n == 0 { break; }
+                    sw.write_all(&cbuf[..n]).await.unwrap();
+                    seen_c2s += 1;
+                    if seen_c2s >= 4 {
+                        // Drop ACK back to joiner after forwarding EnrollCommit.
+                        break;
+                    }
+                }
+                n = sr.read(&mut sbuf) => {
+                    let n = n.unwrap_or(0);
+                    if n == 0 { break; }
+                    cw.write_all(&sbuf[..n]).await.unwrap();
+                }
+            }
+        }
+    });
+    let j1 = tokio::task::spawn_blocking({
+        let bd = beta_dir.clone();
+        let c = code.clone();
+        let p = ca_pin.clone();
+        move || {
+            Command::new(bin)
+                .args([
+                    "v2",
+                    "join",
+                    &c,
+                    "--host",
+                    &proxy_addr.to_string(),
+                    "--dir",
+                    bd.to_str().unwrap(),
+                    "--name",
+                    "beta",
+                    "--ca-pin",
+                    &p,
+                    "--no-multicast",
+                    "--json",
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    let vj1: Value = serde_json::from_slice(&j1.stdout).unwrap();
+    assert!(!j1.status.success(), "{vj1}");
+    assert_eq!(vj1["error"]["code"], "join_commit_uncertain", "{vj1}");
+    let _ = proxy_task.await;
+
+    // Wait briefly? No, v2 invite runs in its own accept loop until completed.
+    // Reconnect directly to the live invite listener to confirm idempotently!
+    let j2 = tokio::task::spawn_blocking({
+        let bd = beta_dir.clone();
+        let c = code.clone();
+        let p = ca_pin.clone();
+        move || {
+            Command::new(bin)
+                .args([
+                    "v2",
+                    "join",
+                    &c,
+                    "--host",
+                    &real_addr.to_string(),
+                    "--dir",
+                    bd.to_str().unwrap(),
+                    "--name",
+                    "beta",
+                    "--ca-pin",
+                    &p,
+                    "--no-multicast",
+                    "--json",
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    let _ = inv.kill();
+    let _ = inv.wait();
+    let vj2: Value = serde_json::from_slice(&j2.stdout).unwrap();
+    assert!(j2.status.success(), "{vj2}");
+    assert_eq!(vj2["data"]["resumed"], true, "{vj2}");
+    assert_eq!(vj2["data"]["resumed_state"], "confirmed", "{vj2}");
+    assert!(vj2["data"]["warning"].is_null(), "{vj2}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_approve_offline_rejects_mismatched_profile_lock() {
+    use std::sync::Mutex;
+    use tokio::net::TcpListener as TokioTcpListener;
+    use un_agent_link::v2::{
+        ApproveAdminParams, OnboardingTransportError, ProfileAccess, acquire_profile_access,
+        run_approve_admin_tcp_offline,
+    };
+
+    let now = now_unix();
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let other_dir = dir.path().join("other");
+    for (p, n) in [(&alpha_dir, "alpha"), (&other_dir, "other")] {
+        let mut init_opts = V2InitOptions::with_node(node(n));
+        init_opts.mcp_http_enabled = false;
+        init_opts.mcp_http_port = 0;
+        init_opts.multicast = false;
+        let _ = init_v2_cluster(p, init_opts, now).unwrap();
+    }
+    let (_, a_id, a_s) = load_v2_identity_and_store(&alpha_dir, now).unwrap();
+    let ca_der = a_id.ca_cert_der.clone();
+    let ca_pem = fs::read(V2ProfileDir::new(&alpha_dir).ca_cert_path()).unwrap();
+    let ca_key = Ed25519Keypair::from_seed(*a_id.ca_key.unwrap().seed_bytes());
+    let shared_s = Arc::new(Mutex::new(a_s));
+
+    // Acquire lock for `other_dir`, NOT `alpha_dir`.
+    let ProfileAccess::Offline(wrong_lock) =
+        acquire_profile_access(&V2ProfileDir::new(&other_dir)).unwrap()
+    else {
+        panic!("expected offline lock");
+    };
+    let lst = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = lst.local_addr().unwrap();
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    let err = run_approve_admin_tcp_offline(
+        &mut sock,
+        shared_s,
+        &wrong_lock,
+        ApproveAdminParams {
+            request_id: [0x88; 16],
+            expected_joiner: node("delta"),
+            ca_cert_der: &ca_der,
+            ca_pem: &ca_pem,
+            ca_key: &ca_key,
+            cluster_description: "test",
+            readiness_check: Arc::new(|_, _| true),
+            clock: Arc::new(move || now),
+        },
+        |sas, _| async move { Some(sas) },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(err, OnboardingTransportError::Rejected(msg) if msg.contains("does not match")),
+        "unexpected err: {err}"
+    );
 }

@@ -51,6 +51,22 @@ fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+fn sync_parent_dir(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::File::open(parent)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 fn write_private_json_atomic(path: &Path, val: &Value) -> Result<(), String> {
     let parent = path
         .parent()
@@ -68,6 +84,7 @@ fn write_private_json_atomic(path: &Path, val: &Value) -> Result<(), String> {
     std::io::Write::write_all(&mut tmp, &payload).map_err(|e| e.to_string())?;
     tmp.as_file().sync_all().map_err(|e| e.to_string())?;
     tmp.persist(path).map_err(|e| e.error.to_string())?;
+    sync_parent_dir(path)?;
     Ok(())
 }
 
@@ -194,6 +211,9 @@ struct CliFlags {
     bearer_env: Option<String>,
     allow_git_tracked: bool,
     reset_pending: bool,
+    force_reset: bool,
+    reset_keys: bool,
+    accept_uncertain: bool,
     scope: Option<String>,
     serial: Option<String>,
     pubkey_hash: Option<String>,
@@ -325,6 +345,18 @@ fn parse_flags(args: &[&str]) -> Result<CliFlags, String> {
                 f.reset_pending = true;
                 rest = tail;
             }
+            "--force-reset" => {
+                f.force_reset = true;
+                rest = tail;
+            }
+            "--reset-keys" => {
+                f.reset_keys = true;
+                rest = tail;
+            }
+            "--accept-uncertain" => {
+                f.accept_uncertain = true;
+                rest = tail;
+            }
             "--scope" => {
                 let (&v, t) = tail.split_first().ok_or("missing value for --scope")?;
                 f.scope = Some(v.to_owned());
@@ -379,7 +411,7 @@ fn v2_usage() -> &'static str {
     "un-agent-link v2 init|invite|join|start|doctor|token|mcp|revoke|ca [OPTIONS]\n\
   v2 init [--dir DIR] [--name NODE] [--description TEXT] [--tag TAG ...] [--listen EP ...] [--connect EP ...] [--no-multicast] [--mcp-port PORT] [--json]\n\
   v2 invite [--dir DIR] [--bind IP:PORT] [--minutes N] [--uses N] [--json]  (NDJSON: listening, then completed; includes ca_pubkey_hash_hex for --uses > 1)\n\
-  v2 join CODE --host IP:PORT [--dir DIR] [--name NODE] [--ca-pin HEX] [--listen EP ...] [--connect EP ...] [--no-multicast] [--mcp-port PORT] [--reset-pending] [--json]\n\
+  v2 join CODE --host IP:PORT [--dir DIR] [--name NODE] [--ca-pin HEX] [--listen EP ...] [--connect EP ...] [--no-multicast] [--mcp-port PORT] [--reset-pending] [--force-reset] [--reset-keys] [--accept-uncertain] [--json]\n\
   v2 start [--dir DIR] [--json]\n\
   v2 doctor [--dir DIR] [--json]\n\
   v2 token issue|rotate|revoke|list [--dir DIR] [--profile PROFILE] [--agent AGENT] [--port PORT] [--token-id ID] [--grace-secs N] [--json]\n\
@@ -802,9 +834,12 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                         let _ = std::fs::create_dir(dst);
                         return Err(e);
                     }
+                    let _ = sync_parent_dir(dst);
                     return Ok(());
                 }
-                std::fs::rename(src, dst)
+                std::fs::rename(src, dst)?;
+                let _ = sync_parent_dir(dst);
+                Ok(())
             };
 
             #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -828,20 +863,37 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                 leaf_cert_sha256_hex: String,
             }
 
-            // Explicit cleanup when caller asks to discard a stale pending join state/keys.
-            if flags.reset_pending {
-                if pending_dir.exists() {
-                    std::fs::remove_dir_all(&pending_dir)
-                        .map_err(|e| err("save_failed", e.to_string()))?;
+            // Explicit, separate cleanup operations for pending directory vs retry keys.
+            if flags.reset_pending && pending_dir.exists() {
+                let meta_path = pending_dir.join("pending-join-meta.json");
+                let requires_force = std::fs::read(&meta_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_slice::<PendingJoinMeta>(&raw).ok())
+                    .is_some_and(|m| {
+                        matches!(
+                            m.state,
+                            PendingJoinState::CommitUncertain | PendingJoinState::Confirmed
+                        )
+                    });
+                if requires_force && !flags.force_reset {
+                    return Err(err(
+                        "reset_requires_force",
+                        "pending join holds CommitUncertain/Confirmed credentials; pass --force-reset to discard or --accept-uncertain to adopt"
+                            .to_owned(),
+                    ));
                 }
-                if pending_keys_path.exists() {
-                    std::fs::remove_file(&pending_keys_path)
-                        .map_err(|e| err("save_failed", e.to_string()))?;
-                }
+                std::fs::remove_dir_all(&pending_dir)
+                    .map_err(|e| err("save_failed", e.to_string()))?;
+                sync_parent_dir(&pending_dir).map_err(|e| err("save_failed", e))?;
+            }
+            if flags.reset_keys && pending_keys_path.exists() {
+                std::fs::remove_file(&pending_keys_path)
+                    .map_err(|e| err("save_failed", e.to_string()))?;
+                sync_parent_dir(&pending_keys_path).map_err(|e| err("save_failed", e))?;
             }
 
-            // Resume a previously staged enrollment without re-contacting the issuer,
-            // validating typed metadata, CA hash, invite hash, and full profile BEFORE moving into dir.
+            // Resume a previously staged enrollment, validating typed metadata, CA hash,
+            // invite hash, and full profile BEFORE moving into dir.
             if V2ProfileDir::new(&pending_dir).is_v2_dir() {
                 let meta_path = pending_dir.join("pending-join-meta.json");
                 let meta_raw = std::fs::read(&meta_path).map_err(|e| {
@@ -850,7 +902,7 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                         format!("missing pending join metadata: {e}"),
                     )
                 })?;
-                let meta: PendingJoinMeta = serde_json::from_slice(&meta_raw).map_err(|e| {
+                let mut meta: PendingJoinMeta = serde_json::from_slice(&meta_raw).map_err(|e| {
                     err(
                         "pending_join_corrupt",
                         format!("corrupt pending join metadata: {e}"),
@@ -872,7 +924,7 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                     PendingJoinState::Staged => {
                         return Err(err(
                             "pending_join_uncommitted",
-                            "staged join never attempted EnrollCommit; re-run with --reset-pending to discard staged state and retry enrollment"
+                            "staged join never attempted EnrollCommit; re-run with --reset-pending to clear the staged directory while keeping your retry keys"
                                 .to_owned(),
                         ));
                     }
@@ -962,6 +1014,86 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                     drop(store_chk);
                     drop(id_chk);
                 }
+                // For CommitUncertain, try to confirm via idempotent reconnect with saved keys
+                // before finalizing. Require explicit --accept-uncertain if issuer cannot confirm.
+                if meta.state == PendingJoinState::CommitUncertain {
+                    let confirm_res: Result<(), String> = if pending_keys_path.exists() {
+                        let raw = Zeroizing::new(
+                            std::fs::read(&pending_keys_path).map_err(|e| e.to_string())?,
+                        );
+                        let dto: Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+                        let ed_hex = dto["ed25519_pkcs8_hex"]
+                            .as_str()
+                            .ok_or_else(|| "missing ed25519 key".to_owned())?;
+                        let x_hex = dto["x25519_secret_hex"]
+                            .as_str()
+                            .ok_or_else(|| "missing x25519 key".to_owned())?;
+                        let ed_der = Zeroizing::new(decode_hex_bytes(ed_hex)?);
+                        let x_vec = Zeroizing::new(decode_hex_bytes(x_hex)?);
+                        let x_arr: [u8; 32] = x_vec
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| "invalid x25519 key len".to_owned())?;
+                        let ed_k =
+                            Ed25519Keypair::from_pkcs8_der(&ed_der).map_err(|e| e.to_string())?;
+                        let x_k = X25519Secret::from_bytes(x_arr);
+                        let exp_leaf_sha = meta.leaf_cert_sha256_hex.clone();
+                        let exp_pin = parse_hex32(&meta.ca_pubkey_hash_hex)?;
+                        let code_c = norm_code.clone();
+                        let node_c = node.clone();
+                        let rt = build_rt()?;
+                        rt.block_on(async move {
+                            let mut sock =
+                                TcpStream::connect(host).await.map_err(|e| e.to_string())?;
+                            let enrolled = run_invite_joiner_tcp_with_hooks(
+                                &mut sock,
+                                InviteJoinerParams {
+                                    invite_id: None,
+                                    mode: InviteMode::SingleUse {
+                                        ca_pubkey_hash: Some(exp_pin),
+                                    },
+                                    code: &code_c,
+                                    joiner_node: node_c,
+                                    joiner_ed_key: &ed_k,
+                                    joiner_enc_x25519_pub: x_k.public_bytes(),
+                                    now_unix: now,
+                                },
+                                |_| Ok(()),
+                                || Ok(()),
+                            )
+                            .await
+                            .map_err(|e| e.to_string())?;
+                            if to_lower_hex(&sha256(&enrolled.leaf_cert_der)) != exp_leaf_sha {
+                                return Err(
+                                    "reconnected leaf certificate hash does not match staged enrollment"
+                                        .to_owned(),
+                                );
+                            }
+                            Ok(())
+                        })
+                    } else {
+                        Err("saved retry keys not found".to_owned())
+                    };
+                    match confirm_res {
+                        Ok(()) => {
+                            meta.state = PendingJoinState::Confirmed;
+                            let val = serde_json::to_value(&meta)
+                                .map_err(|e| err("save_failed", e.to_string()))?;
+                            write_private_json_atomic(&meta_path, &val)
+                                .map_err(|e| err("save_failed", e))?;
+                        }
+                        Err(e) if !flags.accept_uncertain => {
+                            return Err(err(
+                                "join_commit_uncertain",
+                                format!(
+                                    "pending join at '{}' is CommitUncertain and issuer could not confirm commit; re-run while invite is open, or pass --accept-uncertain after verifying enrollment on the cluster (or --reset-pending --force-reset to discard): {e}",
+                                    pending_dir.display()
+                                ),
+                            ));
+                        }
+                        Err(_) => {}
+                    }
+                }
                 // Keep pending-join-meta.json intact across rename so move failures remain resumable.
                 commit_dir_atomic(&pending_dir, &dir).map_err(|e| {
                     err(
@@ -1012,15 +1144,8 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                 if dto["node_name"].as_str() != Some(node.as_str()) {
                     return Err(err(
                         "pending_join_mismatch",
-                        "saved pending join keys belong to a different node name".to_owned(),
-                    ));
-                }
-                if let Some(saved_code_sha) = dto["invite_code_sha256"].as_str()
-                    && saved_code_sha != code_sha_hex
-                {
-                    return Err(err(
-                        "pending_join_mismatch",
-                        "saved pending join keys belong to a different invite code".to_owned(),
+                        "saved pending join keys belong to a different node name; pass --reset-keys only if no certificate was issued for the previous node"
+                            .to_owned(),
                     ));
                 }
                 if let (Some(exp_pin), Some(saved_pin)) =
@@ -1029,7 +1154,8 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                 {
                     return Err(err(
                         "pending_join_mismatch",
-                        "saved pending join keys belong to a different --ca-pin".to_owned(),
+                        "saved pending join keys belong to a different --ca-pin; pass --reset-keys only if no certificate was issued for the previous cluster"
+                            .to_owned(),
                     ));
                 }
                 let ed_hex = dto["ed25519_pkcs8_hex"]
@@ -1049,6 +1175,19 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                 })?;
                 let ed = Ed25519Keypair::from_pkcs8_der(&ed_der)
                     .map_err(|e| err("pending_join_corrupt", e.to_string()))?;
+                // Allow re-binding pre-stage retry keys to a corrected/fresh invite code while
+                // keeping node_name, ca_pin, and keypair identical.
+                if dto["invite_code_sha256"].as_str() != Some(code_sha_hex.as_str()) {
+                    let mut updated = dto.clone();
+                    if let Some(obj) = updated.as_object_mut() {
+                        obj.insert("invite_code_sha256".to_owned(), json!(code_sha_hex));
+                        if let Some(ref p) = ca_pin_hex_opt {
+                            obj.insert("ca_pin_hex".to_owned(), json!(p));
+                        }
+                    }
+                    write_private_json_atomic(&pending_keys_path, &updated)
+                        .map_err(|e| err("save_failed", e))?;
+                }
                 (ed, X25519Secret::from_bytes(x_arr))
             } else {
                 let ed =
@@ -1140,6 +1279,7 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                         // Atomically rename completed profile into pending_dir BEFORE any commit send.
                         std::fs::rename(&staging_for_hook, &pending_for_hook)
                             .map_err(|e| e.to_string())?;
+                        sync_parent_dir(&pending_for_hook)?;
                         *staged_meta_hook.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some(meta_doc);
                         staged_ok_hook.store(true, std::sync::atomic::Ordering::Release);

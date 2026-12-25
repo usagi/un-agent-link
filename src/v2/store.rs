@@ -1035,6 +1035,7 @@ pub struct NodeRenewalRecord {
 
 pub struct V2Store {
     db: Connection,
+    db_path: PathBuf,
     floor_path: PathBuf,
     cluster_id: ClusterId,
     local_node: NodeName,
@@ -1077,6 +1078,7 @@ impl V2Store {
         ca_pub: [u8; 32],
         initial_trust_state: DaemonTrustState,
     ) -> Result<Self> {
+        let db_path_buf = db_path.as_ref().to_path_buf();
         let floor_path = floor_path.as_ref().to_path_buf();
         if let Some(parent) = db_path
             .as_ref()
@@ -1580,6 +1582,7 @@ impl V2Store {
 
         Ok(Self {
             db,
+            db_path: db_path_buf,
             floor_path,
             cluster_id,
             local_node,
@@ -2013,6 +2016,10 @@ impl V2Store {
 
     pub const fn trust_generation(&self) -> u64 {
         self.trust_generation
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
     }
 
     pub fn recovery_audit(&self) -> Option<&RecoveryAuditRecord> {

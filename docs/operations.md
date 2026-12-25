@@ -101,3 +101,19 @@ Useful environment overrides:
 - **Peers do not see each other on LAN**: Verify `un-agent-link doctor` shows `multicast: true` and check your firewall allows UDP multicast/beacon discovery and TLS TCP connections on the LAN interface. On multi-NIC Windows hosts, confirm `multicast_interface` in `config.toml` matches the LAN IPv4.
 - **Certificate expired after long offline period**: Re-join from an active admin device using `un-agent-link invite` / `un-agent-link join`.
 - **Lost admin machine**: Restore the CA key onto another member node with `un-agent-link ca import <backup-file>`, then restart the daemon so it reloads admin authority.
+
+## Protocol v2 Recovery & Onboarding Operations
+
+When using isolated Protocol v2 profiles (`un-agent-link v2 ...`), the following explicit recovery commands and flags are available:
+
+- **`v2 recover-override --dir DIR [--json]`**: Overrides `RecoverySyncOnly` using a single verified peer when quorum/floor verification is unavailable. Records a persistent unacknowledged recovery audit warning in the local database that remains visible in `v2 doctor` across daemon restarts.
+- **`v2 recover-ack --dir DIR [--json]`**: Marks the persistent recovery audit warning as acknowledged after operator verification. Runs via local admin IPC when the daemon is running, or offline under the exclusive profile lock when stopped.
+- **`v2 join` recovery flags**:
+  - **`--reset-pending`**: Removes an uncommitted `staged` pending directory while **preserving** the saved retry keypair so idempotent retries reuse the same keys. Refuses to delete `commit_uncertain` or `confirmed` credentials without `--force-reset`.
+  - **`--force-reset`**: Required alongside `--reset-pending` to discard a `commit_uncertain` or `confirmed` pending directory.
+  - **`--reset-keys`**: Explicitly deletes the saved retry keypair file (`.<node>.v2-join-keys.json`). **Do not** delete retry keys if the issuer may already have issued a certificate for this node name, as a new keypair will conflict with the existing issuance.
+  - **`--accept-uncertain`**: When resuming a `commit_uncertain` join while the original invite listener is no longer open, adopts the verified staged credentials after the operator confirms enrollment on the cluster (emits a warning in JSON output).
+- **Resolving an uncertain `CommitPending` renewal after issuer handover**:
+  - If the previous issuer already committed the renewal before stepping down, retrying `CaRenewCommit` against that issuer returns an idempotent `Duplicate` confirmation without mutating state.
+  - If the previous issuer is unavailable or never recorded the commit, the current active issuer can explicitly revoke the uncommitted successor certificate at `certificate` scope (`v2 revoke NODE --scope cert --serial HEX --reason "..." --dir DIR`) so the node safely rolls back to its predecessor certificate and renews cleanly under the new issuer.
+  - When running `v2 invite --uses N --json` against a live daemon, the CLI streams intermediate NDJSON events (`listening`, `acl_reload_failed`, `acl_reload_summary`) until the terminal response frame arrives, and exits non-zero if any node's ACL reload failed.

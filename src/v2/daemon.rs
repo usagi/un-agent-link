@@ -644,6 +644,14 @@ pub fn save_x25519_keys(
 /// or an offline mutating CLI command.
 pub struct ProfileLock {
     _file: File,
+    profile_root: PathBuf,
+}
+
+impl ProfileLock {
+    /// Root profile directory bound to this exclusive lock.
+    pub fn profile_root(&self) -> &Path {
+        &self.profile_root
+    }
 }
 
 /// Result of atomically classifying a v2 profile's lock ownership before performing
@@ -668,7 +676,10 @@ pub fn try_acquire_profile_lock(pdir: &V2ProfileDir) -> Result<ProfileLock, V2Da
     }
     let file = opts.open(&path)?;
     match file.try_lock() {
-        Ok(()) => Ok(ProfileLock { _file: file }),
+        Ok(()) => Ok(ProfileLock {
+            _file: file,
+            profile_root: pdir.root().to_path_buf(),
+        }),
         Err(fs::TryLockError::WouldBlock) => Err(V2DaemonError::AlreadyRunning(
             "another v2 daemon holds this profile lock",
         )),
@@ -694,7 +705,10 @@ pub fn acquire_profile_access(pdir: &V2ProfileDir) -> Result<ProfileAccess, V2Da
     }
     let file = opts.open(&path)?;
     match file.try_lock() {
-        Ok(()) => Ok(ProfileAccess::Offline(ProfileLock { _file: file })),
+        Ok(()) => Ok(ProfileAccess::Offline(ProfileLock {
+            _file: file,
+            profile_root: pdir.root().to_path_buf(),
+        })),
         Err(fs::TryLockError::WouldBlock) => Ok(ProfileAccess::RunningDaemon),
         Err(fs::TryLockError::Error(e)) => Err(V2DaemonError::Io(e)),
     }
