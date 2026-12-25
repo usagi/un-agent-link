@@ -11,7 +11,6 @@ use un_agent_link_protocol::identity::{ClusterId, to_lower_hex};
 
 pub const FLOOR_MARKER_VERSION: u32 = 1;
 const MAX_FLOOR_FILE_BYTES: u64 = 64 * 1024;
-#[cfg(windows)]
 const DPAPI_ENTROPY: &[u8] = b"UN-AgentLink/v2/trust-floor";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,18 +139,79 @@ fn ensure_not_symlink(path: &Path) -> Result<Option<fs::Metadata>, FloorError> {
     }
 }
 
-pub fn read_floor(path: &Path) -> Result<Option<ExternalFloorMarker>, FloorError> {
+pub(super) fn read_private_file(
+    path: &Path,
+    #[cfg_attr(not(windows), allow(unused_variables))] dpapi_entropy: &[u8],
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, FloorError> {
     let Some(meta) = ensure_not_symlink(path)? else {
         return Ok(None);
     };
-    if meta.len() > MAX_FLOOR_FILE_BYTES {
-        return Err(FloorError::Invalid("floor file exceeds size limit"));
+    if meta.len() > max_bytes {
+        return Err(FloorError::Invalid("private file exceeds size limit"));
     }
     let raw = fs::read(path)?;
     #[cfg(windows)]
-    let json_bytes = dpapi_floor(&raw, false)?;
+    let bytes = dpapi_seal_or_open(&raw, dpapi_entropy, false)?;
     #[cfg(not(windows))]
-    let json_bytes = raw;
+    let bytes = raw;
+    Ok(Some(bytes))
+}
+
+pub(super) fn write_private_file_atomic(
+    path: &Path,
+    payload: &[u8],
+    #[cfg_attr(not(windows), allow(unused_variables))] dpapi_entropy: &[u8],
+    max_bytes: u64,
+) -> Result<(), FloorError> {
+    let _ = ensure_not_symlink(path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    if fs::symlink_metadata(parent)?.file_type().is_symlink() {
+        return Err(FloorError::SymlinkRejected);
+    }
+    if payload.len() as u64 > max_bytes {
+        return Err(FloorError::Invalid("private file exceeds size limit"));
+    }
+    #[cfg(windows)]
+    let data = dpapi_seal_or_open(payload, dpapi_entropy, true)?;
+    #[cfg(not(windows))]
+    let data = payload;
+    let data_ref: &[u8] = {
+        #[cfg(windows)]
+        {
+            &data
+        }
+        #[cfg(not(windows))]
+        {
+            data
+        }
+    };
+
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    tmp.write_all(data_ref)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| FloorError::Io(e.error))?;
+    #[cfg(unix)]
+    {
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+pub fn read_floor(path: &Path) -> Result<Option<ExternalFloorMarker>, FloorError> {
+    let Some(json_bytes) = read_private_file(path, DPAPI_ENTROPY, MAX_FLOOR_FILE_BYTES)? else {
+        return Ok(None);
+    };
     let marker: ExternalFloorMarker =
         serde_json::from_slice(&json_bytes).map_err(|_| FloorError::Invalid("malformed JSON"))?;
     if marker.version != FLOOR_MARKER_VERSION {
@@ -166,45 +226,17 @@ pub fn read_floor(path: &Path) -> Result<Option<ExternalFloorMarker>, FloorError
 }
 
 pub fn write_floor_atomic(path: &Path, marker: &ExternalFloorMarker) -> Result<(), FloorError> {
-    let _ = ensure_not_symlink(path)?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    if fs::symlink_metadata(parent)?.file_type().is_symlink() {
-        return Err(FloorError::SymlinkRejected);
-    }
-
     let json_bytes = serde_json::to_vec(marker)
         .map_err(|_| FloorError::Invalid("failed to serialize marker"))?;
-    if json_bytes.len() as u64 > MAX_FLOOR_FILE_BYTES {
-        return Err(FloorError::Invalid("floor file exceeds size limit"));
-    }
-    #[cfg(windows)]
-    let payload = dpapi_floor(&json_bytes, true)?;
-    #[cfg(not(windows))]
-    let payload = json_bytes;
-
-    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        tmp.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    tmp.write_all(&payload)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| FloorError::Io(e.error))?;
-    #[cfg(unix)]
-    {
-        File::open(parent)?.sync_all()?;
-    }
-    Ok(())
+    write_private_file_atomic(path, &json_bytes, DPAPI_ENTROPY, MAX_FLOOR_FILE_BYTES)
 }
 
 #[cfg(windows)]
-fn dpapi_floor(input: &[u8], seal: bool) -> Result<Vec<u8>, FloorError> {
+fn dpapi_seal_or_open(
+    input: &[u8],
+    dpapi_entropy: &[u8],
+    seal: bool,
+) -> Result<Vec<u8>, FloorError> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::{
         Foundation::LocalFree,
@@ -219,13 +251,13 @@ fn dpapi_floor(input: &[u8], seal: bool) -> Result<Vec<u8>, FloorError> {
             cbData: bytes
                 .len()
                 .try_into()
-                .map_err(|_| FloorError::Invalid("floor payload too large"))?,
+                .map_err(|_| FloorError::Invalid("private payload too large"))?,
             pbData: bytes.as_ptr().cast_mut(),
         })
     }
 
     let data = to_blob(input)?;
-    let entropy = to_blob(DPAPI_ENTROPY)?;
+    let entropy = to_blob(dpapi_entropy)?;
     let mut out = CRYPT_INTEGER_BLOB::default();
     // SAFETY: input and entropy blobs reference live slices for the duration of the call.
     // Returned buffer is allocated by DPAPI with LocalAlloc and freed after copying & zeroizing.

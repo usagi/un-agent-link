@@ -1,0 +1,2038 @@
+//! Daemon-embedded loopback Streamable HTTP MCP server (`docs/mcp-http.md` §2–§4, §6.1).
+//!
+//! Security validation order on every request:
+//!   `pre-auth limits -> Host -> Origin -> Bearer -> Path Authorization -> Session Binding`
+//!
+//! Built directly on `tokio::net::TcpListener` + `socket2::Socket` (with
+//! `SO_EXCLUSIVEADDRUSE` on Windows and port-squatting emergency token revocation)
+//! with zero additional third-party dependencies.
+
+#![forbid(unsafe_code)]
+
+use crate::v2::artifact_journal::{
+    ArtifactJournalConfig, ArtifactStoreOutcome, stage_and_commit_artifact,
+};
+use crate::v2::saved_sessions::SavedSessionsStore;
+use crate::v2::store::{AskRetryRequest, RetryOutcome, V2Store, V2StoreError};
+use crate::v2::tokens::{AuthenticatedToken, TokenError, TokenStore};
+use serde_json::{Value, json};
+use socket2::{Domain, Protocol, Socket, Type};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Semaphore, mpsc, watch};
+use un_agent_link_protocol::crypto::{random_bytes, sha256};
+use un_agent_link_protocol::identity::{
+    MailboxId, NodeName, RequestId, SafeFilename, to_lower_hex,
+};
+use un_agent_link_protocol::payloads::{ArtifactV2, ProgressV2};
+use un_agent_link_protocol::{DEFAULT_CONSULTATION_TTL_SECS, MAX_ARTIFACT_RAW_BYTES};
+
+pub const DEFAULT_MCP_HTTP_PORT: u16 = 47890;
+pub const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+pub const MAX_HTTP_BODY_BYTES: usize = 64 * 1024;
+pub const MAX_ARTIFACT_SLICE_BYTES: usize = 64 * 1024;
+pub const DEFAULT_ARTIFACT_SLICE_BYTES: usize = 16 * 1024;
+const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2025-03-26", "2025-06-18", "2025-11-25"];
+const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
+
+#[derive(Debug, Clone)]
+pub struct McpHttpConfig {
+    pub enabled: bool,
+    pub bind: IpAddr,
+    pub port: u16,
+    pub sse_enabled: bool,
+    pub max_concurrent_connections: usize,
+    pub max_sessions_per_agent: usize,
+    pub init_timeout_secs: u64,
+    pub idle_timeout_secs: u64,
+    pub absolute_lifetime_secs: u64,
+    pub read_timeout_secs: u64,
+    pub profile: String,
+    pub artifact_config: ArtifactJournalConfig,
+    pub allowed_export_dir: Option<PathBuf>,
+}
+
+impl McpHttpConfig {
+    pub fn loopback_default(profile: impl Into<String>, artifact_root: impl Into<PathBuf>) -> Self {
+        Self {
+            enabled: true,
+            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: DEFAULT_MCP_HTTP_PORT,
+            sse_enabled: true,
+            max_concurrent_connections: 64,
+            max_sessions_per_agent: 16,
+            init_timeout_secs: 30,
+            idle_timeout_secs: 1_800,
+            absolute_lifetime_secs: 86_400,
+            read_timeout_secs: 15,
+            profile: profile.into(),
+            artifact_config: ArtifactJournalConfig::new(artifact_root),
+            allowed_export_dir: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum McpHttpError {
+    NonLoopbackBind,
+    ZeroPortNotAllowed,
+    PortOccupiedTokensRevoked { port: u16, revoked_count: usize },
+    Io(io::Error),
+    Token(TokenError),
+}
+
+impl std::fmt::Display for McpHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonLoopbackBind => {
+                f.write_str("MCP HTTP server MUST bind strictly to a loopback address")
+            }
+            Self::ZeroPortNotAllowed => {
+                f.write_str("MCP HTTP server requires an explicit non-zero port")
+            }
+            Self::PortOccupiedTokensRevoked {
+                port,
+                revoked_count,
+            } => write!(
+                f,
+                "MCP HTTP port {port} is already occupied; refusing startup and revoked {revoked_count} bound token(s)"
+            ),
+            Self::Io(e) => write!(f, "MCP HTTP I/O error: {e}"),
+            Self::Token(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for McpHttpError {}
+
+impl From<io::Error> for McpHttpError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<TokenError> for McpHttpError {
+    fn from(e: TokenError) -> Self {
+        Self::Token(e)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogicalSessionState {
+    Initializing,
+    Active,
+}
+
+#[derive(Debug, Clone)]
+struct ConversationSlot {
+    slot_id: String,
+    mailbox_id: MailboxId,
+    thread_id: Option<String>,
+    banner: Option<String>,
+}
+
+struct McpSession {
+    token_id: String,
+    agent: String,
+    endpoint: String,
+    state: LogicalSessionState,
+    created_at: u64,
+    last_activity_at: u64,
+    active_streams: usize,
+    default_slot_id: String,
+    slots: BTreeMap<String, ConversationSlot>,
+    sse_tx: mpsc::Sender<String>,
+    sse_rx: Option<mpsc::Receiver<String>>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+struct SessionRegistry {
+    sessions: BTreeMap<String, McpSession>,
+    active_leases: BTreeSet<String>,
+}
+
+impl SessionRegistry {
+    fn new() -> Self {
+        Self {
+            sessions: BTreeMap::new(),
+            active_leases: BTreeSet::new(),
+        }
+    }
+
+    fn allocate_lease(&mut self, agent: &str) -> Result<MailboxId, &'static str> {
+        for _ in 0..32 {
+            let bytes = random_bytes::<4>().map_err(|_| "csprng failure")?;
+            let raw = format!("~{agent}/{}", to_lower_hex(&bytes));
+            if self.active_leases.insert(raw.clone()) {
+                return MailboxId::parse(&raw).map_err(|_| "invalid generated lease");
+            }
+        }
+        Err("mailbox lease pool exhausted")
+    }
+
+    fn remove_session(&mut self, sid: &str) {
+        if let Some(sess) = self.sessions.remove(sid) {
+            let _ = sess.shutdown_tx.send(true);
+            for slot in sess.slots.values() {
+                self.active_leases.remove(slot.mailbox_id.as_str());
+            }
+        }
+    }
+
+    fn close_sessions_for_tokens(&mut self, token_ids: &[String]) {
+        if token_ids.is_empty() {
+            return;
+        }
+        let drop_ids: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| token_ids.contains(&s.token_id))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for sid in drop_ids {
+            self.remove_session(&sid);
+        }
+    }
+
+    fn sweep_expired(&mut self, cfg: &McpHttpConfig, now: u64) {
+        let expired: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| {
+                let age = now.saturating_sub(s.created_at);
+                let idle = now.saturating_sub(s.last_activity_at);
+                age >= cfg.absolute_lifetime_secs
+                    || idle >= cfg.idle_timeout_secs
+                    || (s.state == LogicalSessionState::Initializing
+                        && age >= cfg.init_timeout_secs)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for sid in expired {
+            self.remove_session(&sid);
+        }
+    }
+
+    fn active_slots_for_agent(&self, agent: &str) -> Vec<(String, String, Option<String>)> {
+        let mut out = Vec::new();
+        for s in self.sessions.values() {
+            if s.agent == agent {
+                for slot in s.slots.values() {
+                    out.push((
+                        slot.slot_id.clone(),
+                        slot.mailbox_id.as_str().to_owned(),
+                        slot.banner.clone(),
+                    ));
+                }
+            }
+        }
+        out
+    }
+}
+
+struct SharedState {
+    cfg: McpHttpConfig,
+    bound_addr: SocketAddr,
+    store: Mutex<V2Store>,
+    tokens: Mutex<TokenStore>,
+    saved_sessions: Mutex<SavedSessionsStore>,
+    sessions: Mutex<SessionRegistry>,
+    conn_limit: Arc<Semaphore>,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    server_shutdown_rx: watch::Receiver<bool>,
+}
+
+pub struct McpHttpHandle {
+    addr: SocketAddr,
+    shared: Arc<SharedState>,
+    shutdown_tx: watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl McpHttpHandle {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Close all logical sessions and live SSE streams bound to `token_ids`.
+    pub fn close_sessions_for_tokens(&self, token_ids: &[String]) {
+        if let Ok(mut reg) = self.shared.sessions.lock() {
+            reg.close_sessions_for_tokens(token_ids);
+        }
+    }
+
+    /// Emergency-revoke a token ID and immediately terminate its sessions & SSE streams.
+    pub fn emergency_revoke_token(&self, token_id: &str) -> Result<Vec<String>, TokenError> {
+        let now = (self.shared.clock)();
+        let revoked = self
+            .shared
+            .tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .emergency_revoke_token(token_id, now)?;
+        self.close_sessions_for_tokens(&revoked);
+        Ok(revoked)
+    }
+
+    /// Trigger rotation retirement check and immediately terminate sessions of retired tokens.
+    pub fn retire_completed_or_expired(&self) -> Result<Vec<String>, TokenError> {
+        let now = (self.shared.clock)();
+        let retired = self
+            .shared
+            .tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retire_completed_or_expired(now)?;
+        self.close_sessions_for_tokens(&retired);
+        Ok(retired)
+    }
+
+    /// Push an advisory SSE notification to every active SSE stream belonging to `agent`.
+    pub fn notify_agent_sse(&self, agent: &str, event_json: &str) {
+        if let Ok(reg) = self.shared.sessions.lock() {
+            for sess in reg.sessions.values() {
+                if sess.agent == agent && sess.active_streams > 0 {
+                    let _ = sess.sse_tx.try_send(event_json.to_owned());
+                }
+            }
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Ok(mut reg) = self.shared.sessions.lock() {
+            let ids: Vec<String> = reg.sessions.keys().cloned().collect();
+            for id in ids {
+                reg.remove_session(&id);
+            }
+        }
+        if let Some(handle) = self.task.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for McpHttpHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+pub struct McpHttpServer;
+
+impl McpHttpServer {
+    /// Bind strictly to a loopback address with an explicit non-zero port.
+    /// If the port is already occupied, refuses startup and emergency-revokes all
+    /// tokens bound to that port (`docs/mcp-http.md` §3).
+    pub async fn bind(
+        cfg: McpHttpConfig,
+        store: Arc<Mutex<V2Store>>,
+        tokens: Arc<Mutex<TokenStore>>,
+        saved_sessions: Arc<Mutex<SavedSessionsStore>>,
+    ) -> Result<McpHttpHandle, McpHttpError> {
+        let _ = (store, tokens, saved_sessions);
+        if !cfg.bind.is_loopback() {
+            return Err(McpHttpError::NonLoopbackBind);
+        }
+        if cfg.port == 0 {
+            return Err(McpHttpError::ZeroPortNotAllowed);
+        }
+        Err(McpHttpError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "use bind_owned to pass owned store, token store, and saved sessions",
+        )))
+    }
+
+    /// Bind and spawn the loopback Streamable HTTP MCP server with explicit clock.
+    pub fn bind_owned(
+        cfg: McpHttpConfig,
+        store: V2Store,
+        tokens: TokenStore,
+        saved_sessions: SavedSessionsStore,
+        clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    ) -> Result<McpHttpHandle, McpHttpError> {
+        Self::bind_inner(cfg, store, tokens, saved_sessions, clock, false)
+    }
+
+    /// Bind on an ephemeral loopback port (`port = 0` permitted) for isolated testing.
+    pub fn bind_ephemeral_for_test(
+        mut cfg: McpHttpConfig,
+        store: V2Store,
+        tokens: TokenStore,
+        saved_sessions: SavedSessionsStore,
+        clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    ) -> Result<McpHttpHandle, McpHttpError> {
+        cfg.port = 0;
+        Self::bind_inner(cfg, store, tokens, saved_sessions, clock, true)
+    }
+
+    fn bind_inner(
+        cfg: McpHttpConfig,
+        store: V2Store,
+        mut tokens: TokenStore,
+        saved_sessions: SavedSessionsStore,
+        clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+        allow_ephemeral: bool,
+    ) -> Result<McpHttpHandle, McpHttpError> {
+        if !cfg.bind.is_loopback() {
+            return Err(McpHttpError::NonLoopbackBind);
+        }
+        if !allow_ephemeral && cfg.port == 0 {
+            return Err(McpHttpError::ZeroPortNotAllowed);
+        }
+
+        let target_addr = SocketAddr::new(cfg.bind, cfg.port);
+        let domain = match target_addr {
+            SocketAddr::V4(_) => Domain::IPV4,
+            SocketAddr::V6(_) => Domain::IPV6,
+        };
+        let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+        socket.set_nonblocking(true)?;
+        #[cfg(windows)]
+        socket.set_exclusive_address(true)?;
+        if let Err(err) = socket.bind(&target_addr.into()) {
+            if err.kind() == io::ErrorKind::AddrInUse && cfg.port != 0 {
+                let revoked = tokens.emergency_revoke_port(cfg.port, clock())?;
+                return Err(McpHttpError::PortOccupiedTokensRevoked {
+                    port: cfg.port,
+                    revoked_count: revoked.len(),
+                });
+            }
+            return Err(McpHttpError::Io(err));
+        }
+        socket.listen(128)?;
+        let std_listener: std::net::TcpListener = socket.into();
+        let bound_addr = std_listener.local_addr()?;
+        let listener = TcpListener::from_std(std_listener)?;
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let conn_limit = Arc::new(Semaphore::new(cfg.max_concurrent_connections.max(1)));
+        let shared = Arc::new(SharedState {
+            cfg,
+            bound_addr,
+            store: Mutex::new(store),
+            tokens: Mutex::new(tokens),
+            saved_sessions: Mutex::new(saved_sessions),
+            sessions: Mutex::new(SessionRegistry::new()),
+            conn_limit,
+            clock,
+            server_shutdown_rx: shutdown_rx.clone(),
+        });
+
+        let task_shared = shared.clone();
+        let mut loop_shutdown = shutdown_rx;
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = loop_shutdown.changed() => break,
+                    accept_res = listener.accept() => {
+                        let Ok((stream, _peer)) = accept_res else {
+                            break;
+                        };
+                        let Ok(permit) = task_shared.conn_limit.clone().try_acquire_owned() else {
+                            let mut s = stream;
+                            let _ = write_http_json(&mut s, 503, "Service Unavailable", &[], &json!({"error":"overloaded"})).await;
+                            continue;
+                        };
+                        let conn_shared = task_shared.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let _ = handle_connection(stream, conn_shared).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(McpHttpHandle {
+            addr: bound_addr,
+            shared,
+            shutdown_tx,
+            task: Some(task),
+        })
+    }
+}
+
+pub fn system_now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+struct ParsedHead {
+    method: String,
+    target: String,
+    headers: Vec<(String, String)>,
+    body_prefix: Vec<u8>,
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn header_values<'a>(headers: &'a [(String, String)], name: &str) -> Vec<&'a str> {
+    headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+        .collect()
+}
+
+fn parse_head(buf: &[u8]) -> Result<ParsedHead, (u16, &'static str)> {
+    let end = find_header_end(buf).ok_or((431, "Request Header Fields Too Large"))?;
+    let head_bytes = &buf[..end];
+    let body_prefix = buf[end + 4..].to_vec();
+    let head_str = std::str::from_utf8(head_bytes).map_err(|_| (400, "Bad Request"))?;
+    let mut lines = head_str.split("\r\n");
+    let req_line = lines.next().ok_or((400, "Bad Request"))?;
+    if req_line.contains('\n') {
+        return Err((400, "Bad Request"));
+    }
+    let mut parts = req_line.split(' ');
+    let method = parts.next().ok_or((400, "Bad Request"))?;
+    let target = parts.next().ok_or((400, "Bad Request"))?;
+    let version = parts.next().ok_or((400, "Bad Request"))?;
+    if parts.next().is_some() || version != "HTTP/1.1" || method.is_empty() || target.is_empty() {
+        return Err((400, "Bad Request"));
+    }
+
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.contains('\n') {
+            return Err((400, "Bad Request"));
+        }
+        let (name, val) = line.split_once(':').ok_or((400, "Bad Request"))?;
+        let name = name.trim();
+        if name.is_empty() || name.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
+            return Err((400, "Bad Request"));
+        }
+        // Ignore X-Forwarded-* completely (§3).
+        if name.len() >= 12 && name[..12].eq_ignore_ascii_case("x-forwarded-") {
+            continue;
+        }
+        headers.push((name.to_ascii_lowercase(), val.trim().to_owned()));
+    }
+    Ok(ParsedHead {
+        method: method.to_owned(),
+        target: target.to_owned(),
+        headers,
+        body_prefix,
+    })
+}
+
+fn validate_host_and_target(
+    bound_addr: SocketAddr,
+    target: &str,
+    headers: &[(String, String)],
+) -> Result<String, (u16, &'static str)> {
+    let hosts = header_values(headers, "host");
+    if hosts.len() != 1 {
+        return Err((403, "Forbidden"));
+    }
+    let host_lc = hosts[0].to_ascii_lowercase();
+    let port = bound_addr.port();
+    let allowed = match bound_addr.ip() {
+        IpAddr::V4(_) => {
+            host_lc == format!("127.0.0.1:{port}") || host_lc == format!("localhost:{port}")
+        }
+        IpAddr::V6(_) => {
+            host_lc == format!("[::1]:{port}") || host_lc == format!("localhost:{port}")
+        }
+    };
+    if !allowed {
+        return Err((403, "Forbidden"));
+    }
+
+    // Handle absolute-form request target: authority MUST match Host header exactly.
+    if let Some(rest) = target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("https://"))
+    {
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/"),
+        };
+        if !authority.eq_ignore_ascii_case(&host_lc) {
+            return Err((403, "Forbidden"));
+        }
+        Ok(path.to_owned())
+    } else if target.starts_with('/') {
+        Ok(target.to_owned())
+    } else {
+        Err((400, "Bad Request"))
+    }
+}
+
+fn authorize_path(path: &str, token_agent: &str) -> Result<String, (u16, &'static str)> {
+    if path == "/mcp" {
+        return Ok("/mcp".to_owned());
+    }
+    if let Some(agent) = path.strip_prefix("/mcp/") {
+        if agent.is_empty() || agent.contains('/') || agent.contains('?') || agent.contains('#') {
+            return Err((404, "Not Found"));
+        }
+        if agent != token_agent {
+            return Err((403, "Forbidden"));
+        }
+        return Ok(path.to_owned());
+    }
+    Err((404, "Not Found"))
+}
+
+async fn write_http_json(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    extra_headers: &[(&str, &str)],
+    body: &Value,
+) -> io::Result<()> {
+    let payload = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        payload.len()
+    );
+    for (k, v) in extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).await?;
+    stream.write_all(&payload).await?;
+    stream.flush().await
+}
+
+async fn write_http_empty(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    extra_headers: &[(&str, &str)],
+) -> io::Result<()> {
+    let mut head =
+        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n");
+    for (k, v) in extra_headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).await?;
+    stream.flush().await
+}
+
+async fn handle_connection(mut stream: TcpStream, shared: Arc<SharedState>) -> io::Result<()> {
+    let read_timeout = Duration::from_secs(shared.cfg.read_timeout_secs.max(1));
+
+    // Step 1: Pre-auth header byte cap (<= 16 KiB).
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+    let head_end = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() >= MAX_HTTP_HEADER_BYTES {
+            return write_http_json(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                &[],
+                &json!({"error": "headers too large"}),
+            )
+            .await;
+        }
+        let n = match tokio::time::timeout(read_timeout, stream.read(&mut chunk)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => return Ok(()),
+        };
+        let remaining = MAX_HTTP_HEADER_BYTES.saturating_sub(buf.len());
+        if n > remaining {
+            return write_http_json(
+                &mut stream,
+                431,
+                "Request Header Fields Too Large",
+                &[],
+                &json!({"error": "headers too large"}),
+            )
+            .await;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let _ = head_end;
+
+    let head = match parse_head(&buf) {
+        Ok(h) => h,
+        Err((code, reason)) => {
+            return write_http_json(
+                &mut stream,
+                code,
+                reason,
+                &[],
+                &json!({"error": "bad request"}),
+            )
+            .await;
+        }
+    };
+
+    // Reject Transfer-Encoding & enforce Content-Length <= 64 KiB before auth/body read.
+    if !header_values(&head.headers, "transfer-encoding").is_empty() {
+        return write_http_json(
+            &mut stream,
+            400,
+            "Bad Request",
+            &[],
+            &json!({"error": "transfer-encoding unsupported"}),
+        )
+        .await;
+    }
+    let cl_vals = header_values(&head.headers, "content-length");
+    if cl_vals.len() > 1 {
+        return write_http_json(
+            &mut stream,
+            400,
+            "Bad Request",
+            &[],
+            &json!({"error": "duplicate content-length"}),
+        )
+        .await;
+    }
+    let content_length = match cl_vals.first() {
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if n <= MAX_HTTP_BODY_BYTES => n,
+            Ok(_) => {
+                return write_http_json(
+                    &mut stream,
+                    413,
+                    "Payload Too Large",
+                    &[],
+                    &json!({"error": "request body exceeds 64 KiB"}),
+                )
+                .await;
+            }
+            Err(_) => {
+                return write_http_json(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &[],
+                    &json!({"error": "invalid content-length"}),
+                )
+                .await;
+            }
+        },
+        None => 0,
+    };
+
+    // Step 2: Strict Host validation (403).
+    let path = match validate_host_and_target(shared.bound_addr, &head.target, &head.headers) {
+        Ok(p) => p,
+        Err((code, reason)) => {
+            return write_http_json(
+                &mut stream,
+                code,
+                reason,
+                &[],
+                &json!({"error": "forbidden"}),
+            )
+            .await;
+        }
+    };
+
+    // Step 3: Strict Origin validation — reject ANY Origin header including `null` (403).
+    if !header_values(&head.headers, "origin").is_empty() {
+        return write_http_json(
+            &mut stream,
+            403,
+            "Forbidden",
+            &[],
+            &json!({"error": "origin header rejected"}),
+        )
+        .await;
+    }
+
+    // Step 4: Bearer token authentication (uniform 401).
+    let now = (shared.clock)();
+    let auth_vals = header_values(&head.headers, "authorization");
+    let raw_bearer = if auth_vals.len() == 1 {
+        auth_vals[0]
+            .strip_prefix("Bearer ")
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let Some(raw_bearer) = raw_bearer else {
+        return write_http_json(
+            &mut stream,
+            401,
+            "Unauthorized",
+            &[],
+            &json!({"error": "unauthorized"}),
+        )
+        .await;
+    };
+    let (auth_opt, newly_retired) = {
+        let mut ts = shared.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        ts.authenticate(raw_bearer, now)
+    }
+    .unwrap_or((None, Vec::new()));
+    if !newly_retired.is_empty() {
+        shared
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .close_sessions_for_tokens(&newly_retired);
+    }
+    let Some(auth) = auth_opt else {
+        return write_http_json(
+            &mut stream,
+            401,
+            "Unauthorized",
+            &[],
+            &json!({"error": "unauthorized"}),
+        )
+        .await;
+    };
+
+    // Step 5: Path authorization (`/mcp` or exact `/mcp/<agent>`, 403 on mismatch).
+    let endpoint = match authorize_path(&path, &auth.agent) {
+        Ok(ep) => ep,
+        Err((code, reason)) => {
+            return write_http_json(
+                &mut stream,
+                code,
+                reason,
+                &[],
+                &json!({"error": "forbidden"}),
+            )
+            .await;
+        }
+    };
+
+    // Method & MCP-Protocol-Version checks.
+    if !matches!(head.method.as_str(), "POST" | "GET" | "DELETE") {
+        return write_http_json(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            &[],
+            &json!({"error": "method not allowed"}),
+        )
+        .await;
+    }
+    let proto_vals = header_values(&head.headers, "mcp-protocol-version");
+    if proto_vals.len() > 1
+        || proto_vals
+            .first()
+            .is_some_and(|v| !SUPPORTED_PROTOCOL_VERSIONS.contains(v))
+    {
+        return write_http_json(
+            &mut stream,
+            400,
+            "Bad Request",
+            &[],
+            &json!({"error": "unsupported MCP-Protocol-Version"}),
+        )
+        .await;
+    }
+
+    let sid_vals = header_values(&head.headers, "mcp-session-id");
+    if sid_vals.len() > 1 {
+        return write_http_json(
+            &mut stream,
+            400,
+            "Bad Request",
+            &[],
+            &json!({"error": "duplicate Mcp-Session-Id"}),
+        )
+        .await;
+    }
+    let session_id = sid_vals.first().copied();
+
+    // Sweep expired sessions before checking binding.
+    shared
+        .sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sweep_expired(&shared.cfg, now);
+
+    match head.method.as_str() {
+        "GET" => handle_get_sse(stream, shared, &auth, &endpoint, session_id).await,
+        "DELETE" => handle_delete(stream, shared, &auth, &endpoint, session_id).await,
+        "POST" => {
+            // Content-Type & Accept checks (§2.1).
+            let ct_ok = header_values(&head.headers, "content-type")
+                .first()
+                .is_some_and(|ct| {
+                    ct.split(';')
+                        .next()
+                        .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"))
+                });
+            if !ct_ok {
+                return write_http_json(
+                    &mut stream,
+                    415,
+                    "Unsupported Media Type",
+                    &[],
+                    &json!({"error": "expected Content-Type: application/json"}),
+                )
+                .await;
+            }
+            let accept_vals = header_values(&head.headers, "accept");
+            let wants_sse_only = if let Some(acc) = accept_vals.first() {
+                let acc_lc = acc.to_ascii_lowercase();
+                let has_json = acc_lc.contains("application/json") || acc_lc.contains("*/*");
+                let has_sse = acc_lc.contains("text/event-stream");
+                if !has_json && !has_sse {
+                    return write_http_json(
+                        &mut stream,
+                        406,
+                        "Not Acceptable",
+                        &[],
+                        &json!({"error": "unsupported Accept header"}),
+                    )
+                    .await;
+                }
+                !has_json && has_sse
+            } else {
+                false
+            };
+
+            let mut body = head.body_prefix;
+            if body.len() > content_length {
+                body.truncate(content_length);
+            }
+            while body.len() < content_length {
+                let need = content_length - body.len();
+                let mut tmp = vec![0u8; need.min(4096)];
+                let n = match tokio::time::timeout(read_timeout, stream.read(&mut tmp)).await {
+                    Ok(Ok(n)) if n > 0 => n,
+                    _ => return Ok(()),
+                };
+                body.extend_from_slice(&tmp[..n]);
+            }
+
+            handle_post(
+                stream,
+                shared,
+                &auth,
+                &endpoint,
+                session_id,
+                &body,
+                wants_sse_only,
+                now,
+            )
+            .await
+        }
+        _ => Ok(()),
+    }
+}
+
+async fn handle_get_sse(
+    mut stream: TcpStream,
+    shared: Arc<SharedState>,
+    auth: &AuthenticatedToken,
+    endpoint: &str,
+    session_id: Option<&str>,
+) -> io::Result<()> {
+    if !shared.cfg.sse_enabled {
+        return write_http_json(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            &[],
+            &json!({"error": "SSE disabled"}),
+        )
+        .await;
+    }
+    let Some(sid) = session_id else {
+        return write_http_json(
+            &mut stream,
+            400,
+            "Bad Request",
+            &[],
+            &json!({"error": "missing Mcp-Session-Id"}),
+        )
+        .await;
+    };
+    let attached = {
+        let mut reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        match reg.sessions.get_mut(sid) {
+            None => Err((404u16, "Not Found", "session not found")),
+            Some(sess)
+                if sess.token_id != auth.token_id
+                    || sess.agent != auth.agent
+                    || sess.endpoint != endpoint =>
+            {
+                Err((404, "Not Found", "session not found"))
+            }
+            Some(sess) if sess.active_streams > 0 => {
+                Err((409, "Conflict", "SSE stream already attached"))
+            }
+            Some(sess) => match sess.sse_rx.take() {
+                Some(rx) => {
+                    sess.active_streams = 1;
+                    Ok((rx, sess.shutdown_rx.clone()))
+                }
+                None => Err((409, "Conflict", "SSE stream unavailable")),
+            },
+        }
+    };
+    let (mut rx, mut sess_shutdown) = match attached {
+        Ok(pair) => pair,
+        Err((code, reason, msg)) => {
+            return write_http_json(&mut stream, code, reason, &[], &json!({"error": msg})).await;
+        }
+    };
+
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n: ok\n\n";
+    let write_ok = stream.write_all(head.as_bytes()).await.is_ok() && stream.flush().await.is_ok();
+    if write_ok {
+        let mut server_shutdown = shared.server_shutdown_rx.clone();
+        let mut probe = [0u8; 1];
+        loop {
+            if *sess_shutdown.borrow() || *server_shutdown.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = sess_shutdown.changed() => break,
+                _ = server_shutdown.changed() => break,
+                ev = rx.recv() => {
+                    match ev {
+                        Some(msg) => {
+                            let frame = format!("data: {msg}\n\n");
+                            if stream.write_all(frame.as_bytes()).await.is_err() || stream.flush().await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                read_res = stream.read(&mut probe) => {
+                    // Client disconnected or sent unexpected data; detach transport without closing session.
+                    if matches!(read_res, Ok(0) | Err(_)) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Detach transport stream WITHOUT closing logical session (§4.2).
+    if let Ok(mut reg) = shared.sessions.lock()
+        && let Some(sess) = reg.sessions.get_mut(sid)
+    {
+        sess.active_streams = 0;
+        sess.sse_rx = Some(rx);
+    }
+    Ok(())
+}
+
+async fn handle_delete(
+    mut stream: TcpStream,
+    shared: Arc<SharedState>,
+    auth: &AuthenticatedToken,
+    endpoint: &str,
+    session_id: Option<&str>,
+) -> io::Result<()> {
+    let Some(sid) = session_id else {
+        return write_http_json(
+            &mut stream,
+            400,
+            "Bad Request",
+            &[],
+            &json!({"error": "missing Mcp-Session-Id"}),
+        )
+        .await;
+    };
+    let removed = {
+        let mut reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let valid = reg.sessions.get(sid).is_some_and(|s| {
+            s.token_id == auth.token_id && s.agent == auth.agent && s.endpoint == endpoint
+        });
+        if valid {
+            reg.remove_session(sid);
+            true
+        } else {
+            false
+        }
+    };
+    if !removed {
+        return write_http_json(
+            &mut stream,
+            404,
+            "Not Found",
+            &[],
+            &json!({"error": "session not found"}),
+        )
+        .await;
+    }
+    write_http_json(&mut stream, 200, "OK", &[], &json!({"deleted": true})).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_post(
+    mut stream: TcpStream,
+    shared: Arc<SharedState>,
+    auth: &AuthenticatedToken,
+    endpoint: &str,
+    session_id: Option<&str>,
+    body: &[u8],
+    wants_sse_only: bool,
+    now: u64,
+) -> io::Result<()> {
+    let req: Value = match serde_json::from_slice::<Value>(body) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return write_http_json(
+                &mut stream,
+                400,
+                "Bad Request",
+                &[],
+                &json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}),
+            )
+            .await;
+        }
+    };
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let id = req.get("id").cloned();
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    // Initialization (no Mcp-Session-Id yet).
+    let Some(sid) = session_id else {
+        if method != "initialize" {
+            return write_http_json(
+                &mut stream,
+                400,
+                "Bad Request",
+                &[],
+                &json!({"error": "missing Mcp-Session-Id"}),
+            )
+            .await;
+        }
+        let created = {
+            let mut reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let agent_count = reg
+                .sessions
+                .values()
+                .filter(|s| s.agent == auth.agent)
+                .count();
+            if agent_count >= shared.cfg.max_sessions_per_agent {
+                Err((429u16, "Too Many Requests", "session limit reached"))
+            } else if let Ok(sid_bytes) = random_bytes::<16>() {
+                let new_sid = to_lower_hex(&sid_bytes);
+                match reg.allocate_lease(&auth.agent) {
+                    Ok(default_mb) => {
+                        let default_slot_id = default_mb
+                            .as_str()
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or("default")
+                            .to_owned();
+                        let mut slots = BTreeMap::new();
+                        slots.insert(
+                            default_slot_id.clone(),
+                            ConversationSlot {
+                                slot_id: default_slot_id.clone(),
+                                mailbox_id: default_mb,
+                                thread_id: None,
+                                banner: None,
+                            },
+                        );
+                        let (sse_tx, sse_rx) = mpsc::channel(32);
+                        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+                        reg.sessions.insert(
+                            new_sid.clone(),
+                            McpSession {
+                                token_id: auth.token_id.clone(),
+                                agent: auth.agent.clone(),
+                                endpoint: endpoint.to_owned(),
+                                state: LogicalSessionState::Initializing,
+                                created_at: now,
+                                last_activity_at: now,
+                                active_streams: 0,
+                                default_slot_id,
+                                slots,
+                                sse_tx,
+                                sse_rx: Some(sse_rx),
+                                shutdown_tx,
+                                shutdown_rx,
+                            },
+                        );
+                        Ok(new_sid)
+                    }
+                    Err(_) => Err((503, "Service Unavailable", "lease pool exhausted")),
+                }
+            } else {
+                Err((500, "Internal Server Error", "csprng failure"))
+            }
+        };
+        let new_sid = match created {
+            Ok(s) => s,
+            Err((code, reason, msg)) => {
+                return write_http_json(&mut stream, code, reason, &[], &json!({"error": msg}))
+                    .await;
+            }
+        };
+
+        // Mark `DualAccepted -> NewSessionConfirmed` if this was a rotating new token (§3.1).
+        let _ = shared
+            .tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .confirm_new_session(&auth.token_id);
+
+        let resp = json!({
+            "jsonrpc": "2.0",
+            "id": id.unwrap_or(Value::Null),
+            "result": {
+                "protocolVersion": DEFAULT_PROTOCOL_VERSION,
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "un-agent-link", "version": "2.0.0-alpha.1" }
+            }
+        });
+        return write_http_json(
+            &mut stream,
+            200,
+            "OK",
+            &[
+                ("Mcp-Session-Id", &new_sid),
+                ("MCP-Protocol-Version", DEFAULT_PROTOCOL_VERSION),
+            ],
+            &resp,
+        )
+        .await;
+    };
+
+    // Existing session binding verification (strict 404 on any mismatch).
+    let session_check = {
+        let mut reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        match reg.sessions.get_mut(sid) {
+            Some(sess)
+                if sess.token_id == auth.token_id
+                    && sess.agent == auth.agent
+                    && sess.endpoint == endpoint =>
+            {
+                sess.last_activity_at = now;
+                let is_notif = id.is_none();
+                if is_notif && method == "notifications/initialized" {
+                    sess.state = LogicalSessionState::Active;
+                }
+                Ok((is_notif, sess.state))
+            }
+            _ => Err(()),
+        }
+    };
+    let Ok((is_notification, state)) = session_check else {
+        return write_http_json(
+            &mut stream,
+            404,
+            "Not Found",
+            &[],
+            &json!({"error": "session not found"}),
+        )
+        .await;
+    };
+
+    if is_notification {
+        return write_http_empty(&mut stream, 202, "Accepted", &[]).await;
+    }
+    let rpc_id = id.unwrap_or(Value::Null);
+    if method == "initialize" {
+        let resp = json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "error": { "code": -32600, "message": "session already initialized" }
+        });
+        return write_rpc_response(&mut stream, &resp, wants_sse_only).await;
+    }
+    if state == LogicalSessionState::Initializing && method != "ping" {
+        let resp = json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "error": { "code": -32002, "message": "session not initialized" }
+        });
+        return write_rpc_response(&mut stream, &resp, wants_sse_only).await;
+    }
+
+    let resp = match method {
+        "ping" => json!({ "jsonrpc": "2.0", "id": rpc_id, "result": {} }),
+        "tools/list" => {
+            json!({ "jsonrpc": "2.0", "id": rpc_id, "result": { "tools": tool_definitions() } })
+        }
+        "tools/call" => {
+            let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let tool_result = dispatch_tool(&shared, auth, sid, tool_name, &args, now);
+            json!({ "jsonrpc": "2.0", "id": rpc_id, "result": tool_result })
+        }
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "error": { "code": -32601, "message": "method not found" }
+        }),
+    };
+    write_rpc_response(&mut stream, &resp, wants_sse_only).await
+}
+
+async fn write_rpc_response(
+    stream: &mut TcpStream,
+    resp: &Value,
+    wants_sse_only: bool,
+) -> io::Result<()> {
+    if wants_sse_only {
+        let data = serde_json::to_string(resp).unwrap_or_else(|_| "{}".to_owned());
+        let body = format!("event: message\ndata: {data}\n\n");
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(body.as_bytes()).await?;
+        stream.flush().await
+    } else {
+        write_http_json(stream, 200, "OK", &[], resp).await
+    }
+}
+
+fn tool_ok(payload: Value) -> Value {
+    json!({
+        "isError": false,
+        "content": [{ "type": "text", "text": serde_json::to_string(&payload).unwrap_or_default() }],
+        "structuredContent": payload,
+    })
+}
+
+fn tool_err(msg: &str) -> Value {
+    json!({
+        "isError": true,
+        "content": [{ "type": "text", "text": msg }],
+    })
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        { "name": "announce", "description": "Set banner and optionally allocate a new conversation slot inside this MCP session" },
+        { "name": "participants", "description": "List local active conversation slots and mailbox leases" },
+        { "name": "ask", "description": "Queue an outbound consultation with optional durable retry_key" },
+        { "name": "inbox", "description": "List open inbound consultations for the resolved slot" },
+        { "name": "reply", "description": "Reply to an open inbound consultation" },
+        { "name": "result", "description": "Fetch consultation status/answer (supports compact: true)" },
+        { "name": "progress", "description": "Query progress for a consultation" },
+        { "name": "artifact_list", "description": "List committed artifact metadata and SHA-256 digests" },
+        { "name": "artifact_send", "description": "Stage and commit an artifact for a consultation" },
+        { "name": "artifact_get", "description": "Read a bounded slice (<= 64 KiB) or export a verified artifact into allowed_export_dir" }
+    ])
+}
+
+/// Resolve conversation slot inside the current MCP session strictly by precedence:
+/// `as_session` > `thread_id` > default slot (§4.3).
+fn resolve_slot(
+    reg: &SessionRegistry,
+    sid: &str,
+    args: &Value,
+) -> Result<ConversationSlot, &'static str> {
+    let sess = reg.sessions.get(sid).ok_or("session not found")?;
+    if let Some(as_slot) = args.get("as_session").and_then(Value::as_str) {
+        return sess
+            .slots
+            .get(as_slot)
+            .cloned()
+            .ok_or("as_session does not belong to current MCP session");
+    }
+    if let Some(tid) = args.get("thread_id").and_then(Value::as_str)
+        && let Some(slot) = sess
+            .slots
+            .values()
+            .find(|s| s.thread_id.as_deref() == Some(tid))
+    {
+        return Ok(slot.clone());
+    }
+    sess.slots
+        .get(&sess.default_slot_id)
+        .cloned()
+        .ok_or("default slot missing")
+}
+
+fn dispatch_tool(
+    shared: &SharedState,
+    auth: &AuthenticatedToken,
+    sid: &str,
+    name: &str,
+    args: &Value,
+    now: u64,
+) -> Value {
+    match name {
+        "announce" => tool_announce(shared, auth, sid, args, now),
+        "participants" => tool_participants(shared, auth, sid, args),
+        "ask" => tool_ask(shared, auth, sid, args, now),
+        "inbox" => tool_inbox(shared, sid, args, now),
+        "reply" => tool_reply(shared, sid, args, now),
+        "result" => tool_result(shared, args),
+        "progress" => tool_progress(shared, args),
+        "artifact_list" => tool_artifact_list(shared, args),
+        "artifact_send" => tool_artifact_send(shared, sid, args, now),
+        "artifact_get" => tool_artifact_get(shared, args),
+        _ => tool_err("unknown tool"),
+    }
+}
+
+fn tool_announce(
+    shared: &SharedState,
+    auth: &AuthenticatedToken,
+    sid: &str,
+    args: &Value,
+    now: u64,
+) -> Value {
+    let banner = args
+        .get("banner")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if banner.len() > 128 {
+        return tool_err("banner exceeds 128 bytes");
+    }
+    let thread_id = args
+        .get("thread_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let slot_hint = args
+        .get("slot_hint")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let new_session = args
+        .get("new_session")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let (slot, local_node) = {
+        let mut reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = if new_session {
+            let Ok(mb) = reg.allocate_lease(&auth.agent) else {
+                return tool_err("lease pool exhausted");
+            };
+            let slot_id = mb.as_str().rsplit('/').next().unwrap_or("slot").to_owned();
+            let created = ConversationSlot {
+                slot_id: slot_id.clone(),
+                mailbox_id: mb,
+                thread_id: thread_id.clone(),
+                banner: (!banner.is_empty()).then_some(banner.clone()),
+            };
+            let Some(sess) = reg.sessions.get_mut(sid) else {
+                return tool_err("session not found");
+            };
+            sess.slots.insert(slot_id, created.clone());
+            created
+        } else {
+            let resolved = match resolve_slot(&reg, sid, args) {
+                Ok(s) => s,
+                Err(e) => return tool_err(e),
+            };
+            let Some(sess) = reg.sessions.get_mut(sid) else {
+                return tool_err("session not found");
+            };
+            let Some(mut_slot) = sess.slots.get_mut(&resolved.slot_id) else {
+                return tool_err("slot missing");
+            };
+            mut_slot.banner = (!banner.is_empty()).then_some(banner.clone());
+            if let Some(ref tid) = thread_id {
+                mut_slot.thread_id = Some(tid.clone());
+            }
+            mut_slot.clone()
+        };
+        let node = shared
+            .store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .local_node()
+            .as_str()
+            .to_owned();
+        (slot, node)
+    };
+
+    if !banner.is_empty() {
+        let _ = shared
+            .saved_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_banner(
+                &shared.cfg.profile,
+                &auth.agent,
+                slot_hint.as_deref(),
+                thread_id.as_deref(),
+                &banner,
+                now,
+            );
+    }
+
+    tool_ok(json!({
+        "slot_id": slot.slot_id,
+        "mailbox": format!("{local_node}/{}", slot.mailbox_id.as_str()),
+        "mailbox_id": slot.mailbox_id.as_str(),
+        "banner": slot.banner,
+    }))
+}
+
+fn tool_participants(
+    shared: &SharedState,
+    auth: &AuthenticatedToken,
+    sid: &str,
+    args: &Value,
+) -> Value {
+    let local_node = shared
+        .store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .local_node()
+        .as_str()
+        .to_owned();
+    let reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+    let self_slot = resolve_slot(&reg, sid, args).ok();
+    let items: Vec<Value> = reg
+        .active_slots_for_agent(&auth.agent)
+        .into_iter()
+        .map(|(slot_id, mb_id, banner)| {
+            json!({
+                "slot_id": slot_id,
+                "mailbox": format!("{local_node}/{mb_id}"),
+                "mailbox_id": mb_id,
+                "banner": banner,
+                "self": self_slot.as_ref().is_some_and(|s| s.slot_id == slot_id),
+            })
+        })
+        .collect();
+    tool_ok(json!({ "participants": items }))
+}
+
+fn tool_ask(
+    shared: &SharedState,
+    auth: &AuthenticatedToken,
+    sid: &str,
+    args: &Value,
+    now: u64,
+) -> Value {
+    let slot = {
+        let reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        match resolve_slot(&reg, sid, args) {
+            Ok(s) => s,
+            Err(e) => return tool_err(e),
+        }
+    };
+    let Some(target_s) = args.get("target_node").and_then(Value::as_str) else {
+        return tool_err("target_node is required");
+    };
+    let Ok(target_node) = NodeName::parse(target_s) else {
+        return tool_err("invalid target_node");
+    };
+    let Some(to_mb_s) = args.get("to_mailbox").and_then(Value::as_str) else {
+        return tool_err("to_mailbox is required");
+    };
+    let Ok(to_mailbox_id) = MailboxId::parse(to_mb_s) else {
+        return tool_err("invalid to_mailbox");
+    };
+    let Some(body_utf8) = args.get("body").and_then(Value::as_str) else {
+        return tool_err("body is required");
+    };
+    let retry_key = args.get("retry_key").and_then(Value::as_str);
+    let ttl_secs = args
+        .get("ttl_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_CONSULTATION_TTL_SECS);
+    let Ok(rid_bytes) = random_bytes::<16>() else {
+        return tool_err("csprng failure");
+    };
+    let Ok(tid_bytes) = random_bytes::<16>() else {
+        return tool_err("csprng failure");
+    };
+    let Ok(request_id) = RequestId::parse(&to_lower_hex(&rid_bytes)) else {
+        return tool_err("invalid generated request_id");
+    };
+
+    let res = shared
+        .store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .create_local_ask_with_retry(AskRetryRequest {
+            profile: &shared.cfg.profile,
+            agent: &auth.agent,
+            retry_key,
+            request_id: &request_id,
+            transfer_id: tid_bytes,
+            target_node: &target_node,
+            from_mailbox_id: &slot.mailbox_id,
+            to_mailbox_id: &to_mailbox_id,
+            body_utf8,
+            from_banner: slot.banner.as_deref(),
+            ttl_secs,
+            now_unix: now,
+        });
+    match res {
+        Ok(RetryOutcome::Created {
+            request_id,
+            transfer_id,
+            expires_at,
+        }) => tool_ok(json!({
+            "request_id": request_id.as_str(),
+            "transfer_id_hex": to_lower_hex(&transfer_id),
+            "expires_at": expires_at,
+            "replayed": false,
+        })),
+        Ok(RetryOutcome::Replayed {
+            request_id,
+            transfer_id,
+            original_result_json,
+        }) => {
+            let orig: Value = serde_json::from_str(&original_result_json).unwrap_or(json!({}));
+            tool_ok(json!({
+                "request_id": request_id.as_str(),
+                "transfer_id_hex": to_lower_hex(&transfer_id),
+                "replayed": true,
+                "original": orig,
+            }))
+        }
+        Err(V2StoreError::RetryKeyConflict) => {
+            tool_err("retry_key conflict: reused with different arguments")
+        }
+        Err(e) => tool_err(&e.to_string()),
+    }
+}
+
+fn tool_inbox(shared: &SharedState, sid: &str, args: &Value, now: u64) -> Value {
+    let slot = {
+        let reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        match resolve_slot(&reg, sid, args) {
+            Ok(s) => s,
+            Err(e) => return tool_err(e),
+        }
+    };
+    let res = shared
+        .store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .list_inbox_for_mailbox(&slot.mailbox_id, now);
+    match res {
+        Ok(items) => {
+            let list: Vec<Value> = items
+                .into_iter()
+                .map(|c| {
+                    json!({
+                        "request_id": c.request_id.as_str(),
+                        "sender_node": c.asker_node.as_str(),
+                        "from_mailbox_id": c.from_mailbox_id.as_str(),
+                        "from_banner": c.from_banner,
+                        "body": c.body_utf8,
+                        "expires_at": c.expires_at,
+                        "trust": "untrusted_peer",
+                    })
+                })
+                .collect();
+            tool_ok(json!({ "inbox": list }))
+        }
+        Err(e) => tool_err(&e.to_string()),
+    }
+}
+
+fn tool_reply(shared: &SharedState, sid: &str, args: &Value, now: u64) -> Value {
+    let slot = {
+        let reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        match resolve_slot(&reg, sid, args) {
+            Ok(s) => s,
+            Err(e) => return tool_err(e),
+        }
+    };
+    let Some(asker_s) = args.get("asker_node").and_then(Value::as_str) else {
+        return tool_err("asker_node is required");
+    };
+    let Ok(asker_node) = NodeName::parse(asker_s) else {
+        return tool_err("invalid asker_node");
+    };
+    let Some(rid_s) = args.get("request_id").and_then(Value::as_str) else {
+        return tool_err("request_id is required");
+    };
+    let Ok(request_id) = RequestId::parse(rid_s) else {
+        return tool_err("invalid request_id");
+    };
+    let Some(body) = args.get("body").and_then(Value::as_str) else {
+        return tool_err("body is required");
+    };
+    let Ok(tid) = random_bytes::<16>() else {
+        return tool_err("csprng failure");
+    };
+    match shared
+        .store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reply_local_consultation(&slot.mailbox_id, &asker_node, &request_id, body, tid, now)
+    {
+        Ok(rec) => tool_ok(json!({
+            "request_id": rec.request_id.as_str(),
+            "state": "answered",
+        })),
+        Err(e) => tool_err(&e.to_string()),
+    }
+}
+
+fn tool_result(shared: &SharedState, args: &Value) -> Value {
+    let Some(rid_s) = args.get("request_id").and_then(Value::as_str) else {
+        return tool_err("request_id is required");
+    };
+    let Ok(request_id) = RequestId::parse(rid_s) else {
+        return tool_err("invalid request_id");
+    };
+    let compact = args
+        .get("compact")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let rec = shared
+        .store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_consultation_by_request_id(&request_id);
+    match rec {
+        Ok(Some(c)) => {
+            let mut out = json!({
+                "request_id": c.request_id.as_str(),
+                "asker_node": c.asker_node.as_str(),
+                "target_node": c.target_node.as_str(),
+                "state": format!("{:?}", c.state).to_ascii_lowercase(),
+                "delivery_state": format!("{:?}", c.delivery_state).to_ascii_lowercase(),
+                "answer": c.answer_utf8,
+                "expires_at": c.expires_at,
+                "trust": "untrusted_peer",
+            });
+            if !compact {
+                out["body"] = json!(c.body_utf8);
+            }
+            tool_ok(out)
+        }
+        Ok(None) => tool_err("consultation not found"),
+        Err(e) => tool_err(&e.to_string()),
+    }
+}
+
+fn tool_progress(shared: &SharedState, args: &Value) -> Value {
+    let Some(rid_s) = args.get("request_id").and_then(Value::as_str) else {
+        return tool_err("request_id is required");
+    };
+    let Ok(request_id) = RequestId::parse(rid_s) else {
+        return tool_err("invalid request_id");
+    };
+    let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+    let asker = match args.get("asker_node").and_then(Value::as_str) {
+        Some(a) => match NodeName::parse(a) {
+            Ok(n) => n,
+            Err(_) => return tool_err("invalid asker_node"),
+        },
+        None => store.local_node().clone(),
+    };
+    match store.get_progress(&asker, &request_id) {
+        Ok(Some(p)) => {
+            let _ = ProgressV2 {
+                request_id: p.request_id.clone(),
+                seq: p.last_seq,
+                percent: p.percent,
+                message: p.message.clone(),
+            };
+            tool_ok(json!({
+                "request_id": p.request_id.as_str(),
+                "seq": p.last_seq,
+                "percent": p.percent,
+                "message": p.message,
+                "updated_at": p.updated_at,
+                "trust": "untrusted_peer",
+            }))
+        }
+        Ok(None) => tool_ok(json!({ "request_id": request_id.as_str(), "progress": null })),
+        Err(e) => tool_err(&e.to_string()),
+    }
+}
+
+fn tool_artifact_list(shared: &SharedState, args: &Value) -> Value {
+    let Some(rid_s) = args.get("request_id").and_then(Value::as_str) else {
+        return tool_err("request_id is required");
+    };
+    let Ok(request_id) = RequestId::parse(rid_s) else {
+        return tool_err("invalid request_id");
+    };
+    let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+    let asker = match args.get("asker_node").and_then(Value::as_str) {
+        Some(a) => match NodeName::parse(a) {
+            Ok(n) => n,
+            Err(_) => return tool_err("invalid asker_node"),
+        },
+        None => store.local_node().clone(),
+    };
+    match store.list_committed_artifacts(&asker, &request_id) {
+        Ok(items) => {
+            let list: Vec<Value> = items
+                .into_iter()
+                .map(|m| {
+                    json!({
+                        "safe_filename": m.safe_filename,
+                        "sender_node": m.sender_node.as_str(),
+                        "sha256_hex": to_lower_hex(&m.sha256),
+                        "size_bytes": m.size_bytes,
+                        "created_at": m.created_at,
+                        "trust": "untrusted_peer",
+                    })
+                })
+                .collect();
+            tool_ok(json!({ "artifacts": list }))
+        }
+        Err(e) => tool_err(&e.to_string()),
+    }
+}
+
+fn tool_artifact_send(shared: &SharedState, _sid: &str, args: &Value, now: u64) -> Value {
+    let Some(rid_s) = args.get("request_id").and_then(Value::as_str) else {
+        return tool_err("request_id is required");
+    };
+    let Ok(request_id) = RequestId::parse(rid_s) else {
+        return tool_err("invalid request_id");
+    };
+    let Some(name_s) = args.get("safe_filename").and_then(Value::as_str) else {
+        return tool_err("safe_filename is required");
+    };
+    let Ok(safe_filename) = SafeFilename::parse(name_s) else {
+        return tool_err("invalid safe_filename");
+    };
+    let content = if let Some(b64) = args.get("content_base64").and_then(Value::as_str) {
+        match b64_decode(b64) {
+            Ok(b) => b,
+            Err(_) => return tool_err("invalid content_base64"),
+        }
+    } else if let Some(text) = args.get("content_utf8").and_then(Value::as_str) {
+        text.as_bytes().to_vec()
+    } else {
+        return tool_err("content_base64 or content_utf8 is required");
+    };
+    if content.len() > MAX_ARTIFACT_RAW_BYTES {
+        return tool_err("artifact exceeds 2 MiB limit");
+    }
+    let artifact = ArtifactV2 {
+        request_id,
+        safe_filename,
+        sha256: sha256(&content),
+        content,
+    };
+    let mut store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+    let local_node = store.local_node().clone();
+    let asker = match args.get("asker_node").and_then(Value::as_str) {
+        Some(a) => match NodeName::parse(a) {
+            Ok(n) => n,
+            Err(_) => return tool_err("invalid asker_node"),
+        },
+        None => local_node.clone(),
+    };
+    match stage_and_commit_artifact(
+        &mut store,
+        &shared.cfg.artifact_config,
+        &local_node,
+        &asker,
+        &artifact,
+        now,
+    ) {
+        Ok(ArtifactStoreOutcome::Committed(detail)) => tool_ok(json!({
+            "status": "committed",
+            "sha256_hex": to_lower_hex(&detail.sha256),
+            "size_bytes": artifact.content.len(),
+        })),
+        Ok(ArtifactStoreOutcome::Duplicate(detail)) => tool_ok(json!({
+            "status": "duplicate",
+            "sha256_hex": to_lower_hex(&detail.sha256),
+        })),
+        Ok(ArtifactStoreOutcome::IdConflict) => {
+            tool_err("artifact conflict: differing digest for same filename")
+        }
+        Ok(ArtifactStoreOutcome::InProgress) => tool_err("artifact transfer already in progress"),
+        Err(e) => tool_err(&e.to_string()),
+    }
+}
+
+fn tool_artifact_get(shared: &SharedState, args: &Value) -> Value {
+    let Some(rid_s) = args.get("request_id").and_then(Value::as_str) else {
+        return tool_err("request_id is required");
+    };
+    let Ok(request_id) = RequestId::parse(rid_s) else {
+        return tool_err("invalid request_id");
+    };
+    let Some(name_s) = args.get("safe_filename").and_then(Value::as_str) else {
+        return tool_err("safe_filename is required");
+    };
+    let meta = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        let asker = match args.get("asker_node").and_then(Value::as_str) {
+            Some(a) => match NodeName::parse(a) {
+                Ok(n) => n,
+                Err(_) => return tool_err("invalid asker_node"),
+            },
+            None => store.local_node().clone(),
+        };
+        match store.get_committed_artifact(&asker, &request_id, name_s) {
+            Ok(Some(m)) => m,
+            Ok(None) => return tool_err("artifact not found"),
+            Err(e) => return tool_err(&e.to_string()),
+        }
+    };
+    let artifact_path = shared.cfg.artifact_config.root_dir.join(&meta.opaque_name);
+    let Ok(fmeta) = fs::symlink_metadata(&artifact_path) else {
+        return tool_err("artifact file missing");
+    };
+    if fmeta.file_type().is_symlink() || !fmeta.is_file() {
+        return tool_err("artifact file is not a regular file");
+    }
+    let Ok(bytes) = fs::read(&artifact_path) else {
+        return tool_err("failed to read artifact file");
+    };
+    if sha256(&bytes) != meta.sha256 {
+        return tool_err("artifact digest verification failed");
+    }
+
+    // Export mode: write atomically into operator-configured allowed_export_dir ONLY.
+    if let Some(export_name_raw) = args.get("export_filename").and_then(Value::as_str) {
+        let Ok(export_name) = SafeFilename::parse(export_name_raw) else {
+            return tool_err("invalid export_filename");
+        };
+        let Some(ref export_dir) = shared.cfg.allowed_export_dir else {
+            return tool_err("artifact export is disabled (allowed_export_dir not configured)");
+        };
+        if let Err(e) = export_verified_file(export_dir, export_name.as_str(), &bytes) {
+            return tool_err(&e);
+        }
+        return tool_ok(json!({
+            "exported": true,
+            "export_filename": export_name.as_str(),
+            "sha256_hex": to_lower_hex(&meta.sha256),
+            "size_bytes": bytes.len(),
+            "trust": "untrusted_peer",
+        }));
+    }
+
+    // Bounded slice mode: cap max_bytes at 64 KiB.
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let max_bytes = args
+        .get("max_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_ARTIFACT_SLICE_BYTES as u64) as usize;
+    if max_bytes == 0 || max_bytes > MAX_ARTIFACT_SLICE_BYTES {
+        return tool_err("max_bytes must be between 1 and 65536");
+    }
+    let start = offset.min(bytes.len());
+    let end = start.saturating_add(max_bytes).min(bytes.len());
+    let slice = &bytes[start..end];
+    tool_ok(json!({
+        "safe_filename": meta.safe_filename,
+        "sender_node": meta.sender_node.as_str(),
+        "sha256_hex": to_lower_hex(&meta.sha256),
+        "total_bytes": bytes.len(),
+        "offset": start,
+        "returned_bytes": slice.len(),
+        "eof": end == bytes.len(),
+        "content_base64": b64_encode(slice),
+        "trust": "untrusted_peer",
+    }))
+}
+
+fn export_verified_file(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), String> {
+    if fs::symlink_metadata(dir).map_or(true, |m| m.file_type().is_symlink() || !m.is_dir()) {
+        return Err("allowed_export_dir must exist and not be a symlink".to_owned());
+    }
+    let target = dir.join(filename);
+    if let Ok(meta) = fs::symlink_metadata(&target)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err("export target must not be a symlink".to_owned());
+    }
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|_| "export temp file failed")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tmp
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    tmp.write_all(bytes).map_err(|_| "export write failed")?;
+    tmp.as_file().sync_all().map_err(|_| "export sync failed")?;
+    tmp.persist(&target).map_err(|_| "export persist failed")?;
+    #[cfg(unix)]
+    {
+        let _ = File::open(dir).and_then(|d| d.sync_all());
+    }
+    Ok(())
+}
+
+// Self-contained RFC 4648 base64 codec (no optional crate dependency).
+const B64_ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn b64_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        out.push(B64_ALPHA[(b0 >> 2) as usize] as char);
+        out.push(B64_ALPHA[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            B64_ALPHA[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64_ALPHA[(b2 & 0x3F) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn b64_val(b: u8) -> Result<u8, ()> {
+    match b {
+        b'A'..=b'Z' => Ok(b - b'A'),
+        b'a'..=b'z' => Ok(b - b'a' + 26),
+        b'0'..=b'9' => Ok(b - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err(()),
+    }
+}
+
+fn b64_decode(input: &str) -> Result<Vec<u8>, ()> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return Err(());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = idx + 1 == bytes.len() / 4;
+        let c0 = b64_val(chunk[0])?;
+        let c1 = b64_val(chunk[1])?;
+        out.push((c0 << 2) | (c1 >> 4));
+        if chunk[2] == b'=' {
+            if !is_last || chunk[3] != b'=' {
+                return Err(());
+            }
+            break;
+        }
+        let c2 = b64_val(chunk[2])?;
+        out.push(((c1 & 0x0F) << 4) | (c2 >> 2));
+        if chunk[3] == b'=' {
+            if !is_last {
+                return Err(());
+            }
+            break;
+        }
+        let c3 = b64_val(chunk[3])?;
+        out.push(((c2 & 0x03) << 6) | c3);
+    }
+    Ok(out)
+}

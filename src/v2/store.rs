@@ -1413,7 +1413,6 @@ impl V2Store {
         let plaintext_hash = sha256(&deliver.encode()?);
         let fingerprint = sha256(&encode(&CborValue::Array(vec![
             CborValue::Text(req.target_node.as_str().to_owned()),
-            CborValue::Text(req.from_mailbox_id.as_str().to_owned()),
             CborValue::Text(req.to_mailbox_id.as_str().to_owned()),
             CborValue::Text(req.body_utf8.to_owned()),
             CborValue::Uint(req.ttl_secs),
@@ -2291,4 +2290,284 @@ impl V2Store {
         self.applied_cert_epoch = epoch;
         Ok(())
     }
+
+    // -----------------------------------------------------------------------
+    // Local MCP Read / Reply / Artifact Metadata Helpers
+    // -----------------------------------------------------------------------
+
+    /// List open, unexpired inbound consultations addressed to `to_mailbox_id` on `local_node`.
+    pub fn list_inbox_for_mailbox(
+        &self,
+        to_mailbox_id: &MailboxId,
+        now_unix: u64,
+    ) -> Result<Vec<ConsultationRecord>> {
+        let mut stmt = self.db.prepare(
+            "SELECT asker_node, request_id, target_node, from_mailbox_id, to_mailbox_id,
+                    ask_transfer_id, body_utf8, from_banner, state, delivery_state,
+                    answer_utf8, answer_transfer_id, answered_at, expires_at, created_at
+             FROM consultations
+             WHERE target_node = ?1 AND to_mailbox_id = ?2
+               AND state = 'open' AND expires_at > ?3
+             ORDER BY created_at ASC, request_id ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                self.local_node.as_str(),
+                to_mailbox_id.as_str(),
+                now_unix as i64,
+            ],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Vec<u8>>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, Option<Vec<u8>>>(11)?,
+                    r.get::<_, Option<i64>>(12)?,
+                    r.get::<_, i64>(13)?,
+                    r.get::<_, i64>(14)?,
+                ))
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            let r = row?;
+            out.push(ConsultationRecord {
+                asker_node: NodeName::parse(&r.0)
+                    .map_err(|_| V2StoreError::Corrupt("bad asker_node"))?,
+                request_id: RequestId::parse(&r.1)
+                    .map_err(|_| V2StoreError::Corrupt("bad request_id"))?,
+                target_node: NodeName::parse(&r.2)
+                    .map_err(|_| V2StoreError::Corrupt("bad target_node"))?,
+                from_mailbox_id: MailboxId::parse(&r.3)
+                    .map_err(|_| V2StoreError::Corrupt("bad from_mailbox_id"))?,
+                to_mailbox_id: MailboxId::parse(&r.4)
+                    .map_err(|_| V2StoreError::Corrupt("bad to_mailbox_id"))?,
+                ask_transfer_id: blob_to_fixed::<16>(r.5, "bad ask_transfer_id")?,
+                body_utf8: r.6,
+                from_banner: r.7,
+                state: ConsultationState::parse(&r.8)?,
+                delivery_state: DeliveryState::parse(&r.9)?,
+                answer_utf8: r.10,
+                answer_transfer_id: r
+                    .11
+                    .map(|b| blob_to_fixed::<16>(b, "bad answer_transfer_id"))
+                    .transpose()?,
+                answered_at: r.12.map(|v| v as u64),
+                expires_at: r.13 as u64,
+                created_at: r.14 as u64,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Answer an open consultation addressed to `responder_mailbox_id` on `local_node`.
+    pub fn reply_local_consultation(
+        &mut self,
+        responder_mailbox_id: &MailboxId,
+        asker_node: &NodeName,
+        request_id: &RequestId,
+        answer_utf8: &str,
+        answer_transfer_id: [u8; 16],
+        now_unix: u64,
+    ) -> Result<ConsultationRecord> {
+        if answer_utf8.is_empty() || answer_utf8.len() > 16_384 {
+            return Err(V2StoreError::InvalidInput(
+                "reply body must be 1..=16384 bytes",
+            ));
+        }
+        let local_node = self.local_node.clone();
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, String, i64)> = tx
+            .query_row(
+                "SELECT target_node, to_mailbox_id, state, expires_at
+                 FROM consultations WHERE asker_node = ?1 AND request_id = ?2",
+                params![asker_node.as_str(), request_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let Some((target, to_mb, state_s, exp)) = row else {
+            return Err(V2StoreError::UnauthorizedOrClosed);
+        };
+        if target != local_node.as_str() || to_mb != responder_mailbox_id.as_str() {
+            return Err(V2StoreError::UnauthorizedOrClosed);
+        }
+        if ConsultationState::parse(&state_s)? != ConsultationState::Open
+            || u64::try_from(exp).unwrap_or(0) <= now_unix
+        {
+            return Err(V2StoreError::UnauthorizedOrClosed);
+        }
+        tx.execute(
+            "UPDATE consultations
+             SET state = 'answered', delivery_state = 'delivered',
+                 answer_utf8 = ?3, answer_transfer_id = ?4, answered_at = ?5
+             WHERE asker_node = ?1 AND request_id = ?2",
+            params![
+                asker_node.as_str(),
+                request_id.as_str(),
+                answer_utf8,
+                answer_transfer_id.as_slice(),
+                now_unix as i64,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE progress_state
+             SET message = '', percent = NULL, closed_tombstone_until = ?3
+             WHERE asker_node = ?1 AND request_id = ?2",
+            params![
+                asker_node.as_str(),
+                request_id.as_str(),
+                now_unix.saturating_add(PROGRESS_TOMBSTONE_SECS) as i64,
+            ],
+        )?;
+        tx.commit()?;
+        self.get_consultation(asker_node, request_id)?
+            .ok_or(V2StoreError::Corrupt(
+                "missing consultation right after reply commit",
+            ))
+    }
+
+    /// Look up a consultation by `request_id`, preferring `asker_node == local_node`,
+    /// otherwise returning a unique match where `target_node == local_node`.
+    pub fn get_consultation_by_request_id(
+        &self,
+        request_id: &RequestId,
+    ) -> Result<Option<ConsultationRecord>> {
+        if let Some(rec) = self.get_consultation(&self.local_node, request_id)? {
+            return Ok(Some(rec));
+        }
+        let askers: Vec<String> = self
+            .db
+            .prepare(
+                "SELECT asker_node FROM consultations
+                 WHERE request_id = ?1 AND target_node = ?2 LIMIT 2",
+            )?
+            .query_map(
+                params![request_id.as_str(), self.local_node.as_str()],
+                |r| r.get(0),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        if askers.len() == 1 {
+            let asker =
+                NodeName::parse(&askers[0]).map_err(|_| V2StoreError::Corrupt("bad asker_node"))?;
+            self.get_consultation(&asker, request_id)
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn list_committed_artifacts(
+        &self,
+        asker_node: &NodeName,
+        request_id: &RequestId,
+    ) -> Result<Vec<ArtifactMetadataRecord>> {
+        let mut stmt = self.db.prepare(
+            "SELECT sender_node, asker_node, request_id, safe_filename,
+                    sha256, size_bytes, opaque_name, created_at
+             FROM artifacts
+             WHERE asker_node = ?1 AND request_id = ?2 AND state = 'committed'
+             ORDER BY created_at ASC, safe_filename ASC",
+        )?;
+        let rows = stmt.query_map(params![asker_node.as_str(), request_id.as_str()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Vec<u8>>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, i64>(7)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let r = row?;
+            out.push(ArtifactMetadataRecord {
+                sender_node: NodeName::parse(&r.0)
+                    .map_err(|_| V2StoreError::Corrupt("bad artifact sender_node"))?,
+                asker_node: NodeName::parse(&r.1)
+                    .map_err(|_| V2StoreError::Corrupt("bad artifact asker_node"))?,
+                request_id: RequestId::parse(&r.2)
+                    .map_err(|_| V2StoreError::Corrupt("bad artifact request_id"))?,
+                safe_filename: r.3,
+                sha256: blob_to_fixed::<32>(r.4, "bad artifact sha256")?,
+                size_bytes: u64::try_from(r.5)
+                    .map_err(|_| V2StoreError::Corrupt("negative artifact size_bytes"))?,
+                opaque_name: r.6,
+                created_at: r.7 as u64,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn get_committed_artifact(
+        &self,
+        asker_node: &NodeName,
+        request_id: &RequestId,
+        safe_filename: &str,
+    ) -> Result<Option<ArtifactMetadataRecord>> {
+        let row = self
+            .db
+            .query_row(
+                "SELECT sender_node, asker_node, request_id, safe_filename,
+                        sha256, size_bytes, opaque_name, created_at
+                 FROM artifacts
+                 WHERE asker_node = ?1 AND request_id = ?2
+                   AND safe_filename = ?3 AND state = 'committed'
+                 LIMIT 1",
+                params![asker_node.as_str(), request_id.as_str(), safe_filename],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Vec<u8>>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, i64>(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        Ok(Some(ArtifactMetadataRecord {
+            sender_node: NodeName::parse(&r.0)
+                .map_err(|_| V2StoreError::Corrupt("bad artifact sender_node"))?,
+            asker_node: NodeName::parse(&r.1)
+                .map_err(|_| V2StoreError::Corrupt("bad artifact asker_node"))?,
+            request_id: RequestId::parse(&r.2)
+                .map_err(|_| V2StoreError::Corrupt("bad artifact request_id"))?,
+            safe_filename: r.3,
+            sha256: blob_to_fixed::<32>(r.4, "bad artifact sha256")?,
+            size_bytes: u64::try_from(r.5)
+                .map_err(|_| V2StoreError::Corrupt("negative artifact size_bytes"))?,
+            opaque_name: r.6,
+            created_at: r.7 as u64,
+        }))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactMetadataRecord {
+    pub sender_node: NodeName,
+    pub asker_node: NodeName,
+    pub request_id: RequestId,
+    pub safe_filename: String,
+    pub sha256: [u8; 32],
+    pub size_bytes: u64,
+    pub opaque_name: String,
+    pub created_at: u64,
 }

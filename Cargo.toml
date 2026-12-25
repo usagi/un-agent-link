@@ -41,13 +41,13 @@ tokio-util = { version = "0.7", features = ["rt"] }
 x509-parser = { version = "0.18", optional = true }
 zenoh = { version = "=1.10.2", default-features = false, features = ["transport_tls"], optional = true }
 tempfile = "3"
-toml_edit = {version="0.25",optional=true}
+toml_edit = "0.25"
 if-addrs = {version="0.15",optional=true}
 gethostname = {version="1.1",optional=true}
 
 base64 = { version = "0.22", optional = true }
 rcgen = { version = "0.14", optional = true, features = ["zeroize"] }
-socket2 = { version = "0.6", optional = true }
+socket2 = "0.6"
 zenoh-codec = { version = "=1.10.2", optional = true }
 zenoh-protocol = { version = "=1.10.2", optional = true }
 time = { version = "0.3", optional = true }
@@ -55,7 +55,7 @@ time = { version = "0.3", optional = true }
 [features]
 default = ["zenoh", "gui"]
 gui = ["zenoh", "dep:png", "dep:unuit", "dep:softbuffer", "dep:winit", "unuit-field/shell", "unuit-field/workspace", "unuit-field/data"]
-zenoh = ["dep:gethostname","dep:if-addrs","dep:toml_edit","dep:zenoh", "un-agent-link-zenoh/zenoh-transport", "dep:x509-parser", "dep:base64", "dep:rustls", "dep:rcgen", "dep:socket2", "dep:zenoh-codec", "dep:zenoh-protocol", "dep:time"]
+zenoh = ["dep:gethostname","dep:if-addrs","dep:zenoh", "un-agent-link-zenoh/zenoh-transport", "dep:x509-parser", "dep:base64", "dep:rustls", "dep:rcgen", "dep:zenoh-codec", "dep:zenoh-protocol", "dep:time"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
