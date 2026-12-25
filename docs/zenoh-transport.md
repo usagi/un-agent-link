@@ -70,7 +70,7 @@ Receivers MUST pass raw bytes directly to `un-agent-link-protocol` verifiers and
 | `OutboundOnly` | Empty `[]` / unset | Set | Outbound-only `tls/` client; **zero** listeners (no automatic listener) |
 | `ExplicitBoth` | Set | Set | Explicit `tls/` listener + explicit `connect` peers (dialed first; scouting optional) |
 
-Mutual TLS (`tls/`) is mandatory on all links (`verify_name_on_connect = false` tolerates DHCP IP changes; peer identity is verified via `SignedEnvelopeV2` / `SignedAckV2`). If mTLS cannot initialize, startup fails closed. When a peer's TLS certificate itself matches a revocation entry, disconnect that peer directly if supported by the Zenoh session API; otherwise rebuild the TLS session rejecting the revoked certificate.
+Mutual TLS (`tls/`) is mandatory on all links (`verify_name_on_connect = false` tolerates DHCP IP changes; peer identity is verified via `SignedEnvelopeV2` / `SignedAckV2`). If mTLS cannot initialize, startup fails closed. When a custom cluster root CA is configured, outbound TLS MUST trust only that root CA (not default public WebPKI roots). Transport-layer per-CN ACL rules block revoked node identities (`scope = 1`) and enforce session rebuilds when membership or revocation state changes, while certificate-serial and public-key revocations (`scope = 2/3`) under an active node name are enforced immediately at the protocol verification layer (`un-agent-link-protocol` Steps 5–6). During onboarding, the admin reloads its ACL before returning join completion; existing peers learn new members from signed `InfoSnapshotV2` / `StateSync` updates.
 
 ### 3.3 `artifact send` Non-Listening Rule
 
@@ -103,7 +103,7 @@ Within `admin_and_sync`, reserve minimum processing slots for `state_sync` so re
 
 ### 4.2 Two-Stage Fairness & Overload Safety
 
-1. **Pre-verification**: Apply per-connection / transport-peer rate limits and global queue byte budgets (do NOT trust unverified `sender_node`).
+1. **Pre-verification**: Apply per-connection / transport-peer rate limits and global queue byte budgets (do NOT trust unverified `sender_node`). Where a transport runtime callback does not expose per-connection peer identity for queries, `info` publications MUST be keyed by the ACL-bound sender node segment while query ingress applies a per-purpose global pre-auth cap alongside `rx.max_message_size`, `max_sessions`, and post-auth per-sender concurrency/ACK limits.
 2. **Post-verification**: Apply per-verified-`sender_node` concurrency and quota limits.
 - Enqueue failures distinguish `Full` from `Closed` and expose `dropped_full`, `dropped_closed`, `current_depth`, `max_depth`, `bytes_used`, and `queue_wait_ms` in `doctor`.
 - **No signing on unverified overload**: Drop full-queue requests at the transport layer without signing `SignedAckV2`. Emit signed `status = 3 (overloaded)` only **after** envelope verification succeeds, with per-sender rate limiting.

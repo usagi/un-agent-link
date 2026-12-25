@@ -44,7 +44,8 @@ pub use scheduler::{
 };
 #[cfg(feature = "zenoh-transport")]
 pub use zenoh_backend::{
-    DrainOutcome, DualReloadSession, InboundReceivers, MAX_UNICAST_VERIFY_CANDIDATES,
+    DrainOutcome, FinishedReload, InboundReceivers, MAX_UNICAST_VERIFY_CANDIDATES,
     MAX_ZENOH_ACCEPT_PENDING, MAX_ZENOH_RX_MESSAGE_SIZE, MAX_ZENOH_SESSIONS, OutboundClient,
-    TransportController, TransportDiagnostics, build_zenoh_config, reload_stop_then_rebind,
+    PreparedReload, SwappedReload, TransportController, TransportDiagnostics, build_zenoh_config,
+    reload_stop_then_rebind,
 };

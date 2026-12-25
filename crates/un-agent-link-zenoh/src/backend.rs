@@ -186,13 +186,17 @@ fn parse_tls_port(ep: &str) -> Result<u16, TransportError> {
             "non-canonical port in tls/ endpoint",
         ));
     }
-    if let Ok(addr) = authority.parse::<SocketAddrV4>() {
-        return Ok(addr.port());
+    if authority.parse::<SocketAddrV4>().is_ok() {
+        return port_str
+            .parse::<u16>()
+            .map_err(|_| TransportError::InvalidConfig("invalid port in tls/ endpoint"));
     }
-    if let Ok(addr) = authority.parse::<SocketAddrV6>() {
-        return Ok(addr.port());
+    if authority.parse::<SocketAddrV6>().is_ok() {
+        return Err(TransportError::InvalidConfig(
+            "IPv6 endpoints are not supported by Zenoh 1.10.2 TLS server-name parser",
+        ));
     }
-    // Hostname:port (strict RFC-1123 ASCII labels).
+    // Hostname:port (strict RFC-1123 ASCII labels; reject all-digit final label).
     let (host, _) = authority
         .rsplit_once(':')
         .ok_or(TransportError::InvalidConfig(
@@ -210,6 +214,10 @@ fn parse_tls_port(ep: &str) -> Result<u16, TransportError> {
 
 fn is_valid_hostname(host: &str) -> bool {
     if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let last_label = host.rsplit('.').next().unwrap_or("");
+    if last_label.is_empty() || last_label.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
     host.split('.').all(|label| {
@@ -285,14 +293,18 @@ impl TlsCredentials {
         Ok(leaf)
     }
 
-    /// Computes canonical SHA-256 fingerprint of the leaf certificate DER when valid PEM,
-    /// avoiding false mismatches across LF/CRLF line endings.
+    /// Computes canonical SHA-256 fingerprint of the leaf certificate DER.
+    /// Fails closed if `cert_pem` is not a valid single certificate PEM.
+    pub fn cert_fingerprint_sha256_strict(&self) -> Result<[u8; 32], TransportError> {
+        let der = parse_single_cert_pem(&self.cert_pem)?;
+        Ok(sha256(&der))
+    }
+
+    /// Computes SHA-256 fingerprint of leaf DER when valid PEM, falling back to raw PEM
+    /// bytes for non-fatal `Debug` formatting.
     pub fn cert_fingerprint_sha256(&self) -> [u8; 32] {
-        if let Ok(der) = parse_single_cert_pem(&self.cert_pem) {
-            sha256(&der)
-        } else {
-            sha256(&self.cert_pem)
-        }
+        self.cert_fingerprint_sha256_strict()
+            .unwrap_or_else(|_| sha256(&self.cert_pem))
     }
 }
 
@@ -325,6 +337,10 @@ fn parse_single_pkcs8_key_pem(pem_bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, Tr
         }
         if in_block {
             b64.push_str(trimmed);
+        } else if !trimmed.is_empty() {
+            return Err(TransportError::InvalidConfig(
+                "unexpected content outside PKCS#8 PRIVATE KEY PEM block",
+            ));
         }
     }
     if !saw_block || in_block || b64.is_empty() {
@@ -371,6 +387,19 @@ impl TransportConfig {
             .filter(|n| *n != &self.local_node && !self.revoked_peers.contains(*n))
             .cloned()
             .collect()
+    }
+
+    /// Canonical SHA-256 fingerprint of the active ACL membership set.
+    pub fn acl_fingerprint_sha256(&self) -> [u8; 32] {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&self.cluster_id.0);
+        buf.push(0);
+        buf.extend_from_slice(self.local_node.as_str().as_bytes());
+        for peer in self.effective_allowed_peers() {
+            buf.push(0);
+            buf.extend_from_slice(peer.as_str().as_bytes());
+        }
+        sha256(&buf)
     }
 }
 
@@ -425,17 +454,21 @@ pub fn decide_artifact_transport(
 pub struct ReloadBackoffSnapshot {
     pub active_cert_sha256: Option<[u8; 32]>,
     pub persisted_cert_sha256: [u8; 32],
+    pub active_acl_sha256: Option<[u8; 32]>,
+    pub persisted_acl_sha256: [u8; 32],
     pub consecutive_failures: u32,
     pub next_retry_at_ms: Option<u64>,
     pub base_backoff_ms: u64,
     pub max_backoff_ms: u64,
 }
 
-/// Persisted-outside-session backoff and mismatch state for live TLS reload (§3.4).
+/// Persisted-outside-session backoff and mismatch state for live TLS & ACL reload (§3.4).
 #[derive(Debug, Clone)]
 pub struct ReloadBackoffState {
     active_cert_sha256: Option<[u8; 32]>,
     persisted_cert_sha256: [u8; 32],
+    active_acl_sha256: Option<[u8; 32]>,
+    persisted_acl_sha256: [u8; 32],
     consecutive_failures: u32,
     next_retry_at_ms: Option<u64>,
     base_backoff_ms: u64,
@@ -449,6 +482,8 @@ impl ReloadBackoffState {
         Self {
             active_cert_sha256: Some(initial_cert_sha256),
             persisted_cert_sha256: initial_cert_sha256,
+            active_acl_sha256: Some([0u8; 32]),
+            persisted_acl_sha256: [0u8; 32],
             consecutive_failures: 0,
             next_retry_at_ms: None,
             base_backoff_ms: base,
@@ -462,6 +497,8 @@ impl ReloadBackoffState {
         Self {
             active_cert_sha256: snap.active_cert_sha256,
             persisted_cert_sha256: snap.persisted_cert_sha256,
+            active_acl_sha256: snap.active_acl_sha256,
+            persisted_acl_sha256: snap.persisted_acl_sha256,
             consecutive_failures: snap.consecutive_failures,
             next_retry_at_ms: snap.next_retry_at_ms,
             base_backoff_ms: base,
@@ -469,10 +506,23 @@ impl ReloadBackoffState {
         }
     }
 
+    /// Restores persisted backoff after process restart: clears active fingerprints
+    /// (no session is running yet) and clamps `next_retry_at_ms` to `now_ms + max_backoff_ms`.
+    pub fn from_snapshot_for_restart(snap: ReloadBackoffSnapshot, now_ms: u64) -> Self {
+        let mut state = Self::from_snapshot(snap);
+        state.active_cert_sha256 = None;
+        state.active_acl_sha256 = None;
+        let max_deadline = now_ms.saturating_add(state.max_backoff_ms);
+        state.next_retry_at_ms = state.next_retry_at_ms.map(|t| t.min(max_deadline));
+        state
+    }
+
     pub const fn snapshot(&self) -> ReloadBackoffSnapshot {
         ReloadBackoffSnapshot {
             active_cert_sha256: self.active_cert_sha256,
             persisted_cert_sha256: self.persisted_cert_sha256,
+            active_acl_sha256: self.active_acl_sha256,
+            persisted_acl_sha256: self.persisted_acl_sha256,
             consecutive_failures: self.consecutive_failures,
             next_retry_at_ms: self.next_retry_at_ms,
             base_backoff_ms: self.base_backoff_ms,
@@ -484,12 +534,24 @@ impl ReloadBackoffState {
         self.persisted_cert_sha256 = sha;
     }
 
+    pub fn set_persisted_acl_sha256(&mut self, sha: [u8; 32]) {
+        self.persisted_acl_sha256 = sha;
+    }
+
     pub const fn active_cert_sha256(&self) -> Option<[u8; 32]> {
         self.active_cert_sha256
     }
 
+    pub const fn active_acl_sha256(&self) -> Option<[u8; 32]> {
+        self.active_acl_sha256
+    }
+
     pub const fn persisted_cert_sha256(&self) -> [u8; 32] {
         self.persisted_cert_sha256
+    }
+
+    pub const fn persisted_acl_sha256(&self) -> [u8; 32] {
+        self.persisted_acl_sha256
     }
 
     pub const fn next_retry_at_ms(&self) -> Option<u64> {
@@ -501,8 +563,18 @@ impl ReloadBackoffState {
         self.active_cert_sha256 != Some(self.persisted_cert_sha256)
     }
 
+    /// Returns `true` when persisted ACL membership differs from the active session.
+    pub fn has_acl_mismatch(&self) -> bool {
+        self.active_acl_sha256 != Some(self.persisted_acl_sha256)
+    }
+
+    /// Returns `true` when either credentials or ACL membership require reload.
+    pub fn has_config_mismatch(&self) -> bool {
+        self.has_credential_mismatch() || self.has_acl_mismatch()
+    }
+
     pub fn should_attempt_reload(&self, now_ms: u64) -> bool {
-        if !self.has_credential_mismatch() {
+        if !self.has_config_mismatch() {
             return false;
         }
         self.next_retry_at_ms.is_none_or(|t| now_ms >= t)
@@ -511,6 +583,7 @@ impl ReloadBackoffState {
     /// Marks the active session stopped (e.g., after closing old session before a failed rebind).
     pub fn mark_inactive(&mut self) {
         self.active_cert_sha256 = None;
+        self.active_acl_sha256 = None;
     }
 
     pub fn record_failure(&mut self, now_ms: u64) {
@@ -528,7 +601,21 @@ impl ReloadBackoffState {
     /// `persisted_cert_sha256` (so a concurrent newer persistence update stays visible).
     pub fn record_success(&mut self, active_cert_sha256: [u8; 32]) {
         self.active_cert_sha256 = Some(active_cert_sha256);
-        if !self.has_credential_mismatch() {
+        if !self.has_config_mismatch() {
+            self.consecutive_failures = 0;
+            self.next_retry_at_ms = None;
+        }
+    }
+
+    /// Records both active certificate and ACL fingerprints without overwriting persisted values.
+    pub fn record_success_with_acl(
+        &mut self,
+        active_cert_sha256: [u8; 32],
+        active_acl_sha256: [u8; 32],
+    ) {
+        self.active_cert_sha256 = Some(active_cert_sha256);
+        self.active_acl_sha256 = Some(active_acl_sha256);
+        if !self.has_config_mismatch() {
             self.consecutive_failures = 0;
             self.next_retry_at_ms = None;
         }
@@ -544,9 +631,10 @@ impl ReloadBackoffState {
 /// Dropping this handle without calling `send` performs a silent transport drop
 /// without signing `SignedAckV2` (§4.2). Calling `send` submits the encoded reply
 /// locally to the transport reply channel; it does not guarantee network delivery.
+#[derive(Clone)]
 pub struct ReplyHandle {
     purpose: Purpose,
-    tx: oneshot::Sender<Vec<u8>>,
+    tx: Arc<Mutex<Option<oneshot::Sender<Vec<u8>>>>>,
 }
 
 impl fmt::Debug for ReplyHandle {
@@ -559,12 +647,20 @@ impl fmt::Debug for ReplyHandle {
 
 impl ReplyHandle {
     pub fn new(purpose: Purpose, tx: oneshot::Sender<Vec<u8>>) -> Self {
+        Self {
+            purpose,
+            tx: Arc::new(Mutex::new(Some(tx))),
+        }
+    }
+
+    /// Wraps a shared first-winner reply sender (used for duplicate query fault simulation).
+    pub fn shared(purpose: Purpose, tx: Arc<Mutex<Option<oneshot::Sender<Vec<u8>>>>>) -> Self {
         Self { purpose, tx }
     }
 
     /// Validates reply size against the normative limit and submits bytes locally
     /// to the transport reply queue. Returns `Err(TransportError::Backend(_))` if
-    /// the local receiver has already been dropped.
+    /// the local receiver has already been dropped or another duplicate already replied.
     pub fn send(self, bytes: Vec<u8>) -> Result<(), TransportError> {
         let max = max_reply_bytes(self.purpose);
         if bytes.len() > max {
@@ -573,7 +669,13 @@ impl ReplyHandle {
                 max,
             });
         }
-        self.tx
+        let sender = self
+            .tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or_else(|| TransportError::Backend("reply already sent".into()))?;
+        sender
             .send(bytes)
             .map_err(|_| TransportError::Backend("reply receiver closed".into()))
     }
@@ -675,7 +777,7 @@ impl FaultPlan {
 
 enum PacketOp {
     Publication,
-    Query(oneshot::Sender<Vec<u8>>),
+    Query(Arc<Mutex<Option<oneshot::Sender<Vec<u8>>>>>),
 }
 
 struct PendingPacket {
@@ -746,9 +848,12 @@ impl InMemoryBus {
             queues: queues.clone(),
             pre_auth,
         });
-        {
+        let previous = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.nodes.insert(node_name.clone(), Arc::clone(&slot));
+            state.nodes.insert(node_name.clone(), Arc::clone(&slot))
+        };
+        if let Some(old_slot) = previous {
+            old_slot.queues.close_all();
         }
         Ok(InMemoryNode {
             bus: Arc::clone(self),
@@ -901,7 +1006,7 @@ fn deliver_query(
     raw_key: &str,
     peer_id: TransportPeerId,
     payload: Vec<u8>,
-    reply_tx: oneshot::Sender<Vec<u8>>,
+    reply_tx: Arc<Mutex<Option<oneshot::Sender<Vec<u8>>>>>,
 ) -> Result<(), TransportError> {
     if slot.is_outbound_only {
         return Err(TransportError::NoResponder);
@@ -937,7 +1042,7 @@ fn deliver_query(
             raw_key: raw_key.to_owned(),
             peer_id,
             payload,
-            reply: ReplyHandle::new(purpose, reply_tx),
+            reply: ReplyHandle::shared(purpose, reply_tx),
         }),
     )
 }
@@ -1109,7 +1214,7 @@ impl InMemoryNode {
                         raw_key,
                         sender_peer: peer_id,
                         payload,
-                        op: PacketOp::Query(reply_tx),
+                        op: PacketOp::Query(Arc::new(Mutex::new(Some(reply_tx)))),
                     },
                     purpose,
                 )
@@ -1166,7 +1271,7 @@ impl InMemoryNode {
             .actions
             .iter()
             .any(|a| matches!(a, FaultAction::DropReply { .. }) && a.matches(Purpose::Info));
-        let targets: Vec<NodeName> = self
+        let mut targets: Vec<NodeName> = self
             .bus
             .state
             .lock()
@@ -1176,48 +1281,54 @@ impl InMemoryNode {
             .filter(|(n, s)| **n != self.name && !s.is_outbound_only)
             .map(|(n, _)| n.clone())
             .collect();
-        let mut rxs = Vec::with_capacity(targets.len());
+        targets.sort();
         let peer_id = TransportPeerId(format!("inmem:{}", self.name));
+        let mut join_set = tokio::task::JoinSet::new();
         for target in targets {
-            if tokio::time::Instant::now() >= deadline {
-                break;
-            }
             if self.bus.is_partitioned(&self.name, &target) {
                 continue;
             }
-            let reply_key = KeyExprV2::info(self.bus.cluster_id, target.clone());
-            let reply_raw = reply_key.to_key_string();
-            let (reply_tx, reply_rx) = oneshot::channel();
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let delivered = tokio::time::timeout(
-                remaining,
-                deliver_with_faults(
-                    &self.bus,
-                    PendingPacket {
-                        target,
-                        raw_key: wild_raw.clone(),
-                        sender_peer: peer_id.clone(),
-                        payload: payload.clone(),
-                        op: PacketOp::Query(reply_tx),
-                    },
-                    Purpose::Info,
-                ),
-            )
-            .await;
-            if matches!(delivered, Ok(Ok(()))) {
-                rxs.push((reply_key, reply_raw, reply_rx));
-            }
-        }
-        if drop_reply {
-            return Ok(Vec::new());
+            let bus = Arc::clone(&self.bus);
+            let wild_raw = wild_raw.clone();
+            let peer_id = peer_id.clone();
+            let payload = payload.clone();
+            join_set.spawn(async move {
+                let reply_key = KeyExprV2::info(bus.cluster_id, target.clone());
+                let reply_raw = reply_key.to_key_string();
+                let (reply_tx, reply_rx) = oneshot::channel();
+                let shared_tx = Arc::new(Mutex::new(Some(reply_tx)));
+                let delivered = tokio::time::timeout_at(
+                    deadline,
+                    deliver_with_faults(
+                        &bus,
+                        PendingPacket {
+                            target,
+                            raw_key: wild_raw,
+                            sender_peer: peer_id,
+                            payload,
+                            op: PacketOp::Query(shared_tx),
+                        },
+                        Purpose::Info,
+                    ),
+                )
+                .await;
+                if !matches!(delivered, Ok(Ok(()))) {
+                    return None;
+                }
+                if let Ok(Ok(bytes)) = tokio::time::timeout_at(deadline, reply_rx).await {
+                    Some((reply_key, reply_raw, bytes))
+                } else {
+                    None
+                }
+            });
         }
         let max_rep = max_reply_bytes(Purpose::Info);
         let mut replies = Vec::new();
-        for (key, raw_key, rx) in rxs {
-            if replies.len() >= MAX_WILDCARD_REPLIES {
-                break;
+        while let Ok(Some(joined)) = tokio::time::timeout_at(deadline, join_set.join_next()).await {
+            if drop_reply || replies.len() >= MAX_WILDCARD_REPLIES {
+                continue;
             }
-            if let Ok(Ok(bytes)) = tokio::time::timeout_at(deadline, rx).await
+            if let Ok(Some((key, raw_key, bytes))) = joined
                 && bytes.len() <= max_rep
             {
                 replies.push(WildcardReply {
@@ -1274,50 +1385,54 @@ async fn deliver_with_faults(
     if !delay.is_zero() {
         tokio::time::sleep(delay).await;
     }
-    if let Some(batch_size) = reorder_batch {
-        let flush = {
-            let mut state = bus.state.lock().unwrap_or_else(|e| e.into_inner());
-            let buf = state
-                .reorder_buffers
-                .entry((pkt.target.clone(), purpose))
-                .or_default();
-            buf.push(pkt);
-            if buf.len() >= batch_size {
-                let mut ready = std::mem::take(buf);
-                ready.reverse();
-                Some(ready)
-            } else {
-                None
-            }
-        };
-        if let Some(ready) = flush {
-            for item in ready {
-                let _ = deliver_one(&slot, bus.cluster_id, item);
-            }
-        }
-        return Ok(());
-    }
+    // Expand duplicate copies BEFORE reordering so Duplicate + Reorder compose cleanly.
+    let mut packets = Vec::with_capacity(copies);
     if copies > 1 {
-        let is_query = matches!(pkt.op, PacketOp::Query(_));
         for _ in 0..(copies - 1) {
-            let dup_op = if is_query {
-                // Keep duplicated queries as genuine InboundItem::Query items.
-                let (dummy_tx, _dummy_rx) = oneshot::channel();
-                PacketOp::Query(dummy_tx)
-            } else {
-                PacketOp::Publication
+            let dup_op = match &pkt.op {
+                PacketOp::Query(shared_tx) => PacketOp::Query(Arc::clone(shared_tx)),
+                PacketOp::Publication => PacketOp::Publication,
             };
-            let dup = PendingPacket {
+            packets.push(PendingPacket {
                 target: pkt.target.clone(),
                 raw_key: pkt.raw_key.clone(),
                 sender_peer: pkt.sender_peer.clone(),
                 payload: pkt.payload.clone(),
                 op: dup_op,
-            };
-            let _ = deliver_one(&slot, bus.cluster_id, dup);
+            });
         }
     }
-    deliver_one(&slot, bus.cluster_id, pkt)
+    packets.push(pkt);
+
+    if let Some(batch_size) = reorder_batch {
+        let flush = {
+            let mut state = bus.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut ready_all = Vec::new();
+            for item in packets {
+                let buf = state
+                    .reorder_buffers
+                    .entry((item.target.clone(), purpose))
+                    .or_default();
+                buf.push(item);
+                if buf.len() >= batch_size {
+                    let mut ready = std::mem::take(buf);
+                    ready.reverse();
+                    ready_all.extend(ready);
+                }
+            }
+            ready_all
+        };
+        for item in flush {
+            let _ = deliver_one(&slot, bus.cluster_id, item);
+        }
+        return Ok(());
+    }
+
+    let mut last_res = Ok(());
+    for item in packets {
+        last_res = deliver_one(&slot, bus.cluster_id, item);
+    }
+    last_res
 }
 
 fn deliver_one(

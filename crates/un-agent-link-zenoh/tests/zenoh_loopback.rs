@@ -18,15 +18,17 @@ use un_agent_link_protocol::envelope::{
 use un_agent_link_protocol::identity::{
     CertSerial, ClusterId, MailboxId, NodeName, RequestId, pubkey_sha256, to_lower_hex,
 };
-use un_agent_link_protocol::payloads::{DeliverKind, DeliverV2, InfoMessageV2, InfoSnapshotV2};
+use un_agent_link_protocol::payloads::{
+    DeliverKind, DeliverV2, InfoMessageV2, InfoSnapshotV2, RenewCommitV2,
+};
 use un_agent_link_protocol::state::{DaemonTrustState, IssuanceSet, RevocationSet};
 use un_agent_link_protocol::{
     AckStatus, AckSubcode, Purpose, ReceiveDecision, VerifiedEnvelopeMeta,
 };
 use un_agent_link_zenoh::{
-    ConnectionMode, DrainOutcome, DualReloadSession, InboundItem, InboundQueuesConfig, KeyExprV2,
-    OutboundSchedulerConfig, PreAuthRateLimitConfig, ReloadBackoffState, TlsCredentials,
-    TransportConfig, TransportController, TransportError, reload_stop_then_rebind,
+    ConnectionMode, DrainOutcome, InboundItem, InboundQueuesConfig, KeyExprV2,
+    OutboundSchedulerConfig, PreAuthRateLimitConfig, PreparedReload, ReloadBackoffState,
+    TlsCredentials, TransportConfig, TransportController, TransportError, reload_stop_then_rebind,
 };
 
 fn now_unix() -> u64 {
@@ -68,6 +70,7 @@ struct LoopbackNode {
     name: NodeName,
     ed: Ed25519Keypair,
     enc: X25519Secret,
+    initial_hash: [u8; 32],
     cert_der: Vec<u8>,
     tls: TlsCredentials,
 }
@@ -97,7 +100,12 @@ impl LoopbackCluster {
         Self::new_with_id(ClusterId(random_bytes::<16>().unwrap()))
     }
 
-    fn issue_node(&self, name: &str, cert_seq: u64) -> LoopbackNode {
+    fn issue_node_with_lineage(
+        &self,
+        name: &str,
+        cert_seq: u64,
+        initial_hash: Option<[u8; 32]>,
+    ) -> LoopbackNode {
         let seed = random_bytes::<32>().unwrap();
         let ed = Ed25519Keypair::from_seed(seed);
         let enc = X25519Secret::generate().unwrap();
@@ -108,10 +116,11 @@ impl LoopbackCluster {
         }
         let serial = CertSerial::from_bytes(sb).unwrap();
         let node_name = NodeName::parse(name).unwrap();
+        let init = initial_hash.unwrap_or_else(|| pubkey_sha256(&ed.public_bytes()));
         let ext = LeafExtV2 {
             enc_x25519_pub: enc.public_bytes(),
             cert_seq,
-            initial_pubkey_sha256: pubkey_sha256(&ed.public_bytes()),
+            initial_pubkey_sha256: init,
         };
         let cert_der = issue_leaf_cert(LeafIssueParams {
             ca_cert_der: &self.ca_der,
@@ -133,9 +142,14 @@ impl LoopbackCluster {
             name: node_name,
             ed,
             enc,
+            initial_hash: init,
             cert_der,
             tls,
         }
+    }
+
+    fn issue_node(&self, name: &str, cert_seq: u64) -> LoopbackNode {
+        self.issue_node_with_lineage(name, cert_seq, None)
     }
 
     fn transport_cfg(
@@ -217,8 +231,28 @@ fn info_snapshot_envelope(
     .encoded
 }
 
+async fn wait_artifact_echo(
+    client: &un_agent_link_zenoh::OutboundClient,
+    key: &KeyExprV2,
+    timeout: Duration,
+) -> Vec<u8> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Ok(bytes) = client
+            .get_unicast(key, vec![1u8; 4], Duration::from_millis(250))
+            .await
+        {
+            return bytes;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "artifact echo did not succeed before timeout"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn mtls_messaging_conformant_wildcard_and_outbound_only() {
+async fn mtls_messaging_verified_wildcard_and_outbound_only() {
     let cluster = LoopbackCluster::new();
     let alpha_keys = cluster.issue_node("alpha", 1);
     let beta_keys = cluster.issue_node("beta", 1);
@@ -299,7 +333,7 @@ async fn mtls_messaging_conformant_wildcard_and_outbound_only() {
         );
     }
 
-    // Bounded wait for gamma's declarations to propagate to alpha and beta.
+    // Verified wildcard discovery: deduplicates & excludes self strictly AFTER verification.
     let (query_nonce, query_bytes) = info_query_envelope(&cluster, &gamma_keys);
     let a_reply = info_snapshot_envelope(&cluster, &alpha_keys, Some(query_nonce));
     let b_reply = info_snapshot_envelope(&cluster, &beta_keys, Some(query_nonce));
@@ -307,8 +341,11 @@ async fn mtls_messaging_conformant_wildcard_and_outbound_only() {
     let cid = cluster.id;
     let now = cluster.now;
     let g_name = gamma_keys.name.clone();
+    let rev = RevocationSet::new();
+    let iss = IssuanceSet::new();
     let wild_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let wild = loop {
+    let verified = loop {
+        let mut rc = ReplayCache::new(16);
         let (_, _, wild_res) = tokio::join!(
             async {
                 if let Ok(Some(q)) =
@@ -326,57 +363,77 @@ async fn mtls_messaging_conformant_wildcard_and_outbound_only() {
                     req.reply.send(b_reply.clone()).unwrap();
                 }
             },
-            gamma_out.get_wildcard_info(query_bytes.clone(), Duration::from_millis(250)),
+            gamma_out.get_wildcard_info_verified(
+                query_bytes.clone(),
+                Duration::from_millis(250),
+                |bytes| {
+                    let ctx = VerifyEnvelopeContext {
+                        expected_purpose: Purpose::Info,
+                        expected_cluster: cid,
+                        local_node: &g_name,
+                        ca_cert_der: &ca_der,
+                        revocations: &rev,
+                        issuances: &iss,
+                        trust_state: DaemonTrustState::Healthy,
+                        now_unix: now,
+                    };
+                    let ReceiveDecision::Accepted { opened, permit } =
+                        receive_envelope(bytes, &ctx, &mut rc, None)
+                    else {
+                        return None;
+                    };
+                    rc.finish(
+                        permit,
+                        CachedOutcome {
+                            status: AckStatus::Ok,
+                            subcode: AckSubcode::None,
+                            detail_cbor: Vec::new(),
+                        },
+                    );
+                    let PayloadV2::Info(info) = opened.payload else {
+                        return None;
+                    };
+                    let InfoMessageV2::Snapshot(snap) = *info else {
+                        return None;
+                    };
+                    (snap.in_reply_to == Some(query_nonce))
+                        .then_some((opened.envelope.sender_node, snap))
+                },
+            ),
         );
         if let Ok(got) = wild_res
-            && got.len() >= 2
+            && got.len() == 2
         {
             break got;
         }
         assert!(
             tokio::time::Instant::now() < wild_deadline,
-            "wildcard discovery did not receive replies from both alpha and beta"
+            "verified wildcard discovery did not receive both alpha and beta"
         );
     };
-    let rev = RevocationSet::new();
-    let iss = IssuanceSet::new();
-    let mut verified_senders = BTreeSet::new();
-    let mut replay = ReplayCache::new(16);
-    for reply in wild {
-        let ctx = VerifyEnvelopeContext {
-            expected_purpose: Purpose::Info,
-            expected_cluster: cid,
-            local_node: &g_name,
-            ca_cert_der: &ca_der,
-            revocations: &rev,
-            issuances: &iss,
-            trust_state: DaemonTrustState::Healthy,
-            now_unix: now,
-        };
-        let ReceiveDecision::Accepted { opened, permit } =
-            receive_envelope(&reply.payload, &ctx, &mut replay, None)
-        else {
-            panic!("wildcard reply failed verification");
-        };
-        replay.finish(
-            permit,
-            CachedOutcome {
-                status: AckStatus::Ok,
-                subcode: AckSubcode::None,
-                detail_cbor: Vec::new(),
-            },
-        );
-        let PayloadV2::Info(info) = opened.payload else {
-            panic!();
-        };
-        let InfoMessageV2::Snapshot(snap) = *info else {
-            panic!("expected InfoSnapshotV2");
-        };
-        assert_eq!(snap.in_reply_to, Some(query_nonce));
-        verified_senders.insert(opened.envelope.sender_node);
-    }
-    assert!(verified_senders.contains(&alpha_keys.name));
-    assert!(verified_senders.contains(&beta_keys.name));
+    let names: BTreeSet<NodeName> = verified.into_iter().map(|(n, _)| n).collect();
+    assert!(names.contains(&alpha_keys.name));
+    assert!(names.contains(&beta_keys.name));
+
+    // get_unicast_verified returns ReplyVerificationFailed when responder replies junk.
+    let art_key = KeyExprV2::artifact(cluster.id, alpha_keys.name.clone());
+    let ((), verify_err) = tokio::join!(
+        async {
+            if let Ok(Some(q)) =
+                tokio::time::timeout(Duration::from_secs(2), alpha_rx.recv_artifact()).await
+                && let InboundItem::Query(req) = q.item
+            {
+                req.reply.send(vec![0xde, 0xad]).unwrap();
+            }
+        },
+        beta_out.get_unicast_verified(&art_key, vec![1u8; 4], Duration::from_secs(2), |_| {
+            Option::<Vec<u8>>::None
+        }),
+    );
+    assert!(matches!(
+        verify_err,
+        Err(TransportError::ReplyVerificationFailed { candidates: 1 })
+    ));
 
     // HPKE deliver beta -> alpha with SignedAckV2.
     let verified_alpha = VerifiedRecipient::select(
@@ -392,7 +449,7 @@ async fn mtls_messaging_conformant_wildcard_and_outbound_only() {
     let deliver_payload = PayloadV2::Deliver(DeliverV2 {
         kind: DeliverKind::Ask,
         transfer_id: random_bytes::<16>().unwrap(),
-        request_id: req_id.clone(),
+        request_id: req_id,
         from_mailbox_id: MailboxId::parse("agent").unwrap(),
         to_mailbox_id: MailboxId::parse("peer").unwrap(),
         body_utf8: "loopback hello".into(),
@@ -484,61 +541,17 @@ async fn mtls_messaging_conformant_wildcard_and_outbound_only() {
     let ack = verify_ack(&ack_res.unwrap(), &sent_ctx, &cluster.ca_der, &rev, now).unwrap();
     assert_eq!(ack.status, AckStatus::Ok);
 
-    // Active-issuer toggle with bounded wait for declaration propagation.
-    alpha.set_active_issuer(true).await.unwrap();
-    let renew_key = KeyExprV2::ca_renew(cluster.id, alpha_keys.name.clone());
-    let renew_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let renew_rep = loop {
-        let ((), rep) = tokio::join!(
-            async {
-                if let Ok(Some(queued)) =
-                    tokio::time::timeout(Duration::from_millis(250), alpha_rx.recv_admin_and_sync())
-                        .await
-                    && let InboundItem::Query(q) = queued.item
-                {
-                    let _ = q.reply.send(vec![7u8; 4]);
-                }
-            },
-            beta_out.get_unicast(&renew_key, vec![1u8; 4], Duration::from_millis(250)),
-        );
-        if let Ok(bytes) = rep {
-            break bytes;
-        }
-        assert!(
-            tokio::time::Instant::now() < renew_deadline,
-            "active-issuer renew endpoint did not propagate"
-        );
-    };
-    assert_eq!(renew_rep, vec![7u8; 4]);
-    alpha.set_active_issuer(false).await.unwrap();
-    let undeclare_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let err = loop {
-        match beta_out
-            .get_unicast(&renew_key, vec![1u8; 4], Duration::from_millis(250))
-            .await
-        {
-            Err(e) => break e,
-            Ok(_) => {
-                assert!(
-                    tokio::time::Instant::now() < undeclare_deadline,
-                    "undeclared renew endpoint still replied"
-                );
-            }
-        }
-    };
-    assert!(err.should_rediscover_active_issuer());
-
     let _ = gamma.drain_and_close(Duration::from_millis(500)).await;
     let _ = beta.drain_and_close(Duration::from_millis(500)).await;
     let _ = alpha.drain_and_close(Duration::from_millis(500)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rogue_ca_same_cluster_id_rejected_both_directions() {
-    // True negative mTLS test: rogue uses the EXACT SAME cluster_id AND node name in ACL.
+async fn rogue_ca_rejected_with_active_responders_and_positive_control() {
     let cluster = LoopbackCluster::new();
     let rogue_cluster = LoopbackCluster::new_with_id(cluster.id);
     let alpha_keys = cluster.issue_node("alpha", 1);
+    let good_keys = cluster.issue_node("good", 1);
     let rogue_keys = rogue_cluster.issue_node("rogue", 1);
 
     let alpha_ep = format!("tls/127.0.0.1:{}", free_loopback_port());
@@ -550,14 +563,45 @@ async fn rogue_ca_same_cluster_id_rejected_both_directions() {
             multicast_address: None,
             multicast_interface: None,
         },
-        BTreeSet::from([rogue_keys.name.clone()]),
+        BTreeSet::from([good_keys.name.clone(), rogue_keys.name.clone()]),
         BTreeSet::new(),
     );
-    let (alpha, _alpha_rx) = TransportController::open(&alpha_cfg, cluster.now)
+    let (alpha, alpha_rx) = TransportController::open(&alpha_cfg, cluster.now)
         .await
         .unwrap();
 
-    // Inbound: rogue -> alpha (even with matching cluster_id and ACL entry!).
+    // Active responder on alpha that answers every admitted artifact query.
+    let alpha_rx_worker = alpha_rx.clone();
+    let alpha_worker = tokio::spawn(async move {
+        let mut count = 0usize;
+        while let Some(q) = alpha_rx_worker.recv_artifact().await {
+            count += 1;
+            if let InboundItem::Query(req) = q.item {
+                let _ = req.reply.send(vec![0xaa; 4]);
+            }
+        }
+        count
+    });
+
+    // Positive control: valid same-CA peer succeeds.
+    let good_cfg = cluster.transport_cfg(
+        &good_keys,
+        ConnectionMode::OutboundOnly {
+            connect: vec![alpha_ep.clone()],
+        },
+        BTreeSet::from([alpha_keys.name.clone()]),
+        BTreeSet::new(),
+    );
+    let (good, _good_rx) = TransportController::open(&good_cfg, cluster.now)
+        .await
+        .unwrap();
+    let art_alpha = KeyExprV2::artifact(cluster.id, alpha_keys.name.clone());
+    assert_eq!(
+        wait_artifact_echo(&good.outbound(), &art_alpha, Duration::from_secs(3)).await,
+        vec![0xaa; 4]
+    );
+
+    // Negative control: rogue CA with active responder on both ends.
     let rogue_ep = format!("tls/127.0.0.1:{}", free_loopback_port());
     let rogue_cfg = rogue_cluster.transport_cfg(
         &rogue_keys,
@@ -571,17 +615,24 @@ async fn rogue_ca_same_cluster_id_rejected_both_directions() {
         BTreeSet::from([alpha_keys.name.clone()]),
         BTreeSet::new(),
     );
-    let (rogue, _rogue_rx) = TransportController::open(&rogue_cfg, rogue_cluster.now)
+    let (rogue, rogue_rx) = TransportController::open(&rogue_cfg, rogue_cluster.now)
         .await
         .unwrap();
+    let rogue_rx_worker = rogue_rx.clone();
+    let rogue_worker = tokio::spawn(async move {
+        let mut count = 0usize;
+        while let Some(q) = rogue_rx_worker.recv_artifact().await {
+            count += 1;
+            if let InboundItem::Query(req) = q.item {
+                let _ = req.reply.send(vec![0xbb; 4]);
+            }
+        }
+        count
+    });
 
     let err_in = rogue
         .outbound()
-        .get_unicast(
-            &KeyExprV2::artifact(cluster.id, alpha_keys.name.clone()),
-            vec![1u8; 4],
-            Duration::from_millis(600),
-        )
+        .get_unicast(&art_alpha, vec![1u8; 4], Duration::from_millis(500))
         .await
         .unwrap_err();
     assert!(matches!(
@@ -589,7 +640,6 @@ async fn rogue_ca_same_cluster_id_rejected_both_directions() {
         TransportError::NoResponder | TransportError::RpcTimeout
     ));
 
-    // Outbound: alpha -> rogue (proves patched zenoh-link-tls rejects foreign CA!).
     let alpha_dial_cfg = cluster.transport_cfg(
         &alpha_keys,
         ConnectionMode::OutboundOnly {
@@ -606,7 +656,7 @@ async fn rogue_ca_same_cluster_id_rejected_both_directions() {
         .get_unicast(
             &KeyExprV2::artifact(cluster.id, rogue_keys.name.clone()),
             vec![1u8; 4],
-            Duration::from_millis(600),
+            Duration::from_millis(500),
         )
         .await
         .unwrap_err();
@@ -617,18 +667,27 @@ async fn rogue_ca_same_cluster_id_rejected_both_directions() {
 
     let _ = alpha_dial.drain_and_close(Duration::from_millis(500)).await;
     let _ = rogue.drain_and_close(Duration::from_millis(500)).await;
+    let _ = good.drain_and_close(Duration::from_millis(500)).await;
     let _ = alpha.drain_and_close(Duration::from_millis(500)).await;
+
+    // Alpha admitted ONLY the positive control request; rogue admitted ZERO.
+    assert_eq!(alpha_worker.await.unwrap(), 1);
+    assert_eq!(rogue_worker.await.unwrap(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn per_cn_acl_revocation_and_v1_isolation() {
+async fn revocation_and_raw_session_acl_with_positive_controls() {
     let cluster = LoopbackCluster::new();
     let alpha_keys = cluster.issue_node("alpha", 1);
     let beta_keys = cluster.issue_node("beta", 1);
-    let peers = BTreeSet::from([alpha_keys.name.clone(), beta_keys.name.clone()]);
+    let gamma_keys = cluster.issue_node("gamma", 1);
+    let all_peers = BTreeSet::from([
+        alpha_keys.name.clone(),
+        beta_keys.name.clone(),
+        gamma_keys.name.clone(),
+    ]);
 
-    let alpha_port = free_loopback_port();
-    let alpha_ep = format!("tls/127.0.0.1:{alpha_port}");
+    let alpha_ep = format!("tls/127.0.0.1:{}", free_loopback_port());
     let alpha_cfg = cluster.transport_cfg(
         &alpha_keys,
         ConnectionMode::ExplicitListen {
@@ -637,14 +696,51 @@ async fn per_cn_acl_revocation_and_v1_isolation() {
             multicast_address: None,
             multicast_interface: None,
         },
-        peers.clone(),
+        all_peers.clone(),
         BTreeSet::new(),
     );
     let (alpha, alpha_rx) = TransportController::open(&alpha_cfg, cluster.now)
         .await
         .unwrap();
+    let worker_rx = alpha_rx.clone();
+    let w1 = tokio::spawn(async move {
+        while let Some(q) = worker_rx.recv_artifact().await {
+            if let InboundItem::Query(req) = q.item {
+                let _ = req.reply.send(vec![0x42; 4]);
+            }
+        }
+    });
 
-    // Raw Zenoh session with valid cluster cert (NO v2 ACL) publishes v1 key.
+    // Positive control: beta reaches alpha BEFORE revocation.
+    let beta_cfg = cluster.transport_cfg(
+        &beta_keys,
+        ConnectionMode::OutboundOnly {
+            connect: vec![alpha_ep.clone()],
+        },
+        all_peers.clone(),
+        BTreeSet::new(),
+    );
+    let (beta, _b_rx) = TransportController::open(&beta_cfg, cluster.now)
+        .await
+        .unwrap();
+    let gamma_cfg = cluster.transport_cfg(
+        &gamma_keys,
+        ConnectionMode::OutboundOnly {
+            connect: vec![alpha_ep.clone()],
+        },
+        all_peers.clone(),
+        BTreeSet::new(),
+    );
+    let (gamma, _g_rx) = TransportController::open(&gamma_cfg, cluster.now)
+        .await
+        .unwrap();
+    let art_alpha = KeyExprV2::artifact(cluster.id, alpha_keys.name.clone());
+    assert_eq!(
+        wait_artifact_echo(&beta.outbound(), &art_alpha, Duration::from_secs(3)).await,
+        vec![0x42; 4]
+    );
+
+    // Raw Zenoh session with beta's cert: v2 positive control works, spoofed v2 put & v1 are ignored.
     let raw_cfg = zenoh::Config::from_json5(
         &serde_json::json!({
             "mode": "peer",
@@ -667,33 +763,40 @@ async fn per_cn_acl_revocation_and_v1_isolation() {
         .to_string(),
     )
     .unwrap();
-    let raw_session = zenoh::open(raw_cfg).await.unwrap();
+    let raw = zenoh::open(raw_cfg).await.unwrap();
+    let beta_info_key = KeyExprV2::info(cluster.id, beta_keys.name.clone()).to_key_string();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        raw.put(&beta_info_key, vec![0x11; 8]).await.unwrap();
+        if let Ok(Some(msg)) =
+            tokio::time::timeout(Duration::from_millis(150), alpha_rx.recv_control()).await
+        {
+            assert!(matches!(msg.item, InboundItem::Publication(_)));
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "raw v2 positive control failed"
+        );
+    }
+    // Now publish spoofed cross-node info (alpha's key using beta's cert) and v1 key.
+    let spoof_key = KeyExprV2::info(cluster.id, alpha_keys.name.clone()).to_key_string();
     let v1_key = format!("ual/c/{}/node/alpha/info", cluster.id.to_hex());
-    raw_session.put(&v1_key, vec![0x99; 8]).await.unwrap();
+    raw.put(&spoof_key, vec![0x22; 8]).await.unwrap();
+    raw.put(&v1_key, vec![0x33; 8]).await.unwrap();
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(alpha_rx.try_recv_control().is_none());
-    let _ = raw_session.close().await;
+    let _ = raw.close().await;
 
-    // Revoking beta cuts off beta from alpha after reload.
-    let beta_cfg = cluster.transport_cfg(
-        &beta_keys,
-        ConnectionMode::OutboundOnly {
-            connect: vec![alpha_ep.clone()],
-        },
-        peers.clone(),
-        BTreeSet::new(),
-    );
-    let (beta, _beta_rx) = TransportController::open(&beta_cfg, cluster.now)
-        .await
-        .unwrap();
+    // Revoke beta and wait until allowed third peer gamma succeeds BEFORE checking beta is blocked.
     let alpha_rev_cfg = cluster.transport_cfg(
         &alpha_keys,
         alpha_cfg.mode.clone(),
-        peers,
+        all_peers,
         BTreeSet::from([beta_keys.name.clone()]),
     );
     let mut backoff = ReloadBackoffState::new(alpha.active_cert_sha256(), 100, 1_000);
-    let (alpha_after, _alpha_rx2, _drain) = reload_stop_then_rebind(
+    let (alpha_after, alpha_rx2, _drain) = reload_stop_then_rebind(
         alpha,
         &alpha_rev_cfg,
         cluster.now,
@@ -703,39 +806,55 @@ async fn per_cn_acl_revocation_and_v1_isolation() {
     )
     .await
     .unwrap();
-    let err = beta
+    let _ = w1.await;
+    let w2_rx = alpha_rx2.clone();
+    let w2 = tokio::spawn(async move {
+        let mut admitted = 0usize;
+        while let Some(q) = w2_rx.recv_artifact().await {
+            admitted += 1;
+            if let InboundItem::Query(req) = q.item {
+                let _ = req.reply.send(vec![0x77; 4]);
+            }
+        }
+        admitted
+    });
+    // Wait for gamma (still allowed) to confirm rebind is live.
+    assert_eq!(
+        wait_artifact_echo(&gamma.outbound(), &art_alpha, Duration::from_secs(3)).await,
+        vec![0x77; 4]
+    );
+    // Now revoked beta must fail.
+    let beta_err = beta
         .outbound()
-        .get_unicast(
-            &KeyExprV2::artifact(cluster.id, alpha_keys.name.clone()),
-            vec![1u8; 4],
-            Duration::from_millis(500),
-        )
+        .get_unicast(&art_alpha, vec![1u8; 4], Duration::from_millis(600))
         .await
         .unwrap_err();
     assert!(matches!(
-        err,
+        beta_err,
         TransportError::NoResponder | TransportError::RpcTimeout
     ));
 
     let _ = beta.drain_and_close(Duration::from_millis(500)).await;
+    let _ = gamma.drain_and_close(Duration::from_millis(500)).await;
     let _ = alpha_after
         .drain_and_close(Duration::from_millis(500))
         .await;
+    let _ = w2.await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn phased_dual_reload_fixed_rebind_and_bad_creds_fail_closed() {
+async fn typestate_dual_reload_with_inflight_drain_commit_and_abort() {
     let cluster = LoopbackCluster::new();
     let alpha_v1 = cluster.issue_node("alpha", 1);
-    let alpha_v2 = cluster.issue_node("alpha", 2);
-    let beta_keys = cluster.issue_node("beta", 1);
-    let peers = BTreeSet::from([alpha_v1.name.clone(), beta_keys.name.clone()]);
+    let alpha_v2 = cluster.issue_node_with_lineage("alpha", 2, Some(alpha_v1.initial_hash));
+    let issuer_keys = cluster.issue_node("issuer", 1);
+    let peers = BTreeSet::from([alpha_v1.name.clone(), issuer_keys.name.clone()]);
 
     // Corrupt credentials MUST fail closed even for OutboundOnly.
     let bad_creds = TlsCredentials::new(
         cluster.ca_pem.clone(),
         alpha_v1.tls.cert_pem.to_vec(),
-        beta_keys.tls.key_pem.to_vec(),
+        issuer_keys.tls.key_pem.to_vec(),
     );
     let bad_cfg = TransportConfig {
         cluster_id: cluster.id,
@@ -756,12 +875,30 @@ async fn phased_dual_reload_fixed_rebind_and_bad_creds_fail_closed() {
             .is_err()
     );
 
-    // Phased DualReloadSession on an ephemeral listener:
-    // prepare -> swap_and_drain -> commit -> finish -> verify post-reload traffic & issuer role!
+    // Start issuer node accepting CaRenewCommit.
+    let issuer_ep = format!("tls/127.0.0.1:{}", free_loopback_port());
+    let issuer_cfg = cluster.transport_cfg(
+        &issuer_keys,
+        ConnectionMode::ExplicitListen {
+            listen: vec![issuer_ep.clone()],
+            multicast: false,
+            multicast_address: None,
+            multicast_interface: None,
+        },
+        peers.clone(),
+        BTreeSet::new(),
+    );
+    let (issuer, issuer_rx) = TransportController::open(&issuer_cfg, cluster.now)
+        .await
+        .unwrap();
+    issuer.set_active_issuer(true).await.unwrap();
+
+    // Start alpha v1 on ephemeral port.
+    let alpha_ep_v1 = format!("tls/127.0.0.1:{}", free_loopback_port());
     let alpha_cfg_v1 = cluster.transport_cfg(
         &alpha_v1,
         ConnectionMode::ExplicitListen {
-            listen: vec!["tls/127.0.0.1:0".into()],
+            listen: vec![alpha_ep_v1.clone()],
             multicast: false,
             multicast_address: None,
             multicast_interface: None,
@@ -772,13 +909,12 @@ async fn phased_dual_reload_fixed_rebind_and_bad_creds_fail_closed() {
     let (alpha, alpha_rx) = TransportController::open(&alpha_cfg_v1, cluster.now)
         .await
         .unwrap();
-    alpha.set_active_issuer(true).await.unwrap();
-
-    let new_ep = format!("tls/127.0.0.1:{}", free_loopback_port());
+    let alpha_ep_v2 = format!("tls/127.0.0.1:{}", free_loopback_port());
     let alpha_cfg_v2 = cluster.transport_cfg(
         &alpha_v2,
-        ConnectionMode::ExplicitListen {
-            listen: vec![new_ep.clone()],
+        ConnectionMode::ExplicitBoth {
+            listen: vec![alpha_ep_v2],
+            connect: vec![issuer_ep],
             multicast: false,
             multicast_address: None,
             multicast_interface: None,
@@ -788,63 +924,92 @@ async fn phased_dual_reload_fixed_rebind_and_bad_creds_fail_closed() {
     );
     let mut backoff = ReloadBackoffState::new(alpha.active_cert_sha256(), 100, 1_000);
     backoff.set_persisted_cert_sha256(alpha_v2.tls.cert_fingerprint_sha256());
+    backoff.set_persisted_acl_sha256(alpha_cfg_v2.acl_fingerprint_sha256());
 
-    let (mut reload, alpha_rx_v2) =
-        DualReloadSession::prepare(alpha, &alpha_cfg_v2, cluster.now, &mut backoff, 100)
+    // First verify PreparedReload::abort() keeps old session alive.
+    let (prep_abort, _unused_rx) =
+        PreparedReload::prepare(alpha, &alpha_cfg_v2, cluster.now, &mut backoff, 100)
             .await
             .map_err(|b| b.1)
             .unwrap();
-    assert!(reload.replacement().is_active_issuer());
-    // Drain old session BEFORE finishing/committing.
-    let outcome = reload.swap_and_drain(Duration::from_secs(1)).await.unwrap();
-    assert_eq!(outcome, DrainOutcome::Complete);
-    drop(alpha_rx);
-    let (alpha_v2_ctrl, _done) = reload.finish(&mut backoff).await.unwrap();
-    assert!(!backoff.has_credential_mismatch());
-    assert!(alpha_v2_ctrl.is_active_issuer());
+    let alpha = prep_abort
+        .abort(Duration::from_millis(500), &mut backoff, 100)
+        .await;
+    assert_eq!(backoff.consecutive_failures(), 1);
+    alpha.set_active_issuer(true).await.unwrap();
 
-    // Beta connects to the replacement session and completes an active-issuer renew query.
-    let beta_cfg = cluster.transport_cfg(
-        &beta_keys,
-        ConnectionMode::OutboundOnly {
-            connect: vec![new_ep],
-        },
-        peers.clone(),
-        BTreeSet::new(),
-    );
-    let (beta, _beta_rx) = TransportController::open(&beta_cfg, cluster.now)
-        .await
-        .unwrap();
-    let renew_key = KeyExprV2::ca_renew(cluster.id, alpha_v2.name.clone());
-    let beta_out = beta.outbound();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    let got_reply = loop {
+    // Now execute full §3.4 flow: prepare -> swap_and_drain (with in-flight query!) ->
+    // RenewCommitV2 on replacement -> finish.
+    let (prepared, _alpha_rx_v2) =
+        PreparedReload::prepare(alpha, &alpha_cfg_v2, cluster.now, &mut backoff, 200)
+            .await
+            .map_err(|b| b.1)
+            .unwrap();
+    assert!(prepared.replacement().is_active_issuer());
+    let (swapped, drain_outcome, drain_err) = prepared.swap_and_drain(Duration::from_secs(1)).await;
+    assert!(drain_err.is_none());
+    assert_eq!(drain_outcome, DrainOutcome::Complete);
+    drop(alpha_rx);
+
+    // Send a real signed RenewCommitV2 on swapped.replacement().outbound() BEFORE finish().
+    let commit_payload = PayloadV2::CaRenewCommit(RenewCommitV2 {
+        renewal_id: random_bytes::<16>().unwrap(),
+        new_cert_sha256: alpha_v2.tls.cert_fingerprint_sha256(),
+    });
+    let sealed_commit = seal_envelope(SealEnvelopeParams {
+        cluster_id: cluster.id,
+        sender_node: &alpha_v2.name,
+        sender_cert_der: &alpha_v2.cert_der,
+        sender_key: &alpha_v2.ed,
+        target: EnvelopeTarget::UnencryptedNode(&issuer_keys.name),
+        allow_artifact_compression: false,
+        issued_at: cluster.now,
+        ttl_secs: 60,
+        nonce: None,
+        payload: &commit_payload,
+    })
+    .unwrap();
+    let commit_key = KeyExprV2::ca_renew_commit(cluster.id, issuer_keys.name.clone());
+    let new_out = swapped.replacement().outbound();
+    let commit_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let commit_reply = loop {
         let ((), rep) = tokio::join!(
             async {
                 if let Ok(Some(queued)) = tokio::time::timeout(
                     Duration::from_millis(250),
-                    alpha_rx_v2.recv_admin_and_sync(),
+                    issuer_rx.recv_admin_and_sync(),
                 )
                 .await
                     && let InboundItem::Query(q) = queued.item
                 {
-                    let _ = q.reply.send(vec![9u8; 4]);
+                    assert_eq!(queued.purpose, Purpose::CaRenewCommit);
+                    let _ = q.reply.send(vec![1u8; 4]);
                 }
             },
-            beta_out.get_unicast(&renew_key, vec![1u8; 4], Duration::from_millis(250)),
+            new_out.get_unicast(
+                &commit_key,
+                sealed_commit.encoded.clone(),
+                Duration::from_millis(250),
+            ),
         );
         if let Ok(bytes) = rep {
             break bytes;
         }
         assert!(
-            tokio::time::Instant::now() < deadline,
-            "beta did not reach reloaded alpha active-issuer renew endpoint"
+            tokio::time::Instant::now() < commit_deadline,
+            "RenewCommitV2 did not reach issuer before finish()"
         );
     };
-    assert_eq!(got_reply, vec![9u8; 4]);
+    assert_eq!(commit_reply, vec![1u8; 4]);
 
-    let _ = beta.drain_and_close(Duration::from_millis(500)).await;
-    let _ = alpha_v2_ctrl
+    let finished = swapped.finish(&mut backoff).await;
+    assert!(finished.old_close_error.is_none());
+    assert!(!backoff.has_config_mismatch());
+    assert!(finished.controller.is_active_issuer());
+
+    let _ = issuer.drain_and_close(Duration::from_millis(500)).await;
+    let _ = finished
+        .controller
         .drain_and_close(Duration::from_millis(500))
         .await;
 }

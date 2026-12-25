@@ -55,6 +55,7 @@ pub struct TransportDiagnostics {
     pub queues: InboundMetricsSnapshot,
     pub outbound: OutboundMetrics,
     pub active_cert_sha256: [u8; 32],
+    pub active_acl_sha256: [u8; 32],
     pub is_active_issuer: bool,
     pub malformed_key_drops: u64,
     pub draining_drops: u64,
@@ -422,6 +423,7 @@ pub struct OutboundClient {
     is_outbound_only: bool,
     session: zenoh::Session,
     scheduler: Arc<OutboundScheduler>,
+    draining: Arc<AtomicBool>,
 }
 
 impl OutboundClient {
@@ -441,8 +443,16 @@ impl OutboundClient {
         self.scheduler.metrics()
     }
 
+    fn ensure_active(&self) -> Result<(), TransportError> {
+        if self.draining.load(Ordering::Acquire) {
+            return Err(TransportError::Draining);
+        }
+        Ok(())
+    }
+
     /// Publishes an `InfoSnapshotV2` envelope to `ual/v2/c/<cluster_id>/node/<self>/info`.
     pub async fn put_info(&self, payload: Vec<u8>) -> Result<(), TransportError> {
+        self.ensure_active()?;
         let max = Purpose::Info.max_encoded_envelope_bytes();
         if payload.len() > max {
             return Err(TransportError::SizeLimit {
@@ -486,6 +496,7 @@ impl OutboundClient {
     where
         F: FnMut(&[u8]) -> Option<T> + Send,
     {
+        self.ensure_active()?;
         if key.cluster_id != self.cluster_id {
             return Err(TransportError::InvalidKey("cluster_id mismatch"));
         }
@@ -540,6 +551,9 @@ impl OutboundClient {
                         return Ok(accepted);
                     }
                 }
+                if seen > 0 {
+                    return Err(TransportError::ReplyVerificationFailed { candidates: seen });
+                }
                 if let Some(actual) = oversize_seen {
                     return Err(TransportError::ReplySizeLimit {
                         actual,
@@ -551,6 +565,64 @@ impl OutboundClient {
             .await
     }
 
+    /// Sends a wildcard `node/*/info` query, runs `verify` on each sized candidate,
+    /// and deduplicates + excludes self strictly using the **verified** `sender_node` (§3.1).
+    pub async fn get_wildcard_info_verified<T, F>(
+        &self,
+        payload: Vec<u8>,
+        rpc_timeout: Duration,
+        mut verify: F,
+    ) -> Result<Vec<(NodeName, T)>, TransportError>
+    where
+        F: FnMut(&[u8]) -> Option<(NodeName, T)>,
+    {
+        self.ensure_active()?;
+        let max = Purpose::Info.max_encoded_envelope_bytes();
+        if payload.len() > max {
+            return Err(TransportError::SizeLimit {
+                purpose: Purpose::Info,
+                actual: payload.len(),
+                max,
+            });
+        }
+        let _global = self.scheduler.acquire_global_permit(None).await?;
+        let wild_key = KeyExprV2::info_wildcard(self.cluster_id).to_key_string();
+        let replies = self
+            .session
+            .get(&wild_key)
+            .target(zenoh::query::QueryTarget::All)
+            .consolidation(zenoh::query::ConsolidationMode::None)
+            .payload(payload)
+            .timeout(rpc_timeout)
+            .await
+            .map_err(|e| TransportError::Backend(format!("zenoh wildcard get failed: {e}")))?;
+        let max_rep = max_reply_bytes(Purpose::Info);
+        let mut seen_verified = HashSet::new();
+        let mut out = Vec::new();
+        let mut inspected = 0usize;
+        while out.len() < MAX_WILDCARD_REPLIES && inspected < MAX_WILDCARD_REPLIES * 4 {
+            let Ok(reply) = replies.recv_async().await else {
+                break;
+            };
+            let Ok(sample) = reply.result() else {
+                continue;
+            };
+            inspected += 1;
+            if sample.payload().len() > max_rep {
+                continue;
+            }
+            let bytes = sample.payload().to_bytes();
+            let Some((verified_node, val)) = verify(bytes.as_ref()) else {
+                continue;
+            };
+            if verified_node == self.local_node || !seen_verified.insert(verified_node.clone()) {
+                continue;
+            }
+            out.push((verified_node, val));
+        }
+        Ok(out)
+    }
+
     /// Sends a wildcard `node/*/info` query bounded by global outbound concurrency,
     /// excluding self, checking payload length before copying, and capping to one
     /// reply per responder key and `MAX_WILDCARD_REPLIES` total (§3.1, §4.3).
@@ -559,6 +631,7 @@ impl OutboundClient {
         payload: Vec<u8>,
         rpc_timeout: Duration,
     ) -> Result<Vec<WildcardReply>, TransportError> {
+        self.ensure_active()?;
         let max = Purpose::Info.max_encoded_envelope_bytes();
         if payload.len() > max {
             return Err(TransportError::SizeLimit {
@@ -598,10 +671,10 @@ impl OutboundClient {
             let Some(node) = key.destination_node() else {
                 continue;
             };
-            if node == &self.local_node || !seen_nodes.insert(node.clone()) {
+            if sample.payload().len() > max_rep {
                 continue;
             }
-            if sample.payload().len() > max_rep {
+            if node == &self.local_node || !seen_nodes.insert(node.clone()) {
                 continue;
             }
             let bytes = sample.payload().to_bytes().to_vec();
@@ -625,6 +698,7 @@ pub struct TransportController {
     is_outbound_only: bool,
     listen_endpoints: Vec<String>,
     active_cert_sha256: [u8; 32],
+    active_acl_sha256: [u8; 32],
     session: zenoh::Session,
     queues: InboundQueueSet<InboundItem>,
     pre_auth: Arc<PreAuthPeerLimiter>,
@@ -659,7 +733,8 @@ impl TransportController {
         let drain = Arc::new(DrainTracker::new());
         let draining = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(TransportCounters::default());
-        let active_cert_sha256 = cfg.tls.cert_fingerprint_sha256();
+        let active_cert_sha256 = cfg.tls.cert_fingerprint_sha256_strict()?;
+        let active_acl_sha256 = cfg.acl_fingerprint_sha256();
         let is_outbound_only = cfg.mode.is_outbound_only();
         let listen_endpoints = match &cfg.mode {
             ConnectionMode::Auto { .. } => vec!["tls/0.0.0.0:0".to_owned()],
@@ -733,8 +808,11 @@ impl TransportController {
                         sub_queues.control.record_oversize();
                         return;
                     }
-                    // Global per-purpose ingress cap (Zenoh 1.10.2 callbacks do not expose peer ID).
-                    let peer_id = TransportPeerId("zenoh:ingress:info-pub".into());
+                    // Keyed by ACL-bound sender node segment for per-peer pre-auth fairness.
+                    let peer_id = match parsed.destination_node() {
+                        Some(node) => TransportPeerId(format!("zenoh:info-pub:{node}")),
+                        None => TransportPeerId("zenoh:ingress:info-pub".into()),
+                    };
                     if !sub_pre_auth.allow(&peer_id) {
                         sub_queues.control.record_rate_limited();
                         return;
@@ -765,6 +843,7 @@ impl TransportController {
             is_outbound_only,
             listen_endpoints,
             active_cert_sha256,
+            active_acl_sha256,
             session,
             queues,
             pre_auth,
@@ -789,6 +868,7 @@ impl TransportController {
             is_outbound_only: self.is_outbound_only,
             session: self.session.clone(),
             scheduler: Arc::clone(&self.scheduler),
+            draining: Arc::clone(&self.draining),
         }
     }
 
@@ -808,6 +888,10 @@ impl TransportController {
         self.active_cert_sha256
     }
 
+    pub const fn active_acl_sha256(&self) -> [u8; 32] {
+        self.active_acl_sha256
+    }
+
     pub fn is_active_issuer(&self) -> bool {
         self.active_issuer.load(Ordering::Acquire)
     }
@@ -823,6 +907,7 @@ impl TransportController {
             queues: self.queues.metrics_snapshot(),
             outbound: self.scheduler.metrics(),
             active_cert_sha256: self.active_cert_sha256,
+            active_acl_sha256: self.active_acl_sha256,
             is_active_issuer: self.is_active_issuer(),
             malformed_key_drops: self.counters.malformed_key_drops.load(Ordering::Relaxed),
             draining_drops: self.counters.draining_drops.load(Ordering::Relaxed),
@@ -837,6 +922,9 @@ impl TransportController {
     pub async fn set_active_issuer(&self, active: bool) -> Result<(), TransportError> {
         let mut regs = self.regs.lock().await;
         if active {
+            if self.draining.load(Ordering::Acquire) {
+                return Err(TransportError::Draining);
+            }
             if self.is_outbound_only {
                 return Err(TransportError::InvalidConfig(
                     "outbound-only node cannot register active-issuer queryables",
@@ -953,9 +1041,12 @@ impl TransportController {
         self,
         drain_timeout: Duration,
     ) -> Result<DrainOutcome, TransportError> {
-        let _ = self.begin_drain().await;
+        let drain_err = self.begin_drain().await.err();
         let outcome = self.wait_drained(drain_timeout).await;
-        self.close().await?;
+        let close_res = self.close().await;
+        if let Some(err) = close_res.err().or(drain_err) {
+            return Err(err);
+        }
         Ok(outcome)
     }
 
@@ -963,6 +1054,14 @@ impl TransportController {
     #[cfg(any(test, feature = "test-helpers"))]
     pub const fn raw_session(&self) -> &zenoh::Session {
         &self.session
+    }
+}
+
+impl Drop for TransportController {
+    fn drop(&mut self) {
+        // Ensure workers holding InboundReceivers never hang indefinitely on dropped controller.
+        self.draining.store(true, Ordering::Release);
+        self.queues.close_all();
     }
 }
 
@@ -1047,18 +1146,33 @@ async fn declare_v2_queryable(
         .map_err(|e| TransportError::Backend(format!("declare queryable failed: {e}")))
 }
 
-/// Phased dual-session reload handle implementing the exact normative sequence from §3.4:
-/// 1. `prepare` — open replacement TLS session alongside old session (preserving issuer role).
-/// 2. `swap_and_drain` — stop admission on old session and drain old in-flight queries.
-/// 3. Caller sends `RenewCommitV2` using `self.replacement().outbound()`.
-/// 4. `finish` — close old session and record active cert fingerprint on backoff state.
-pub struct DualReloadSession {
+/// Stage 1 of typestate dual-session reload (§3.4).
+///
+/// Rollback via `abort()` is ONLY available before calling `swap_and_drain()`, which
+/// irreversibly stops admission on `old` and returns `SwappedReload`.
+pub struct PreparedReload {
     old: TransportController,
     new: TransportController,
-    last_drain: Option<DrainOutcome>,
 }
 
-impl DualReloadSession {
+/// Stage 2 of typestate dual-session reload (§3.4): `old` has stopped admission and drained.
+/// Caller sends `RenewCommitV2` via `self.replacement().outbound()`, then calls `finish()`.
+/// No `abort()` is provided because `old` cannot be resumed once drained.
+pub struct SwappedReload {
+    old: TransportController,
+    new: TransportController,
+    drain: DrainOutcome,
+}
+
+/// Outcome of completing a dual-session reload. Always returns the live replacement
+/// controller even if closing the old session returned an error.
+pub struct FinishedReload {
+    pub controller: TransportController,
+    pub drain: DrainOutcome,
+    pub old_close_error: Option<TransportError>,
+}
+
+impl PreparedReload {
     pub async fn prepare(
         old: TransportController,
         new_cfg: &TransportConfig,
@@ -1079,47 +1193,40 @@ impl DualReloadSession {
             backoff.record_failure(now_ms);
             return Err(Box::new((old, err)));
         }
-        Ok((
-            Self {
-                old,
-                new,
-                last_drain: None,
-            },
-            new_rx,
-        ))
+        Ok((Self { old, new }, new_rx))
     }
 
-    /// Replacement controller to hand to daemon workers and `RenewCommitV2`.
+    /// Replacement controller before swap.
     pub const fn replacement(&self) -> &TransportController {
         &self.new
     }
 
-    /// Stops admission on the old session and waits for its in-flight requests to drain.
-    /// Call this BEFORE sending `RenewCommitV2` on `self.replacement().outbound()` (§3.4).
+    /// Stops admission on `old`, re-syncs issuer role if it changed after `prepare()`,
+    /// drains `old`, and transitions irreversibly to `SwappedReload` (§3.4).
     pub async fn swap_and_drain(
-        &mut self,
-        drain_timeout: Duration,
-    ) -> Result<DrainOutcome, TransportError> {
-        let _ = self.old.begin_drain().await;
-        let outcome = self.old.wait_drained(drain_timeout).await;
-        self.last_drain = Some(outcome);
-        Ok(outcome)
-    }
-
-    /// Closes the old session and updates `backoff` with the new active certificate fingerprint.
-    pub async fn finish(
         self,
-        backoff: &mut ReloadBackoffState,
-    ) -> Result<(TransportController, DrainOutcome), TransportError> {
-        let outcome = self.last_drain.unwrap_or(DrainOutcome::Complete);
-        let new_fp = self.new.active_cert_sha256();
-        let close_res = self.old.close().await;
-        backoff.record_success(new_fp);
-        close_res?;
-        Ok((self.new, outcome))
+        drain_timeout: Duration,
+    ) -> (SwappedReload, DrainOutcome, Option<TransportError>) {
+        let old_was_issuer = self.old.is_active_issuer();
+        let mut drain_err = self.old.begin_drain().await.err();
+        if old_was_issuer != self.new.is_active_issuer()
+            && let Err(e) = self.new.set_active_issuer(old_was_issuer).await
+        {
+            drain_err.get_or_insert(e);
+        }
+        let drain = self.old.wait_drained(drain_timeout).await;
+        (
+            SwappedReload {
+                old: self.old,
+                new: self.new,
+                drain,
+            },
+            drain,
+            drain_err,
+        )
     }
 
-    /// Aborts the reload before commit, draining the replacement and retaining the old session.
+    /// Aborts before swap: drains the unused replacement and retains the live `old` controller.
     pub async fn abort(
         self,
         drain_timeout: Duration,
@@ -1129,6 +1236,31 @@ impl DualReloadSession {
         let _ = self.new.drain_and_close(drain_timeout).await;
         backoff.record_failure(now_ms);
         self.old
+    }
+}
+
+impl SwappedReload {
+    /// Replacement controller to hand to daemon workers and `RenewCommitV2`.
+    pub const fn replacement(&self) -> &TransportController {
+        &self.new
+    }
+
+    pub const fn drain_outcome(&self) -> DrainOutcome {
+        self.drain
+    }
+
+    /// Closes the old session, records active cert + ACL fingerprints on `backoff`,
+    /// and ALWAYS returns the live replacement controller.
+    pub async fn finish(self, backoff: &mut ReloadBackoffState) -> FinishedReload {
+        let new_cert = self.new.active_cert_sha256();
+        let new_acl = self.new.active_acl_sha256();
+        let old_close_error = self.old.close().await.err();
+        backoff.record_success_with_acl(new_cert, new_acl);
+        FinishedReload {
+            controller: self.new,
+            drain: self.drain,
+            old_close_error,
+        }
     }
 }
 
@@ -1177,6 +1309,6 @@ pub async fn reload_stop_then_rebind(
             source,
         });
     }
-    backoff.record_success(new.active_cert_sha256());
+    backoff.record_success_with_acl(new.active_cert_sha256(), new.active_acl_sha256());
     Ok((new, new_rx, outcome))
 }

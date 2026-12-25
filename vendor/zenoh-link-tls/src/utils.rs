@@ -346,16 +346,10 @@ impl<'a> TlsClientConfig<'a> {
             None => TLS_CLOSE_LINK_ON_EXPIRATION_DEFAULT,
         };
 
-        // Use custom root CA exclusively when configured; fall back to Web PKI roots otherwise.
-        let root_cert_store = if let Some(custom_root_cert) = load_trust_anchors(config)? {
-            tracing::debug!("Loading user-generated certificates only.");
-            custom_root_cert
-        } else {
-            tracing::debug!("Loading default Web PKI certificates.");
-            RootCertStore {
-                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-            }
-        };
+        // Modified in UN-AgentLink workspace (Apache-2.0): when a custom root CA is
+        // configured, trust ONLY that CA instead of mixing default Web PKI roots.
+        // Remove once upgrading to an Eclipse Zenoh release containing upstream PR #2766.
+        let root_cert_store = load_client_root_store(config)?;
 
         // Install ring based rustls CryptoProvider.
         rustls::crypto::ring::default_provider()
@@ -604,4 +598,41 @@ pub fn get_tls_host<'a>(address: &'a Address<'a>) -> ZResult<&'a str> {
 
 pub fn get_tls_server_name<'a>(address: &'a Address<'a>) -> ZResult<ServerName<'a>> {
     Ok(ServerName::try_from(get_tls_host(address)?).map_err(|e| zerror!(e))?)
+}
+
+fn load_client_root_store(config: &Config<'_>) -> ZResult<RootCertStore> {
+    if let Some(custom_root_cert) = load_trust_anchors(config)? {
+        tracing::debug!("Loading user-generated certificates only.");
+        Ok(custom_root_cert)
+    } else {
+        tracing::debug!("Loading default Web PKI certificates.");
+        Ok(RootCertStore {
+            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zenoh_protocol::core::EndPoint;
+
+    #[test]
+    fn custom_root_ca_excludes_webpki_roots() {
+        let default_ep = EndPoint::new("tls", "127.0.0.1:1", "", "").unwrap();
+        let webpki_only = load_client_root_store(&default_ep.config()).unwrap();
+        assert!(webpki_only.len() > 100);
+        assert_eq!(webpki_only.len(), webpki_roots::TLS_SERVER_ROOTS.len());
+
+        // When a custom root CA parameter is supplied, Web PKI roots are NOT loaded:
+        // non-PEM input yields 0 roots (never WebPKI roots), and invalid base64 errors.
+        let encoded =
+            parameters::from_iter([(TLS_ROOT_CA_CERTIFICATE_BASE64, "bm90LWEtY2VydA==")].into_iter());
+        let custom_ep = EndPoint::new("tls", "127.0.0.1:1", "", encoded.as_str()).unwrap();
+        assert_eq!(load_client_root_store(&custom_ep.config()).unwrap().len(), 0);
+
+        let bad_b64 = parameters::from_iter([(TLS_ROOT_CA_CERTIFICATE_BASE64, "!!!invalid!!!")].into_iter());
+        let bad_ep = EndPoint::new("tls", "127.0.0.1:1", "", bad_b64.as_str()).unwrap();
+        assert!(load_client_root_store(&bad_ep.config()).is_err());
+    }
 }

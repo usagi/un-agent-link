@@ -1,8 +1,14 @@
-# ⚠️ WARNING ⚠️
+# zenoh-link-tls (temporary workspace patch)
 
-This crate is intended for Zenoh's internal use.
-It is not guaranteed that the API will remain unchanged in any version, including patch updates.
-It is highly recommended to depend solely on the zenoh and zenoh-ext crates and to utilize their public APIs.
+Vendored copy of `zenoh-link-tls 1.10.2` (`EPL-2.0 OR Apache-2.0`, Apache-2.0 selected).
 
-- [Click here for Zenoh's main repository](https://github.com/eclipse-zenoh/zenoh)
-- [Click here for Zenoh's documentation](https://zenoh.io)
+## Local modification
+
+- `src/utils.rs` (`TlsClientConfig::new`): when a custom `root_ca_certificate` /
+  `root_ca_certificate_base64` is configured, load only that CA into `RootCertStore`
+  instead of merging `webpki_roots::TLS_SERVER_ROOTS`.
+
+## Removal condition
+
+Remove this directory and `[patch.crates-io]` once upgrading to an Eclipse Zenoh
+release that includes upstream PR #2766 (`transport.link.tls.use_public_pki = false`).

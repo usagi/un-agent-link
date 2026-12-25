@@ -265,19 +265,18 @@ fn strict_endpoint_and_credential_validation() {
         7447
     );
     assert_eq!(
-        validate_tls_endpoint("tls/[::1]:7447", false).unwrap(),
-        7447
-    );
-    assert_eq!(
         validate_tls_endpoint("tls/peer-1.example:7447", false).unwrap(),
         7447
     );
 
-    // Parameter overrides & invalid forms MUST be rejected.
+    // Parameter overrides, IPv6 bracketed literals, numeric-tail hosts, and invalid forms MUST be rejected.
     let bad = [
         ("tls/0.0.0.0:7447#enable_mtls=false", true),
         ("tls/127.0.0.1:7447?foo=bar", false),
         ("tls/127.0.0.1:0", false),
+        ("tls/[::1]:7447", false),
+        ("tls/256.1.1.1:7447", false),
+        ("tls/1:7447", false),
         ("tcp/127.0.0.1:7447", true),
         ("tls/user@127.0.0.1:7447", false),
         ("tls/127.0.0.1:007447", false),
@@ -588,19 +587,39 @@ async fn multi_consumer_queue_no_lost_wakeup() {
         clock,
     ));
     let mut handles = Vec::new();
-    for _ in 0..4 {
+    let ready = Arc::new(tokio::sync::Barrier::new(5));
+    let received_tx = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    for worker_id in 0..4usize {
         let qc = Arc::clone(&q);
+        let r = Arc::clone(&ready);
+        let seen = Arc::clone(&received_tx);
         handles.push(tokio::spawn(async move {
+            r.wait().await;
             let mut count = 0usize;
-            while qc.recv().await.is_some() {
+            while let Some(item) = qc.recv().await {
+                seen.lock().await.push((worker_id, item.item));
                 count += 1;
             }
             count
         }));
     }
+    ready.wait().await;
     tokio::task::yield_now().await;
     for i in 0..40u8 {
         q.try_enqueue(Purpose::Deliver, 1, i).unwrap();
+    }
+    // Wait until ALL 40 items are drained BEFORE closing the queue, proving
+    // wakeups happen without relying on `close()`'s notify_waiters().
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if received_tx.lock().await.len() == 40 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < drain_deadline,
+            "multi-consumer queue lost wakeup before close"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     q.close();
     let mut total = 0usize;
@@ -796,11 +815,17 @@ async fn in_memory_protocol_v2_roundtrip_duplicate_query_and_faults() {
     let env1 = build_info_envelope(&cluster, &alpha_keys);
     let env2 = build_info_envelope(&cluster, &alpha_keys);
 
-    // Duplicate fault on a Deliver query MUST deliver genuine InboundItem::Query items.
-    bus.set_faults(FaultPlan::new(vec![FaultAction::Duplicate {
-        purpose: Some(Purpose::Deliver),
-        copies: 2,
-    }]));
+    // Duplicate + Reorder compose together AND replying to the first copy succeeds.
+    bus.set_faults(FaultPlan::new(vec![
+        FaultAction::Duplicate {
+            purpose: Some(Purpose::Deliver),
+            copies: 2,
+        },
+        FaultAction::Reorder {
+            purpose: Purpose::Deliver,
+            batch_size: 2,
+        },
+    ]));
     let (req_id, env_bytes, sent_ctx) =
         build_deliver_envelope(&cluster, &beta_keys, &alpha_keys, "hello v2");
     let deliver_key = KeyExprV2::deliver(cluster.id, alpha_keys.name.clone());
@@ -852,7 +877,8 @@ async fn in_memory_protocol_v2_roundtrip_duplicate_query_and_faults() {
             request_hash: opened.request_hash,
             issued_at: opened.envelope.issued_at,
         };
-        let (ack, _ack_bytes) = sign_ack(
+        // First copy succeeds in replying via the shared first-winner ReplyHandle.
+        let (ack, ack_bytes) = sign_ack(
             &meta,
             &alpha_name,
             &alpha_cert,
@@ -871,9 +897,9 @@ async fn in_memory_protocol_v2_roundtrip_duplicate_query_and_faults() {
                 detail_cbor: ack.detail_cbor,
             },
         );
-        drop(first_q.reply);
+        first_q.reply.send(ack_bytes).unwrap();
 
-        // Second query (real caller) hits ReplayCache::Cached and still receives SignedAckV2.
+        // Second copy hits ReplayCache::Cached; second reply returns Err("reply already sent").
         let q2 = alpha.recv_deliver().await.unwrap();
         let InboundItem::Query(second_q) = q2.item else {
             panic!("expected second query");
@@ -894,7 +920,7 @@ async fn in_memory_protocol_v2_roundtrip_duplicate_query_and_faults() {
             outcome.detail_cbor,
         )
         .unwrap();
-        second_q.reply.send(ack2_bytes).unwrap();
+        assert!(second_q.reply.send(ack2_bytes).is_err());
         alpha
     });
 
@@ -981,7 +1007,14 @@ async fn active_issuer_ack_preservation_and_reload_backoff_snapshot() {
         .await
         .unwrap_err();
     assert!(matches!(err, TransportError::NoResponder));
-    assert!(err.should_rediscover_active_issuer());
+    // Raw NoResponder / RpcTimeout do NOT return true from should_rediscover_active_issuer();
+    // callers must classify renewal errors with classify_active_issuer_reply(purpose, ...).
+    assert!(!err.should_rediscover_active_issuer());
+    assert!(
+        classify_active_issuer_reply(Purpose::CaRenew, Err(err))
+            .unwrap_err()
+            .should_rediscover_active_issuer()
+    );
 
     // Preserve detail_cbor in NotActiveIssuer classification.
     let cluster = TestCluster::new();
@@ -1107,6 +1140,20 @@ async fn active_issuer_ack_preservation_and_reload_backoff_snapshot() {
     restored.record_success(fp_v3);
     assert!(!restored.has_credential_mismatch());
     assert_eq!(restored.consecutive_failures(), 0);
+    // ACL-only change triggers config mismatch even when cert matches.
+    let new_acl = sha256(b"acl-v2");
+    restored.set_persisted_acl_sha256(new_acl);
+    assert!(!restored.has_credential_mismatch());
+    assert!(restored.has_acl_mismatch());
+    assert!(restored.has_config_mismatch());
+    restored.record_success_with_acl(fp_v3, new_acl);
+    assert!(!restored.has_config_mismatch());
+    // Restart snapshot clears active fingerprints and clamps retry deadline.
+    restored.record_failure(10_000);
+    let restarted = ReloadBackoffState::from_snapshot_for_restart(restored.snapshot(), 500);
+    assert_eq!(restarted.active_cert_sha256(), None);
+    assert_eq!(restarted.active_acl_sha256(), None);
+    assert_eq!(restarted.next_retry_at_ms(), Some(10_500));
     // mark_inactive triggers mismatch again.
     restored.mark_inactive();
     assert!(restored.has_credential_mismatch());

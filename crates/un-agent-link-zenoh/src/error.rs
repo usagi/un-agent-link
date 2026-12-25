@@ -68,6 +68,12 @@ pub enum TransportError {
     #[error("outbound destination registry is at capacity")]
     TooManyDestinations,
 
+    #[error("transport is draining and no longer accepts this operation")]
+    Draining,
+
+    #[error("reply verification failed after inspecting {candidates} candidate(s)")]
+    ReplyVerificationFailed { candidates: usize },
+
     #[error("no responder replied to query")]
     NoResponder,
 
@@ -91,15 +97,13 @@ pub enum TransportError {
 }
 
 impl TransportError {
-    /// Returns `true` when a renewal operation error requires triggering
-    /// `IssuerEpochV2` rediscovery (§2.2).
+    /// Returns `true` when a **classified** renewal error requires triggering
+    /// `IssuerEpochV2` rediscovery (§2.2). Raw `RpcTimeout` / `NoResponder` errors
+    /// must be passed through `classify_active_issuer_reply(purpose, ...)` first.
     pub const fn should_rediscover_active_issuer(&self) -> bool {
         matches!(
             self,
-            Self::NotActiveIssuer
-                | Self::RpcTimeout
-                | Self::NoResponder
-                | Self::RediscoveryRequired { .. }
+            Self::NotActiveIssuer | Self::RediscoveryRequired { .. }
         )
     }
 
