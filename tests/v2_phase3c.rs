@@ -1220,12 +1220,39 @@ fn auto_renew_backoff_persistence_artifact_route_and_doctor_cli_json() {
             .is_err()
     );
 
-    // 4. DoctorV2Report & WorkerJsonResponse v2 contract.
-    let report = build_doctor_v2_report(&reopened, Some("127.0.0.1:47890".parse().unwrap()), None);
+    // 4. DoctorV2Report & WorkerJsonResponse v2 contract (including queue metrics & credential mismatch).
+    let mismatch_diag = un_agent_link::v2::TransportDiagSummary {
+        active_cert_sha256_hex: "00".repeat(32),
+        active_acl_sha256_hex: "00".repeat(32),
+        is_active_issuer: false,
+        malformed_key_drops: 1,
+        draining_drops: 0,
+        reply_send_failures: 0,
+        in_flight_replies: 0,
+        outbound_in_flight: 0,
+        deliver_queue: Default::default(),
+        control_queue: Default::default(),
+        admin_and_sync_queue: Default::default(),
+        artifact_queue: Default::default(),
+    };
+    let report = build_doctor_v2_report(
+        &reopened,
+        Some("127.0.0.1:47890".parse().unwrap()),
+        Some(mismatch_diag),
+    );
     assert_eq!(report.schema_version, CLI_CONTRACT_VERSION);
+    assert!(report.credential_reload_mismatch);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w == "reload_credentials_mismatch")
+    );
     let resp = WorkerJsonResponse::ok("doctor", report);
     let json_text = serde_json::to_string(&resp).unwrap();
     assert!(json_text.contains("\"schema_version\":2"));
+    assert!(json_text.contains("\"deliver_queue\""));
+    assert!(json_text.contains("\"dropped_full\""));
     assert!(!json_text.contains("ual2_"));
     assert!(!json_text.contains("Mcp-Session-Id"));
 }
@@ -1414,7 +1441,30 @@ async fn real_zenoh_mtls_loopback_e2e_and_live_reload() {
         || async { Ok(()) },
     )
     .await
-    .map_err(|b| b.1)
+    .map_err(|e| e.source)
     .unwrap();
-    let _ = (ctrl_a, ctrl_b2);
+
+    // Verify commit_hook failure preserves replacement controller + receivers and records backoff failure.
+    let err = match execute_live_reload(
+        ctrl_b2,
+        &cfg_b,
+        now_unix,
+        now_unix * 1_000 + 100,
+        Duration::from_secs(1),
+        &mut backoff,
+        || async {
+            Err(un_agent_link_zenoh::TransportError::InvalidConfig(
+                "simulated commit failure",
+            ))
+        },
+    )
+    .await
+    {
+        Ok(_) => panic!("commit_hook failure must return Err"),
+        Err(e) => e,
+    };
+    assert!(err.controller.is_some());
+    assert!(err.receivers.is_some());
+    assert!(backoff.snapshot().consecutive_failures >= 1);
+    let _ = ctrl_a;
 }

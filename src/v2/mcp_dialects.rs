@@ -205,7 +205,21 @@ fn validate_no_duplicate_keys(raw: &str) -> Result<(), &'static str> {
 
 fn is_inside_git_repo(path: &Path) -> bool {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    for ancestor in abs.ancestors().skip(1) {
+    // Canonicalize the deepest existing ancestor so symlinked subdirectories inside a Git repo are caught.
+    let mut probe = abs.as_path();
+    let canonical = loop {
+        if probe.exists() {
+            match fs::canonicalize(probe) {
+                Ok(c) => break c,
+                Err(_) => break abs.clone(),
+            }
+        }
+        match probe.parent() {
+            Some(p) if !p.as_os_str().is_empty() => probe = p,
+            _ => break abs.clone(),
+        }
+    };
+    for ancestor in canonical.ancestors() {
         if ancestor.join(".git").exists() {
             return true;
         }
@@ -223,10 +237,85 @@ fn has_plaintext_token(spec: &TransportSpec) -> bool {
         spec,
         TransportSpec::Http {
             bearer_token: Some(_),
-            bearer_token_env_var: None,
             ..
         }
     )
+}
+
+fn redact_json_secrets(val: &mut Value) {
+    if let Some(obj) = val.as_object_mut() {
+        for (k, v) in obj.iter_mut() {
+            if k.eq_ignore_ascii_case("headers") {
+                if let Some(hdr) = v.as_object_mut() {
+                    for (hk, hv) in hdr.iter_mut() {
+                        if hk.eq_ignore_ascii_case("authorization") {
+                            *hv = json!(REDACTED_BEARER);
+                        }
+                    }
+                }
+            } else if k.eq_ignore_ascii_case("env") {
+                if let Some(env_map) = v.as_object_mut() {
+                    for ev in env_map.values_mut() {
+                        *ev = json!("<redacted>");
+                    }
+                }
+            } else {
+                redact_json_secrets(v);
+            }
+        }
+    } else if let Some(arr) = val.as_array_mut() {
+        for item in arr {
+            redact_json_secrets(item);
+        }
+    }
+}
+
+fn json_entry_matches_digest_only(
+    dialect: ClientDialect,
+    existing_val: &Value,
+    url: &str,
+    opts: &EditOptions<'_>,
+) -> bool {
+    let Some(store) = opts.token_store else {
+        return false;
+    };
+    let Some(obj) = existing_val.as_object() else {
+        return false;
+    };
+    let (keys_ok, url_ok) = match dialect {
+        ClientDialect::ClaudeCode => (
+            obj.len() == 3
+                && obj.get("type").and_then(Value::as_str) == Some("http")
+                && obj.contains_key("url")
+                && obj.contains_key("headers"),
+            obj.get("url").and_then(Value::as_str) == Some(url),
+        ),
+        ClientDialect::Antigravity => (
+            obj.len() == 2 && obj.contains_key("serverUrl") && obj.contains_key("headers"),
+            obj.get("serverUrl").and_then(Value::as_str) == Some(url),
+        ),
+        ClientDialect::Cursor => (
+            obj.len() == 2 && obj.contains_key("url") && obj.contains_key("headers"),
+            obj.get("url").and_then(Value::as_str) == Some(url),
+        ),
+        ClientDialect::Codex | ClientDialect::ClaudeDesktop => return false,
+    };
+    if !keys_ok || !url_ok {
+        return false;
+    }
+    let Some(hdr) = obj.get("headers").and_then(Value::as_object) else {
+        return false;
+    };
+    if hdr.len() != 1 {
+        return false;
+    }
+    let Some(auth) = hdr.get("Authorization").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some(raw_tok) = extract_bearer_from_auth(auth) else {
+        return false;
+    };
+    store.matches_active_digest(opts.profile, opts.agent, raw_tok)
 }
 
 fn build_json_entry(
@@ -247,6 +336,11 @@ fn build_json_entry(
             if matches!(dialect, ClientDialect::ClaudeDesktop) {
                 return Err(DialectError::Invalid(
                     "claude-desktop dialect requires stdio transport",
+                ));
+            }
+            if bearer_token.is_some() && bearer_token_env_var.is_some() {
+                return Err(DialectError::Invalid(
+                    "specify either bearer_token or bearer_token_env_var, not both",
                 ));
             }
             let auth_header = if let Some(tok) = bearer_token {
@@ -300,6 +394,11 @@ fn build_toml_table(spec: &TransportSpec, mask: bool) -> Result<toml_edit::Table
             bearer_token,
             bearer_token_env_var,
         } => {
+            if bearer_token.is_some() && bearer_token_env_var.is_some() {
+                return Err(DialectError::Invalid(
+                    "specify either bearer_token or bearer_token_env_var, not both",
+                ));
+            }
             tbl["url"] = toml_edit::value(url.as_str());
             if let Some(env_var) = bearer_token_env_var {
                 tbl["bearer_token_env_var"] = toml_edit::value(env_var.as_str());
@@ -331,7 +430,7 @@ fn json_entry_matches(
     if existing_val == target_val {
         return true;
     }
-    // Check digest idempotency when only token hash is stored server-side.
+    // Check digest idempotency ONLY when no explicit plaintext token was supplied.
     if let (
         TransportSpec::Http {
             url,
@@ -354,35 +453,6 @@ fn json_entry_matches(
         {
             return store.matches_active_digest(opts.profile, opts.agent, raw_tok);
         }
-    }
-    // Also allow matching when caller supplied a plaintext token that matches an active digest
-    // for the same URL and dialect keys.
-    if let (
-        TransportSpec::Http {
-            bearer_token: Some(tok),
-            ..
-        },
-        Some(store),
-    ) = (spec, opts.token_store)
-        && let (Some(e_obj), Some(t_obj)) = (existing_val.as_object(), target_val.as_object())
-        && e_obj.len() == t_obj.len()
-        && e_obj.keys().all(|k| {
-            if k == "headers" {
-                let e_tok = e_obj
-                    .get("headers")
-                    .and_then(|h| h.get("Authorization"))
-                    .and_then(Value::as_str)
-                    .and_then(extract_bearer_from_auth);
-                e_tok.is_some_and(|raw| {
-                    raw == tok.as_str()
-                        || store.matches_active_digest(opts.profile, opts.agent, raw)
-                })
-            } else {
-                e_obj.get(k) == t_obj.get(k)
-            }
-        })
-    {
-        return true;
     }
     false
 }
@@ -451,10 +521,8 @@ fn toml_entry_matches(
                 return false;
             }
             if let Some(tok) = bearer_token {
+                // When an explicit new token is provided (e.g. during RotatingOld), require exact match.
                 raw == tok.as_str()
-                    || opts
-                        .token_store
-                        .is_some_and(|s| s.matches_active_digest(opts.profile, opts.agent, raw))
             } else {
                 opts.token_store
                     .is_some_and(|s| s.matches_active_digest(opts.profile, opts.agent, raw))
@@ -575,14 +643,11 @@ fn edit_json_config(
         );
         if digest_only
             && let Some(ref ev) = existing_val
-            && json_entry_matches(ev, ev, spec, opts)
+            && let TransportSpec::Http { url, .. } = spec
+            && json_entry_matches_digest_only(dialect, ev, url, opts)
         {
             let mut masked = ev.clone();
-            if let Some(hdr) = masked.get_mut("headers").and_then(Value::as_object_mut)
-                && hdr.contains_key("Authorization")
-            {
-                hdr.insert("Authorization".into(), json!(REDACTED_BEARER));
-            }
+            redact_json_secrets(&mut masked);
             let masked_snippet = serde_json::to_string_pretty(&json!({
                 "mcpServers": { SERVER_NAME: masked }
             }))
@@ -590,7 +655,8 @@ fn edit_json_config(
                 + "\n";
             (ChangeKind::None, Some(masked_snippet), None)
         } else {
-            let masked_entry = build_json_entry(dialect, spec, true)?;
+            let mut masked_entry = build_json_entry(dialect, spec, true)?;
+            redact_json_secrets(&mut masked_entry);
             let masked_snippet = serde_json::to_string_pretty(&json!({
                 "mcpServers": { SERVER_NAME: masked_entry }
             }))
@@ -627,7 +693,7 @@ fn edit_json_config(
         }
     };
 
-    if op == EditOp::Apply
+    if matches!(op, EditOp::Apply | EditOp::Remove)
         && let Some(bytes) = updated_bytes
     {
         verify_unmodified(file, existing.as_deref())?;
@@ -728,7 +794,7 @@ fn edit_toml_config(
         }
     };
 
-    if op == EditOp::Apply
+    if matches!(op, EditOp::Apply | EditOp::Remove)
         && let Some(bytes) = updated_bytes
     {
         verify_unmodified(file, existing.as_deref())?;

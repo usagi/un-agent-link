@@ -88,6 +88,26 @@ pub fn save_reload_backoff(
     store.set_reload_backoff_json(Some(&json))
 }
 
+/// Error returned by `execute_live_reload`, preserving the live replacement controller
+/// and `InboundReceivers` whenever `commit_hook` fails after the session swap.
+#[cfg(feature = "zenoh")]
+pub struct LiveReloadError {
+    pub controller: Option<un_agent_link_zenoh::TransportController>,
+    pub receivers: Option<un_agent_link_zenoh::InboundReceivers>,
+    pub source: un_agent_link_zenoh::TransportError,
+}
+
+#[cfg(feature = "zenoh")]
+impl std::fmt::Debug for LiveReloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveReloadError")
+            .field("has_controller", &self.controller.is_some())
+            .field("has_receivers", &self.receivers.is_some())
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
 /// Execute a live TLS credential reload using the strategy dictated by `new_cfg.mode` (§3.4).
 #[cfg(feature = "zenoh")]
 pub async fn execute_live_reload<F, Fut>(
@@ -104,10 +124,7 @@ pub async fn execute_live_reload<F, Fut>(
         un_agent_link_zenoh::InboundReceivers,
         un_agent_link_zenoh::DrainOutcome,
     ),
-    Box<(
-        Option<un_agent_link_zenoh::TransportController>,
-        un_agent_link_zenoh::TransportError,
-    )>,
+    Box<LiveReloadError>,
 >
 where
     F: FnOnce() -> Fut,
@@ -123,13 +140,22 @@ where
                     Ok(pair) => pair,
                     Err(boxed) => {
                         let (old_ctrl, err) = *boxed;
-                        return Err(Box::new((Some(old_ctrl), err)));
+                        return Err(Box::new(LiveReloadError {
+                            controller: Some(old_ctrl),
+                            receivers: None,
+                            source: err,
+                        }));
                     }
                 };
             let (swapped, drain_outcome, _drain_err) = prepared.swap_and_drain(drain_timeout).await;
             if let Err(err) = commit_hook().await {
                 let finished = swapped.finish(backoff).await;
-                return Err(Box::new((Some(finished.controller), err)));
+                backoff.record_failure(now_ms);
+                return Err(Box::new(LiveReloadError {
+                    controller: Some(finished.controller),
+                    receivers: Some(new_rx),
+                    source: err,
+                }));
             }
             let finished = swapped.finish(backoff).await;
             Ok((finished.controller, new_rx, drain_outcome))
@@ -148,11 +174,19 @@ where
                 Ok((ctrl, new_rx, outcome)) => {
                     if let Err(err) = commit_hook().await {
                         backoff.record_failure(now_ms);
-                        return Err(Box::new((Some(ctrl), err)));
+                        return Err(Box::new(LiveReloadError {
+                            controller: Some(ctrl),
+                            receivers: Some(new_rx),
+                            source: err,
+                        }));
                     }
                     Ok((ctrl, new_rx, outcome))
                 }
-                Err(stop_err) => Err(Box::new((None, stop_err.source))),
+                Err(stop_err) => Err(Box::new(LiveReloadError {
+                    controller: None,
+                    receivers: None,
+                    source: stop_err.source,
+                })),
             }
         }
     }

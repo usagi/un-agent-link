@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::v2::reload::load_reload_backoff;
 use crate::v2::store::V2Store;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -59,6 +60,38 @@ impl<T> WorkerJsonResponse<T> {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueMetricsSummary {
+    pub dropped_full: u64,
+    pub dropped_closed: u64,
+    pub dropped_oversize: u64,
+    pub dropped_rate_limited: u64,
+    pub current_depth: usize,
+    pub max_depth: usize,
+    pub bytes_used: usize,
+    pub max_bytes_used: usize,
+    pub last_queue_wait_ms: u64,
+    pub max_queue_wait_ms: u64,
+}
+
+#[cfg(feature = "zenoh")]
+impl From<un_agent_link_zenoh::QueueMetrics> for QueueMetricsSummary {
+    fn from(m: un_agent_link_zenoh::QueueMetrics) -> Self {
+        Self {
+            dropped_full: m.dropped_full,
+            dropped_closed: m.dropped_closed,
+            dropped_oversize: m.dropped_oversize,
+            dropped_rate_limited: m.dropped_rate_limited,
+            current_depth: m.current_depth,
+            max_depth: m.max_depth,
+            bytes_used: m.bytes_used,
+            max_bytes_used: m.max_bytes_used,
+            last_queue_wait_ms: m.last_queue_wait_ms,
+            max_queue_wait_ms: m.max_queue_wait_ms,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransportDiagSummary {
     pub active_cert_sha256_hex: String,
@@ -69,6 +102,10 @@ pub struct TransportDiagSummary {
     pub reply_send_failures: u64,
     pub in_flight_replies: usize,
     pub outbound_in_flight: usize,
+    pub deliver_queue: QueueMetricsSummary,
+    pub control_queue: QueueMetricsSummary,
+    pub admin_and_sync_queue: QueueMetricsSummary,
+    pub artifact_queue: QueueMetricsSummary,
 }
 
 #[cfg(feature = "zenoh")]
@@ -83,6 +120,10 @@ impl From<un_agent_link_zenoh::TransportDiagnostics> for TransportDiagSummary {
             reply_send_failures: d.reply_send_failures,
             in_flight_replies: d.in_flight_replies,
             outbound_in_flight: d.outbound.global_in_flight,
+            deliver_queue: d.queues.deliver.into(),
+            control_queue: d.queues.control.into(),
+            admin_and_sync_queue: d.queues.admin_and_sync.into(),
+            artifact_queue: d.queues.artifact.into(),
         }
     }
 }
@@ -108,6 +149,7 @@ pub struct DoctorV2Report {
     pub issuer_epoch_conflict: bool,
     pub latest_cert_epoch: Option<u64>,
     pub applied_cert_epoch: u64,
+    pub credential_reload_mismatch: bool,
     pub mcp_http_bind: Option<String>,
     pub transport: Option<TransportDiagSummary>,
     pub warnings: Vec<String>,
@@ -155,6 +197,27 @@ pub fn build_doctor_v2_report(
         warnings.push("issuer_standby_requires_promote".to_owned());
     }
 
+    let credential_reload_mismatch = match (&transport, load_reload_backoff(store, 0)) {
+        (Some(diag), Some(bo)) => {
+            let snap = bo.snapshot();
+            let cert_mismatch = snap
+                .active_cert_sha256
+                .map(|h| to_lower_hex(&h))
+                .is_some_and(|hex| hex != diag.active_cert_sha256_hex)
+                || to_lower_hex(&snap.persisted_cert_sha256) != diag.active_cert_sha256_hex;
+            let acl_mismatch = snap
+                .active_acl_sha256
+                .map(|h| to_lower_hex(&h))
+                .is_some_and(|hex| hex != diag.active_acl_sha256_hex)
+                || to_lower_hex(&snap.persisted_acl_sha256) != diag.active_acl_sha256_hex;
+            cert_mismatch || acl_mismatch
+        }
+        _ => false,
+    };
+    if credential_reload_mismatch {
+        warnings.push("reload_credentials_mismatch".to_owned());
+    }
+
     DoctorV2Report {
         schema_version: CLI_CONTRACT_VERSION,
         cluster_id_hex: store.cluster_id().to_hex(),
@@ -175,6 +238,7 @@ pub fn build_doctor_v2_report(
         issuer_epoch_conflict: issuer_conflict,
         latest_cert_epoch,
         applied_cert_epoch: store.applied_cert_epoch(),
+        credential_reload_mismatch,
         mcp_http_bind: mcp_http_addr.map(|a| a.to_string()),
         transport,
         warnings,

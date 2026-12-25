@@ -645,7 +645,7 @@ async fn slot_multiplexing_retry_key_saved_sessions_and_bounded_artifacts() {
     .await;
     assert_eq!(after_del.status, 404);
 
-    // Re-initialize and replay same retry_key.
+    // Re-initialize and replay same retry_key (scoped to profile/agent).
     let sid2 = init_session(port, "/mcp/claude", tok_claude.as_str()).await;
     let (_, ask2) = call_tool(
         port,
@@ -665,6 +665,18 @@ async fn slot_multiplexing_retry_key_saved_sessions_and_bounded_artifacts() {
     assert_eq!(ask2["structuredContent"]["replayed"], true);
     assert_eq!(ask2["structuredContent"]["request_id"], req_id);
 
+    // Another session/slot cannot read the deleted session's consultation directly.
+    let (_, denied_old) = call_tool(
+        port,
+        "/mcp/claude",
+        tok_claude.as_str(),
+        &sid2,
+        "result",
+        json!({ "request_id": req_id, "compact": true }),
+    )
+    .await;
+    assert_eq!(denied_old["isError"], true);
+
     // Conflicting retry_key returns HTTP 200 with tool-level isError: true.
     let (http_status, ask_conflict) = call_tool(
         port,
@@ -682,6 +694,26 @@ async fn slot_multiplexing_retry_key_saved_sessions_and_bounded_artifacts() {
     .await;
     assert_eq!(http_status, 200);
     assert_eq!(ask_conflict["isError"], true);
+
+    // Create a consultation owned by sid2's slot for result/artifact checks.
+    let (_, ask_own) = call_tool(
+        port,
+        "/mcp/claude",
+        tok_claude.as_str(),
+        &sid2,
+        "ask",
+        json!({
+            "target_node": "beta",
+            "to_mailbox": "codex",
+            "body": "owned by sid2"
+        }),
+    )
+    .await;
+    assert_eq!(ask_own["isError"], false);
+    let req_id = ask_own["structuredContent"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     // result compact=true omits body echo-back.
     let (_, compact) = call_tool(
@@ -967,4 +999,478 @@ fn client_dialects_masking_idempotency_switching_and_git_guard() {
     assert!(toml_text.contains("enabled = true"));
     assert!(!toml_text.contains("command = \"old\""));
     assert!(toml_text.contains("[mcp_servers.other]"));
+}
+
+#[test]
+fn dialect_remove_writes_file_digest_rejects_wrong_token_and_git_guard_blocks_bypasses() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = TokenStore::open(dir.path().join("mcp-tokens.json")).unwrap();
+    let (_, tok1) = store.issue_token("default", "claude", 47890, NOW).unwrap();
+    let (_, tok2) = store
+        .prepare_rotation("default", "claude", 47890, 60, NOW)
+        .unwrap();
+    store
+        .activate_dual_accepted("default", "claude", NOW)
+        .unwrap();
+    let opts = EditOptions {
+        profile: "default",
+        agent: "claude",
+        allow_plaintext_in_git: false,
+        token_store: Some(&store),
+    };
+
+    // 1. EditOp::Remove actually writes the JSON file.
+    let jfile = dir.path().join("claude-rem.json");
+    let spec1 = TransportSpec::Http {
+        url: "http://127.0.0.1:47890/mcp/claude".to_owned(),
+        bearer_token: Some(tok1.clone()),
+        bearer_token_env_var: None,
+    };
+    edit_client_config(
+        ClientDialect::ClaudeCode,
+        EditOp::Apply,
+        &jfile,
+        &spec1,
+        &opts,
+    )
+    .unwrap();
+    let rem = edit_client_config(
+        ClientDialect::ClaudeCode,
+        EditOp::Remove,
+        &jfile,
+        &spec1,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(rem.change, ChangeKind::Removed);
+    let after_rem: Value = serde_json::from_str(&fs::read_to_string(&jfile).unwrap()).unwrap();
+    assert!(after_rem["mcpServers"]["un-agent-link"].is_null());
+
+    // 2. Explicit new token MUST be reported as Updated (not None) while old token is RotatingOld.
+    edit_client_config(
+        ClientDialect::ClaudeCode,
+        EditOp::Apply,
+        &jfile,
+        &spec1,
+        &opts,
+    )
+    .unwrap();
+    let spec2 = TransportSpec::Http {
+        url: "http://127.0.0.1:47890/mcp/claude".to_owned(),
+        bearer_token: Some(tok2.clone()),
+        bearer_token_env_var: None,
+    };
+    let rot_diff = edit_client_config(
+        ClientDialect::ClaudeCode,
+        EditOp::Diff,
+        &jfile,
+        &spec2,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(rot_diff.change, ChangeKind::Updated);
+
+    // 3. Digest-only diff rejects a file holding a wrong token (no self-comparison bug).
+    fs::write(
+        &jfile,
+        r#"{"mcpServers":{"un-agent-link":{"type":"http","url":"http://127.0.0.1:47890/mcp/claude","headers":{"Authorization":"Bearer wrong-token"}}}}"#,
+    )
+    .unwrap();
+    let digest_spec = TransportSpec::Http {
+        url: "http://127.0.0.1:47890/mcp/claude".to_owned(),
+        bearer_token: None,
+        bearer_token_env_var: None,
+    };
+    let wrong_res = edit_client_config(
+        ClientDialect::ClaudeCode,
+        EditOp::Diff,
+        &jfile,
+        &digest_spec,
+        &opts,
+    );
+    assert!(wrong_res.is_err());
+
+    // 4. Reject specifying both bearer_token and bearer_token_env_var.
+    let both_spec = TransportSpec::Http {
+        url: "http://127.0.0.1:47890/mcp/claude".to_owned(),
+        bearer_token: Some(tok1.clone()),
+        bearer_token_env_var: Some("UAL_TOK".to_owned()),
+    };
+    assert!(matches!(
+        edit_client_config(
+            ClientDialect::ClaudeCode,
+            EditOp::Apply,
+            &jfile,
+            &both_spec,
+            &opts
+        ),
+        Err(DialectError::PlaintextTokenInGitRepo) | Err(DialectError::Invalid(_))
+    ));
+
+    // 5. EditOp::Remove actually writes TOML file.
+    let tfile = dir.path().join("codex-rem.toml");
+    let topts = EditOptions {
+        profile: "default",
+        agent: "codex",
+        allow_plaintext_in_git: false,
+        token_store: Some(&store),
+    };
+    let codex_env = TransportSpec::Http {
+        url: "http://127.0.0.1:47890/mcp/codex".to_owned(),
+        bearer_token: None,
+        bearer_token_env_var: Some("UAL_CODEX".to_owned()),
+    };
+    edit_client_config(
+        ClientDialect::Codex,
+        EditOp::Apply,
+        &tfile,
+        &codex_env,
+        &topts,
+    )
+    .unwrap();
+    let trem = edit_client_config(
+        ClientDialect::Codex,
+        EditOp::Remove,
+        &tfile,
+        &codex_env,
+        &topts,
+    )
+    .unwrap();
+    assert_eq!(trem.change, ChangeKind::Removed);
+    assert!(!fs::read_to_string(&tfile).unwrap().contains("UAL_CODEX"));
+
+    // 6. Git guard detects symlinked subdirectory inside a Git working tree.
+    #[cfg(unix)]
+    {
+        let repo = dir.path().join("real-repo");
+        let sub = repo.join("nested");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+        let link = dir.path().join("sym-sub");
+        std::os::unix::fs::symlink(&sub, &link).unwrap();
+        let sym_cfg = link.join("claude.json");
+        assert!(matches!(
+            edit_client_config(
+                ClientDialect::ClaudeCode,
+                EditOp::Apply,
+                &sym_cfg,
+                &spec1,
+                &opts
+            ),
+            Err(DialectError::PlaintextTokenInGitRepo)
+        ));
+    }
+}
+
+#[test]
+fn emergency_revoke_during_dual_accepted_promotes_surviving_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = TokenStore::open(dir.path().join("tokens.json")).unwrap();
+    let (old_auth, old_tok) = store.issue_token("default", "claude", 47890, NOW).unwrap();
+    let (new_auth, new_tok) = store
+        .prepare_rotation("default", "claude", 47890, 60, NOW)
+        .unwrap();
+    store
+        .activate_dual_accepted("default", "claude", NOW)
+        .unwrap();
+
+    // Revoking old during DualAccepted promotes new to Active (not stranded).
+    store
+        .emergency_revoke_token(&old_auth.token_id, NOW + 5)
+        .unwrap();
+    assert_eq!(
+        store
+            .records()
+            .iter()
+            .find(|r| r.token_id == old_auth.token_id)
+            .unwrap()
+            .status,
+        TokenStatus::Revoked
+    );
+    assert_eq!(
+        store
+            .records()
+            .iter()
+            .find(|r| r.token_id == new_auth.token_id)
+            .unwrap()
+            .status,
+        TokenStatus::Active
+    );
+    assert!(
+        store
+            .authenticate(old_tok.as_str(), NOW + 5)
+            .unwrap()
+            .0
+            .is_none()
+    );
+    assert!(
+        store
+            .authenticate(new_tok.as_str(), NOW + 5)
+            .unwrap()
+            .0
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn server_enforces_profile_port_slot_isolation_input_schema_noclobber_and_shared_runtime() {
+    use std::sync::Mutex;
+    use un_agent_link::v2::{
+        ArtifactJournalConfig, DaemonIdentity, OutboundMcpEvent, V2DaemonRuntime,
+    };
+    use un_agent_link_protocol::crypto::X25519Secret;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ed25519Keypair::generate().unwrap();
+    let mut store = V2Store::open(
+        dir.path().join("ual-v2.sqlite3"),
+        dir.path().join("trust-floor.json"),
+        cluster_id(),
+        node("alpha"),
+        ca.public_bytes(),
+        DaemonTrustState::Healthy,
+    )
+    .unwrap();
+    store.mark_initialized().unwrap();
+    let shared_store = Arc::new(Mutex::new(store));
+
+    let ed = Ed25519Keypair::generate().unwrap();
+    let x = X25519Secret::generate().unwrap();
+    let rt = Arc::new(V2DaemonRuntime::with_shared_store(
+        shared_store.clone(),
+        DaemonIdentity {
+            cluster_id: cluster_id(),
+            local_node: node("alpha"),
+            ca_cert_der: Vec::new(),
+            ca_pub: ca.public_bytes(),
+            leaf_cert_der: Vec::new(),
+            ed25519_key: ed,
+            active_x25519: x,
+            previous_x25519: None,
+            ca_key: None,
+            node_description: "alpha".to_owned(),
+            tags: vec![],
+            fixed_mailboxes: vec![],
+        },
+        ArtifactJournalConfig::new(dir.path().join("artifacts")),
+    ));
+
+    // Reserve a free port to test exact bound_port + profile enforcement.
+    let bound_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut tokens = TokenStore::open(dir.path().join("mcp-tokens.json")).unwrap();
+    let (_, tok_ok) = tokens
+        .issue_token("default", "claude", bound_port, NOW)
+        .unwrap();
+    let (_, tok_wrong_port) = tokens
+        .issue_token("default", "codex", bound_port.wrapping_add(1), NOW)
+        .unwrap();
+    let (_, tok_wrong_profile) = tokens
+        .issue_token("other-profile", "cursor", bound_port, NOW)
+        .unwrap();
+    let saved = SavedSessionsStore::open(dir.path().join("saved-sessions.json")).unwrap();
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    let mut cfg = McpHttpConfig::loopback_default("default", dir.path().join("artifacts"));
+    cfg.port = bound_port;
+    let export_dir = dir.path().join("exports");
+    fs::create_dir_all(&export_dir).unwrap();
+    cfg.allowed_export_dir = Some(export_dir.clone());
+
+    let clock = Arc::new(AtomicU64::new(NOW));
+    let clock_ref = clock.clone();
+    let mut handle = McpHttpServer::bind(
+        cfg,
+        shared_store.clone(),
+        Arc::new(Mutex::new(tokens)),
+        Arc::new(Mutex::new(saved)),
+        Arc::new(move || clock_ref.load(Ordering::Relaxed)),
+        Some(rt.clone()),
+        Some(out_tx),
+    )
+    .await
+    .unwrap();
+
+    // 1. Wrong bound_port and wrong profile tokens -> 401.
+    for bad_tok in [tok_wrong_port.as_str(), tok_wrong_profile.as_str()] {
+        let resp = send_post(
+            bound_port,
+            "/mcp",
+            bad_tok,
+            None,
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+        )
+        .await;
+        assert_eq!(resp.status, 401);
+    }
+
+    // 2. Single TCP segment with 15 KiB header + 4 KiB body must NOT trigger false 431.
+    let body_4k = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","pad":"x".repeat(4000)}});
+    let body_str = serde_json::to_string(&body_4k).unwrap();
+    let req_15k_4k = format!(
+        "POST /mcp/claude HTTP/1.1\r\nHost: 127.0.0.1:{bound_port}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nX-Pad: {}\r\nContent-Length: {}\r\n\r\n{body_str}",
+        tok_ok.as_str(),
+        "a".repeat(15_000),
+        body_str.len()
+    );
+    let init_resp = send_raw(bound_port, req_15k_4k.as_bytes()).await;
+    assert_eq!(init_resp.status, 200);
+    assert_eq!(init_resp.header("mcp-protocol-version"), Some("2025-11-25"));
+    let sid = init_resp.header("mcp-session-id").unwrap().to_owned();
+    let _ = send_post(
+        bound_port,
+        "/mcp/claude",
+        tok_ok.as_str(),
+        Some(&sid),
+        &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    )
+    .await;
+
+    // 3. tools/list includes inputSchema on every tool.
+    let list_resp = send_post(
+        bound_port,
+        "/mcp/claude",
+        tok_ok.as_str(),
+        Some(&sid),
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+    )
+    .await;
+    for tool in list_resp.json()["result"]["tools"].as_array().unwrap() {
+        assert!(
+            tool.get("inputSchema").is_some(),
+            "missing inputSchema on {tool}"
+        );
+    }
+
+    // 4. Shared runtime receives leased mailbox registration; announce + restore_banner works.
+    let (_, ann1) = call_tool(
+        bound_port,
+        "/mcp/claude",
+        tok_ok.as_str(),
+        &sid,
+        "announce",
+        json!({ "banner": "persisted-role", "thread_id": "thr-restore" }),
+    )
+    .await;
+    let slot1_mb = ann1["structuredContent"]["mailbox_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(rt.allowed_local_mailboxes().contains(&slot1_mb));
+
+    let (_, ann2) = call_tool(
+        bound_port,
+        "/mcp/claude",
+        tok_ok.as_str(),
+        &sid,
+        "announce",
+        json!({ "new_session": true, "thread_id": "thr-restore", "restore_banner": true }),
+    )
+    .await;
+    assert_eq!(ann2["structuredContent"]["banner"], "persisted-role");
+    let slot2 = ann2["structuredContent"]["slot_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 5. Ask emits OutboundMcpEvent::AskCreated; cross-slot result/artifact_send/get denied!
+    let (_, ask_res) = call_tool(
+        bound_port,
+        "/mcp/claude",
+        tok_ok.as_str(),
+        &sid,
+        "ask",
+        json!({
+            "target_node": "beta",
+            "to_mailbox": "codex",
+            "body": "owned by slot 1"
+        }),
+    )
+    .await;
+    let req_id = ask_res["structuredContent"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let ev = out_rx
+        .try_recv()
+        .expect("expected OutboundMcpEvent::AskCreated");
+    assert!(matches!(ev, OutboundMcpEvent::AskCreated { .. }));
+
+    let (_, cross_res) = call_tool(
+        bound_port,
+        "/mcp/claude",
+        tok_ok.as_str(),
+        &sid,
+        "result",
+        json!({ "request_id": req_id, "as_session": slot2 }),
+    )
+    .await;
+    assert_eq!(cross_res["isError"], true);
+
+    // 6. Export defaults to noclobber; overwrite: true replaces cleanly.
+    let (_, _) = call_tool(
+        bound_port,
+        "/mcp/claude",
+        tok_ok.as_str(),
+        &sid,
+        "artifact_send",
+        json!({ "request_id": req_id, "safe_filename": "a.txt", "content_utf8": "hello" }),
+    )
+    .await;
+    let (_, exp1) = call_tool(
+        bound_port,
+        "/mcp/claude",
+        tok_ok.as_str(),
+        &sid,
+        "artifact_get",
+        json!({ "request_id": req_id, "safe_filename": "a.txt", "export_filename": "out.txt" }),
+    )
+    .await;
+    assert_eq!(exp1["isError"], false);
+    let (_, exp2) = call_tool(
+        bound_port,
+        "/mcp/claude",
+        tok_ok.as_str(),
+        &sid,
+        "artifact_get",
+        json!({ "request_id": req_id, "safe_filename": "a.txt", "export_filename": "out.txt" }),
+    )
+    .await;
+    assert_eq!(exp2["isError"], true);
+    let (_, exp3) = call_tool(
+        bound_port,
+        "/mcp/claude",
+        tok_ok.as_str(),
+        &sid,
+        "artifact_get",
+        json!({ "request_id": req_id, "safe_filename": "a.txt", "export_filename": "out.txt", "overwrite": true }),
+    )
+    .await;
+    assert_eq!(exp3["isError"], false);
+
+    // 7. Background sweeper auto-closes SSE stream after rotation deadline expires (no manual call).
+    let (_, _new_secret) = handle
+        .prepare_rotation("default", "claude", bound_port, 10)
+        .unwrap();
+    handle.activate_dual_accepted("default", "claude").unwrap();
+    let mut sse = TcpStream::connect(("127.0.0.1", bound_port)).await.unwrap();
+    let sse_req = format!(
+        "GET /mcp/claude HTTP/1.1\r\nHost: 127.0.0.1:{bound_port}\r\nAuthorization: Bearer {}\r\nMcp-Session-Id: {sid}\r\n\r\n",
+        tok_ok.as_str()
+    );
+    sse.write_all(sse_req.as_bytes()).await.unwrap();
+    let mut init_buf = [0u8; 128];
+    let _ = sse.read(&mut init_buf).await.unwrap();
+    clock.store(NOW + 15, Ordering::Relaxed);
+    let mut rest = Vec::new();
+    let n = tokio::time::timeout(Duration::from_secs(3), sse.read_to_end(&mut rest))
+        .await
+        .expect("background sweeper must close expired SSE stream")
+        .unwrap();
+    assert_eq!(n, 0);
+
+    handle.shutdown();
 }

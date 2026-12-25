@@ -21,8 +21,8 @@ pub use artifact_journal::{
     stage_artifact_up_to_rename,
 };
 pub use cli_contract::{
-    CLI_CONTRACT_VERSION, DoctorV2Report, TransportDiagSummary, WorkerJsonError,
-    WorkerJsonResponse, build_doctor_v2_report,
+    CLI_CONTRACT_VERSION, DoctorV2Report, QueueMetricsSummary, TransportDiagSummary,
+    WorkerJsonError, WorkerJsonResponse, build_doctor_v2_report,
 };
 pub use floor::{
     ExternalFloorMarker, FLOOR_MARKER_VERSION, FloorError, FloorMatch, PendingFloorMarker,
@@ -35,7 +35,7 @@ pub use mcp_dialects::{
 pub use mcp_http::{
     DEFAULT_ARTIFACT_SLICE_BYTES, DEFAULT_MCP_HTTP_PORT, MAX_ARTIFACT_SLICE_BYTES,
     MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADER_BYTES, McpHttpConfig, McpHttpError, McpHttpHandle,
-    McpHttpServer, system_now_unix,
+    McpHttpServer, OutboundMcpEvent, system_now_unix,
 };
 pub use onboarding::{
     ApproveAdminParams, InviteIssuerParams, InviteJoinerParams, ONBOARDING_IO_TIMEOUT,
@@ -43,7 +43,7 @@ pub use onboarding::{
     run_approve_waiter_tcp, run_invite_issuer_tcp, run_invite_joiner_tcp, write_frame,
 };
 #[cfg(feature = "zenoh")]
-pub use reload::execute_live_reload;
+pub use reload::{LiveReloadError, execute_live_reload};
 pub use reload::{load_reload_backoff, save_reload_backoff, should_auto_renew};
 #[cfg(feature = "zenoh")]
 pub use runtime::spawn_zenoh_workers;

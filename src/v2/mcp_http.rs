@@ -12,8 +12,9 @@
 use crate::v2::artifact_journal::{
     ArtifactJournalConfig, ArtifactStoreOutcome, stage_and_commit_artifact,
 };
+use crate::v2::runtime::V2DaemonRuntime;
 use crate::v2::saved_sessions::SavedSessionsStore;
-use crate::v2::store::{AskRetryRequest, RetryOutcome, V2Store, V2StoreError};
+use crate::v2::store::{AskRetryRequest, ConsultationRecord, RetryOutcome, V2Store, V2StoreError};
 use crate::v2::tokens::{AuthenticatedToken, TokenError, TokenStore};
 use serde_json::{Value, json};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -27,12 +28,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::time::Instant;
 use un_agent_link_protocol::crypto::{random_bytes, sha256};
 use un_agent_link_protocol::identity::{
     MailboxId, NodeName, RequestId, SafeFilename, to_lower_hex,
 };
 use un_agent_link_protocol::payloads::{ArtifactV2, ProgressV2};
 use un_agent_link_protocol::{DEFAULT_CONSULTATION_TTL_SECS, MAX_ARTIFACT_RAW_BYTES};
+use zeroize::Zeroizing;
 
 pub const DEFAULT_MCP_HTTP_PORT: u16 = 47890;
 pub const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
@@ -41,12 +44,37 @@ pub const MAX_ARTIFACT_SLICE_BYTES: usize = 64 * 1024;
 pub const DEFAULT_ARTIFACT_SLICE_BYTES: usize = 16 * 1024;
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2025-03-26", "2025-06-18", "2025-11-25"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
+const SWEEPER_INTERVAL: Duration = Duration::from_secs(1);
+const ACCEPT_TRANSIENT_BACKOFF: Duration = Duration::from_millis(25);
+
+/// Outbound events emitted when MCP tools queue consultations or replies into the shared store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutboundMcpEvent {
+    AskCreated {
+        request_id: RequestId,
+        target_node: NodeName,
+        from_mailbox_id: MailboxId,
+        to_mailbox_id: MailboxId,
+        transfer_id: [u8; 16],
+        body_utf8: String,
+        expires_at: u64,
+    },
+    ReplyCreated {
+        asker_node: NodeName,
+        request_id: RequestId,
+        from_mailbox_id: MailboxId,
+        to_mailbox_id: MailboxId,
+        transfer_id: [u8; 16],
+        body_utf8: String,
+    },
+}
 
 #[derive(Debug, Clone)]
 pub struct McpHttpConfig {
     pub enabled: bool,
     pub bind: IpAddr,
     pub port: u16,
+    pub enforce_bound_port: bool,
     pub sse_enabled: bool,
     pub max_concurrent_connections: usize,
     pub max_sessions_per_agent: usize,
@@ -65,6 +93,7 @@ impl McpHttpConfig {
             enabled: true,
             bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: DEFAULT_MCP_HTTP_PORT,
+            enforce_bound_port: true,
             sse_enabled: true,
             max_concurrent_connections: 64,
             max_sessions_per_agent: 16,
@@ -178,18 +207,22 @@ impl SessionRegistry {
         Err("mailbox lease pool exhausted")
     }
 
-    fn remove_session(&mut self, sid: &str) {
+    fn remove_session(&mut self, sid: &str) -> Vec<String> {
+        let mut removed_leases = Vec::new();
         if let Some(sess) = self.sessions.remove(sid) {
             let _ = sess.shutdown_tx.send(true);
             for slot in sess.slots.values() {
-                self.active_leases.remove(slot.mailbox_id.as_str());
+                let mb = slot.mailbox_id.as_str().to_owned();
+                self.active_leases.remove(&mb);
+                removed_leases.push(mb);
             }
         }
+        removed_leases
     }
 
-    fn close_sessions_for_tokens(&mut self, token_ids: &[String]) {
+    fn close_sessions_for_tokens(&mut self, token_ids: &[String]) -> Vec<String> {
         if token_ids.is_empty() {
-            return;
+            return Vec::new();
         }
         let drop_ids: Vec<String> = self
             .sessions
@@ -197,12 +230,14 @@ impl SessionRegistry {
             .filter(|(_, s)| token_ids.contains(&s.token_id))
             .map(|(k, _)| k.clone())
             .collect();
+        let mut removed = Vec::new();
         for sid in drop_ids {
-            self.remove_session(&sid);
+            removed.extend(self.remove_session(&sid));
         }
+        removed
     }
 
-    fn sweep_expired(&mut self, cfg: &McpHttpConfig, now: u64) {
+    fn sweep_expired(&mut self, cfg: &McpHttpConfig, now: u64) -> Vec<String> {
         let expired: Vec<String> = self
             .sessions
             .iter()
@@ -216,9 +251,11 @@ impl SessionRegistry {
             })
             .map(|(k, _)| k.clone())
             .collect();
+        let mut removed = Vec::new();
         for sid in expired {
-            self.remove_session(&sid);
+            removed.extend(self.remove_session(&sid));
         }
+        removed
     }
 
     fn active_slots_for_agent(&self, agent: &str) -> Vec<(String, String, Option<String>)> {
@@ -241,13 +278,25 @@ impl SessionRegistry {
 struct SharedState {
     cfg: McpHttpConfig,
     bound_addr: SocketAddr,
-    store: Mutex<V2Store>,
-    tokens: Mutex<TokenStore>,
-    saved_sessions: Mutex<SavedSessionsStore>,
+    store: Arc<Mutex<V2Store>>,
+    tokens: Arc<Mutex<TokenStore>>,
+    saved_sessions: Arc<Mutex<SavedSessionsStore>>,
+    runtime: Option<Arc<V2DaemonRuntime>>,
+    outbound_tx: Option<mpsc::UnboundedSender<OutboundMcpEvent>>,
     sessions: Mutex<SessionRegistry>,
     conn_limit: Arc<Semaphore>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     server_shutdown_rx: watch::Receiver<bool>,
+}
+
+impl SharedState {
+    fn unregister_mailboxes(&self, leases: &[String]) {
+        if let Some(ref rt) = self.runtime {
+            for mb in leases {
+                rt.unregister_local_mailbox(mb);
+            }
+        }
+    }
 }
 
 pub struct McpHttpHandle {
@@ -255,6 +304,7 @@ pub struct McpHttpHandle {
     shared: Arc<SharedState>,
     shutdown_tx: watch::Sender<bool>,
     task: Option<tokio::task::JoinHandle<()>>,
+    sweeper_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl McpHttpHandle {
@@ -264,9 +314,48 @@ impl McpHttpHandle {
 
     /// Close all logical sessions and live SSE streams bound to `token_ids`.
     pub fn close_sessions_for_tokens(&self, token_ids: &[String]) {
-        if let Ok(mut reg) = self.shared.sessions.lock() {
-            reg.close_sessions_for_tokens(token_ids);
-        }
+        let leases = self
+            .shared
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .close_sessions_for_tokens(token_ids);
+        self.shared.unregister_mailboxes(&leases);
+    }
+
+    /// Start Normal token rotation (`Prepared` phase).
+    pub fn prepare_rotation(
+        &self,
+        profile: &str,
+        agent: &str,
+        bound_port: u16,
+        grace_secs: u64,
+    ) -> Result<(AuthenticatedToken, Zeroizing<String>), TokenError> {
+        let now = (self.shared.clock)();
+        self.shared
+            .tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .prepare_rotation(profile, agent, bound_port, grace_secs, now)
+    }
+
+    /// Activate `Prepared -> DualAccepted`.
+    pub fn activate_dual_accepted(&self, profile: &str, agent: &str) -> Result<(), TokenError> {
+        let now = (self.shared.clock)();
+        self.shared
+            .tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .activate_dual_accepted(profile, agent, now)
+    }
+
+    /// Transition `NewSessionConfirmed -> Migrated`.
+    pub fn mark_migrated(&self, profile: &str, agent: &str) -> Result<(), TokenError> {
+        self.shared
+            .tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mark_migrated(profile, agent)
     }
 
     /// Emergency-revoke a token ID and immediately terminate its sessions & SSE streams.
@@ -278,6 +367,36 @@ impl McpHttpHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .emergency_revoke_token(token_id, now)?;
+        self.close_sessions_for_tokens(&revoked);
+        Ok(revoked)
+    }
+
+    /// Emergency-revoke all tokens for `(profile, agent)` and terminate their sessions.
+    pub fn emergency_revoke_agent(
+        &self,
+        profile: &str,
+        agent: &str,
+    ) -> Result<Vec<String>, TokenError> {
+        let now = (self.shared.clock)();
+        let revoked = self
+            .shared
+            .tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .emergency_revoke_agent(profile, agent, now)?;
+        self.close_sessions_for_tokens(&revoked);
+        Ok(revoked)
+    }
+
+    /// Emergency-revoke all tokens bound to `port` and terminate their sessions.
+    pub fn emergency_revoke_port(&self, port: u16) -> Result<Vec<String>, TokenError> {
+        let now = (self.shared.clock)();
+        let revoked = self
+            .shared
+            .tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .emergency_revoke_port(port, now)?;
         self.close_sessions_for_tokens(&revoked);
         Ok(revoked)
     }
@@ -308,13 +427,24 @@ impl McpHttpHandle {
 
     pub fn shutdown(&mut self) {
         let _ = self.shutdown_tx.send(true);
-        if let Ok(mut reg) = self.shared.sessions.lock() {
+        let removed = {
+            let mut reg = self
+                .shared
+                .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let ids: Vec<String> = reg.sessions.keys().cloned().collect();
+            let mut all = Vec::new();
             for id in ids {
-                reg.remove_session(&id);
+                all.extend(reg.remove_session(&id));
             }
-        }
+            all
+        };
+        self.shared.unregister_mailboxes(&removed);
         if let Some(handle) = self.task.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.sweeper_task.take() {
             handle.abort();
         }
     }
@@ -326,32 +456,53 @@ impl Drop for McpHttpHandle {
     }
 }
 
+fn is_transient_accept_error(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::WouldBlock
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        // EMFILE (24) / ENFILE (23) on Unix FD exhaustion.
+        if matches!(err.raw_os_error(), Some(23 | 24)) {
+            return true;
+        }
+    }
+    false
+}
+
 pub struct McpHttpServer;
 
 impl McpHttpServer {
-    /// Bind strictly to a loopback address with an explicit non-zero port.
-    /// If the port is already occupied, refuses startup and emergency-revokes all
-    /// tokens bound to that port (`docs/mcp-http.md` §3).
+    /// Bind strictly to a loopback address with an explicit non-zero port, sharing
+    /// `store`, `tokens`, `saved_sessions`, and optional daemon `runtime` / outbound event queue.
     pub async fn bind(
         cfg: McpHttpConfig,
         store: Arc<Mutex<V2Store>>,
         tokens: Arc<Mutex<TokenStore>>,
         saved_sessions: Arc<Mutex<SavedSessionsStore>>,
+        clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+        runtime: Option<Arc<V2DaemonRuntime>>,
+        outbound_tx: Option<mpsc::UnboundedSender<OutboundMcpEvent>>,
     ) -> Result<McpHttpHandle, McpHttpError> {
-        let _ = (store, tokens, saved_sessions);
-        if !cfg.bind.is_loopback() {
-            return Err(McpHttpError::NonLoopbackBind);
-        }
-        if cfg.port == 0 {
-            return Err(McpHttpError::ZeroPortNotAllowed);
-        }
-        Err(McpHttpError::Io(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "use bind_owned to pass owned store, token store, and saved sessions",
-        )))
+        Self::bind_inner(
+            cfg,
+            store,
+            tokens,
+            saved_sessions,
+            clock,
+            runtime,
+            outbound_tx,
+            false,
+        )
     }
 
-    /// Bind and spawn the loopback Streamable HTTP MCP server with explicit clock.
+    /// Bind and spawn the loopback Streamable HTTP MCP server with owned stores and explicit clock.
     pub fn bind_owned(
         cfg: McpHttpConfig,
         store: V2Store,
@@ -359,7 +510,16 @@ impl McpHttpServer {
         saved_sessions: SavedSessionsStore,
         clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     ) -> Result<McpHttpHandle, McpHttpError> {
-        Self::bind_inner(cfg, store, tokens, saved_sessions, clock, false)
+        Self::bind_inner(
+            cfg,
+            Arc::new(Mutex::new(store)),
+            Arc::new(Mutex::new(tokens)),
+            Arc::new(Mutex::new(saved_sessions)),
+            clock,
+            None,
+            None,
+            false,
+        )
     }
 
     /// Bind on an ephemeral loopback port (`port = 0` permitted) for isolated testing.
@@ -371,15 +531,28 @@ impl McpHttpServer {
         clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     ) -> Result<McpHttpHandle, McpHttpError> {
         cfg.port = 0;
-        Self::bind_inner(cfg, store, tokens, saved_sessions, clock, true)
+        cfg.enforce_bound_port = false;
+        Self::bind_inner(
+            cfg,
+            Arc::new(Mutex::new(store)),
+            Arc::new(Mutex::new(tokens)),
+            Arc::new(Mutex::new(saved_sessions)),
+            clock,
+            None,
+            None,
+            true,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn bind_inner(
         cfg: McpHttpConfig,
-        store: V2Store,
-        mut tokens: TokenStore,
-        saved_sessions: SavedSessionsStore,
+        store: Arc<Mutex<V2Store>>,
+        tokens: Arc<Mutex<TokenStore>>,
+        saved_sessions: Arc<Mutex<SavedSessionsStore>>,
         clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+        runtime: Option<Arc<V2DaemonRuntime>>,
+        outbound_tx: Option<mpsc::UnboundedSender<OutboundMcpEvent>>,
         allow_ephemeral: bool,
     ) -> Result<McpHttpHandle, McpHttpError> {
         if !cfg.bind.is_loopback() {
@@ -400,7 +573,10 @@ impl McpHttpServer {
         socket.set_exclusive_address(true)?;
         if let Err(err) = socket.bind(&target_addr.into()) {
             if err.kind() == io::ErrorKind::AddrInUse && cfg.port != 0 {
-                let revoked = tokens.emergency_revoke_port(cfg.port, clock())?;
+                let revoked = tokens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .emergency_revoke_port(cfg.port, clock())?;
                 return Err(McpHttpError::PortOccupiedTokensRevoked {
                     port: cfg.port,
                     revoked_count: revoked.len(),
@@ -418,9 +594,11 @@ impl McpHttpServer {
         let shared = Arc::new(SharedState {
             cfg,
             bound_addr,
-            store: Mutex::new(store),
-            tokens: Mutex::new(tokens),
-            saved_sessions: Mutex::new(saved_sessions),
+            store,
+            tokens,
+            saved_sessions,
+            runtime,
+            outbound_tx,
             sessions: Mutex::new(SessionRegistry::new()),
             conn_limit,
             clock,
@@ -428,14 +606,19 @@ impl McpHttpServer {
         });
 
         let task_shared = shared.clone();
-        let mut loop_shutdown = shutdown_rx;
+        let mut loop_shutdown = shutdown_rx.clone();
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = loop_shutdown.changed() => break,
                     accept_res = listener.accept() => {
-                        let Ok((stream, _peer)) = accept_res else {
-                            break;
+                        let (stream, _peer) = match accept_res {
+                            Ok(pair) => pair,
+                            Err(ref e) if is_transient_accept_error(e) => {
+                                tokio::time::sleep(ACCEPT_TRANSIENT_BACKOFF).await;
+                                continue;
+                            }
+                            Err(_) => break,
                         };
                         let Ok(permit) = task_shared.conn_limit.clone().try_acquire_owned() else {
                             let mut s = stream;
@@ -452,11 +635,42 @@ impl McpHttpServer {
             }
         });
 
+        let sweep_shared = shared.clone();
+        let mut sweep_shutdown = shutdown_rx;
+        let sweeper_task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(SWEEPER_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = sweep_shutdown.changed() => break,
+                    _ = ticker.tick() => {
+                        let now = (sweep_shared.clock)();
+                        let retired = sweep_shared
+                            .tokens
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .retire_completed_or_expired(now)
+                            .unwrap_or_default();
+                        let mut leases = Vec::new();
+                        {
+                            let mut reg = sweep_shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                            if !retired.is_empty() {
+                                leases.extend(reg.close_sessions_for_tokens(&retired));
+                            }
+                            leases.extend(reg.sweep_expired(&sweep_shared.cfg, now));
+                        }
+                        sweep_shared.unregister_mailboxes(&leases);
+                    }
+                }
+            }
+        });
+
         Ok(McpHttpHandle {
             addr: bound_addr,
             shared,
             shutdown_tx,
             task: Some(task),
+            sweeper_task: Some(sweeper_task),
         })
     }
 }
@@ -489,6 +703,9 @@ fn header_values<'a>(headers: &'a [(String, String)], name: &str) -> Vec<&'a str
 
 fn parse_head(buf: &[u8]) -> Result<ParsedHead, (u16, &'static str)> {
     let end = find_header_end(buf).ok_or((431, "Request Header Fields Too Large"))?;
+    if end + 4 > MAX_HTTP_HEADER_BYTES {
+        return Err((431, "Request Header Fields Too Large"));
+    }
     let head_bytes = &buf[..end];
     let body_prefix = buf[end + 4..].to_vec();
     let head_str = std::str::from_utf8(head_bytes).map_err(|_| (400, "Bad Request"))?;
@@ -513,6 +730,10 @@ fn parse_head(buf: &[u8]) -> Result<ParsedHead, (u16, &'static str)> {
         let (name, val) = line.split_once(':').ok_or((400, "Bad Request"))?;
         let name = name.trim();
         if name.is_empty() || name.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
+            return Err((400, "Bad Request"));
+        }
+        // Reject C0 control bytes (other than HTAB), DEL, CR, LF, and NUL in header values.
+        if val.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7F) {
             return Err((400, "Bad Request"));
         }
         // Ignore X-Forwarded-* completely (§3).
@@ -628,14 +849,27 @@ async fn write_http_empty(
 async fn handle_connection(mut stream: TcpStream, shared: Arc<SharedState>) -> io::Result<()> {
     let read_timeout = Duration::from_secs(shared.cfg.read_timeout_secs.max(1));
 
-    // Step 1: Pre-auth header byte cap (<= 16 KiB).
+    // Step 1: Pre-auth header byte cap (<= 16 KiB) under ONE total read deadline.
+    // Allow reading body bytes arriving in the same TCP segment without false 431.
+    let head_deadline = Instant::now() + read_timeout;
+    let max_read_for_head = MAX_HTTP_HEADER_BYTES + 4096;
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
-    let head_end = loop {
+    loop {
         if let Some(pos) = find_header_end(&buf) {
-            break pos;
+            if pos + 4 > MAX_HTTP_HEADER_BYTES {
+                return write_http_json(
+                    &mut stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    &[],
+                    &json!({"error": "headers too large"}),
+                )
+                .await;
+            }
+            break;
         }
-        if buf.len() >= MAX_HTTP_HEADER_BYTES {
+        if buf.len() >= MAX_HTTP_HEADER_BYTES || buf.len() >= max_read_for_head {
             return write_http_json(
                 &mut stream,
                 431,
@@ -645,24 +879,16 @@ async fn handle_connection(mut stream: TcpStream, shared: Arc<SharedState>) -> i
             )
             .await;
         }
-        let n = match tokio::time::timeout(read_timeout, stream.read(&mut chunk)).await {
-            Ok(Ok(n)) if n > 0 => n,
-            _ => return Ok(()),
-        };
-        let remaining = MAX_HTTP_HEADER_BYTES.saturating_sub(buf.len());
-        if n > remaining {
-            return write_http_json(
-                &mut stream,
-                431,
-                "Request Header Fields Too Large",
-                &[],
-                &json!({"error": "headers too large"}),
-            )
-            .await;
-        }
+        let remaining_read = max_read_for_head.saturating_sub(buf.len()).min(chunk.len());
+        let n =
+            match tokio::time::timeout_at(head_deadline, stream.read(&mut chunk[..remaining_read]))
+                .await
+            {
+                Ok(Ok(n)) if n > 0 => n,
+                _ => return Ok(()),
+            };
         buf.extend_from_slice(&chunk[..n]);
-    };
-    let _ = head_end;
+    }
 
     let head = match parse_head(&buf) {
         Ok(h) => h,
@@ -774,17 +1000,22 @@ async fn handle_connection(mut stream: TcpStream, shared: Arc<SharedState>) -> i
         )
         .await;
     };
+    let expected_port = shared
+        .cfg
+        .enforce_bound_port
+        .then_some(shared.bound_addr.port());
     let (auth_opt, newly_retired) = {
         let mut ts = shared.tokens.lock().unwrap_or_else(|e| e.into_inner());
-        ts.authenticate(raw_bearer, now)
+        ts.authenticate_for_server(raw_bearer, &shared.cfg.profile, expected_port, now)
     }
     .unwrap_or((None, Vec::new()));
     if !newly_retired.is_empty() {
-        shared
+        let leases = shared
             .sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .close_sessions_for_tokens(&newly_retired);
+        shared.unregister_mailboxes(&leases);
     }
     let Some(auth) = auth_opt else {
         return write_http_json(
@@ -853,11 +1084,12 @@ async fn handle_connection(mut stream: TcpStream, shared: Arc<SharedState>) -> i
     let session_id = sid_vals.first().copied();
 
     // Sweep expired sessions before checking binding.
-    shared
+    let expired_leases = shared
         .sessions
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .sweep_expired(&shared.cfg, now);
+    shared.unregister_mailboxes(&expired_leases);
 
     match head.method.as_str() {
         "GET" => handle_get_sse(stream, shared, &auth, &endpoint, session_id).await,
@@ -901,6 +1133,7 @@ async fn handle_connection(mut stream: TcpStream, shared: Arc<SharedState>) -> i
                 false
             };
 
+            let body_deadline = Instant::now() + read_timeout;
             let mut body = head.body_prefix;
             if body.len() > content_length {
                 body.truncate(content_length);
@@ -908,7 +1141,7 @@ async fn handle_connection(mut stream: TcpStream, shared: Arc<SharedState>) -> i
             while body.len() < content_length {
                 let need = content_length - body.len();
                 let mut tmp = vec![0u8; need.min(4096)];
-                let n = match tokio::time::timeout(read_timeout, stream.read(&mut tmp)).await {
+                let n = match tokio::time::timeout_at(body_deadline, stream.read(&mut tmp)).await {
                     Ok(Ok(n)) if n > 0 => n,
                     _ => return Ok(()),
                 };
@@ -1054,13 +1287,12 @@ async fn handle_delete(
             s.token_id == auth.token_id && s.agent == auth.agent && s.endpoint == endpoint
         });
         if valid {
-            reg.remove_session(sid);
-            true
+            Some(reg.remove_session(sid))
         } else {
-            false
+            None
         }
     };
-    if !removed {
+    let Some(removed_leases) = removed else {
         return write_http_json(
             &mut stream,
             404,
@@ -1069,7 +1301,8 @@ async fn handle_delete(
             &json!({"error": "session not found"}),
         )
         .await;
-    }
+    };
+    shared.unregister_mailboxes(&removed_leases);
     write_http_json(&mut stream, 200, "OK", &[], &json!({"deleted": true})).await
 }
 
@@ -1126,8 +1359,8 @@ async fn handle_post(
                 let new_sid = to_lower_hex(&sid_bytes);
                 match reg.allocate_lease(&auth.agent) {
                     Ok(default_mb) => {
-                        let default_slot_id = default_mb
-                            .as_str()
+                        let default_mb_str = default_mb.as_str().to_owned();
+                        let default_slot_id = default_mb_str
                             .rsplit('/')
                             .next()
                             .unwrap_or("default")
@@ -1162,7 +1395,7 @@ async fn handle_post(
                                 shutdown_rx,
                             },
                         );
-                        Ok(new_sid)
+                        Ok((new_sid, default_mb_str))
                     }
                     Err(_) => Err((503, "Service Unavailable", "lease pool exhausted")),
                 }
@@ -1170,13 +1403,28 @@ async fn handle_post(
                 Err((500, "Internal Server Error", "csprng failure"))
             }
         };
-        let new_sid = match created {
-            Ok(s) => s,
+        let (new_sid, default_mb_str) = match created {
+            Ok(pair) => pair,
             Err((code, reason, msg)) => {
                 return write_http_json(&mut stream, code, reason, &[], &json!({"error": msg}))
                     .await;
             }
         };
+        if let Some(ref rt) = shared.runtime {
+            rt.register_local_mailbox(&default_mb_str);
+        }
+
+        // Negotiate MCP protocol version against supported list.
+        let negotiated_version = params
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .and_then(|req_ver| {
+                SUPPORTED_PROTOCOL_VERSIONS
+                    .iter()
+                    .copied()
+                    .find(|v| *v == req_ver)
+            })
+            .unwrap_or(DEFAULT_PROTOCOL_VERSION);
 
         // Mark `DualAccepted -> NewSessionConfirmed` if this was a rotating new token (§3.1).
         let _ = shared
@@ -1189,7 +1437,7 @@ async fn handle_post(
             "jsonrpc": "2.0",
             "id": id.unwrap_or(Value::Null),
             "result": {
-                "protocolVersion": DEFAULT_PROTOCOL_VERSION,
+                "protocolVersion": negotiated_version,
                 "capabilities": { "tools": {} },
                 "serverInfo": { "name": "un-agent-link", "version": "2.0.0-alpha.1" }
             }
@@ -1200,7 +1448,7 @@ async fn handle_post(
             "OK",
             &[
                 ("Mcp-Session-Id", &new_sid),
-                ("MCP-Protocol-Version", DEFAULT_PROTOCOL_VERSION),
+                ("MCP-Protocol-Version", negotiated_version),
             ],
             &resp,
         )
@@ -1318,17 +1566,163 @@ fn tool_err(msg: &str) -> Value {
 
 fn tool_definitions() -> Value {
     json!([
-        { "name": "announce", "description": "Set banner and optionally allocate a new conversation slot inside this MCP session" },
-        { "name": "participants", "description": "List local active conversation slots and mailbox leases" },
-        { "name": "ask", "description": "Queue an outbound consultation with optional durable retry_key" },
-        { "name": "inbox", "description": "List open inbound consultations for the resolved slot" },
-        { "name": "reply", "description": "Reply to an open inbound consultation" },
-        { "name": "result", "description": "Fetch consultation status/answer (supports compact: true)" },
-        { "name": "progress", "description": "Query progress for a consultation" },
-        { "name": "artifact_list", "description": "List committed artifact metadata and SHA-256 digests" },
-        { "name": "artifact_send", "description": "Stage and commit an artifact for a consultation" },
-        { "name": "artifact_get", "description": "Read a bounded slice (<= 64 KiB) or export a verified artifact into allowed_export_dir" }
+        {
+            "name": "announce",
+            "description": "Set banner and optionally allocate a new conversation slot inside this MCP session",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "banner": { "type": "string", "maxLength": 128 },
+                    "thread_id": { "type": "string" },
+                    "slot_hint": { "type": "string" },
+                    "as_session": { "type": "string" },
+                    "new_session": { "type": "boolean" },
+                    "restore_banner": { "type": "boolean" }
+                }
+            }
+        },
+        {
+            "name": "participants",
+            "description": "List local active conversation slots and mailbox leases",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "as_session": { "type": "string" },
+                    "thread_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "ask",
+            "description": "Queue an outbound consultation with optional durable retry_key",
+            "inputSchema": {
+                "type": "object",
+                "required": ["target_node", "to_mailbox", "body"],
+                "properties": {
+                    "target_node": { "type": "string" },
+                    "to_mailbox": { "type": "string" },
+                    "body": { "type": "string" },
+                    "retry_key": { "type": "string" },
+                    "ttl_secs": { "type": "integer", "minimum": 1 },
+                    "as_session": { "type": "string" },
+                    "thread_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "inbox",
+            "description": "List open inbound consultations for the resolved slot",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "as_session": { "type": "string" },
+                    "thread_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "reply",
+            "description": "Reply to an open inbound consultation",
+            "inputSchema": {
+                "type": "object",
+                "required": ["asker_node", "request_id", "body"],
+                "properties": {
+                    "asker_node": { "type": "string" },
+                    "request_id": { "type": "string" },
+                    "body": { "type": "string" },
+                    "as_session": { "type": "string" },
+                    "thread_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "result",
+            "description": "Fetch consultation status/answer (supports compact: true)",
+            "inputSchema": {
+                "type": "object",
+                "required": ["request_id"],
+                "properties": {
+                    "request_id": { "type": "string" },
+                    "compact": { "type": "boolean" },
+                    "as_session": { "type": "string" },
+                    "thread_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "progress",
+            "description": "Query progress for a consultation",
+            "inputSchema": {
+                "type": "object",
+                "required": ["request_id"],
+                "properties": {
+                    "request_id": { "type": "string" },
+                    "asker_node": { "type": "string" },
+                    "as_session": { "type": "string" },
+                    "thread_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "artifact_list",
+            "description": "List committed artifact metadata and SHA-256 digests",
+            "inputSchema": {
+                "type": "object",
+                "required": ["request_id"],
+                "properties": {
+                    "request_id": { "type": "string" },
+                    "asker_node": { "type": "string" },
+                    "as_session": { "type": "string" },
+                    "thread_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "artifact_send",
+            "description": "Stage and commit an artifact for a consultation",
+            "inputSchema": {
+                "type": "object",
+                "required": ["request_id", "safe_filename"],
+                "properties": {
+                    "request_id": { "type": "string" },
+                    "safe_filename": { "type": "string" },
+                    "content_base64": { "type": "string" },
+                    "content_utf8": { "type": "string" },
+                    "asker_node": { "type": "string" },
+                    "as_session": { "type": "string" },
+                    "thread_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "artifact_get",
+            "description": "Read a bounded slice (<= 64 KiB) or export a verified artifact into allowed_export_dir",
+            "inputSchema": {
+                "type": "object",
+                "required": ["request_id", "safe_filename"],
+                "properties": {
+                    "request_id": { "type": "string" },
+                    "safe_filename": { "type": "string" },
+                    "asker_node": { "type": "string" },
+                    "offset": { "type": "integer", "minimum": 0 },
+                    "max_bytes": { "type": "integer", "minimum": 1, "maximum": 65536 },
+                    "export_filename": { "type": "string" },
+                    "overwrite": { "type": "boolean" },
+                    "as_session": { "type": "string" },
+                    "thread_id": { "type": "string" }
+                }
+            }
+        }
     ])
+}
+
+fn consultation_owned_by_slot(
+    rec: &ConsultationRecord,
+    local_node: &NodeName,
+    slot_mb: &MailboxId,
+) -> bool {
+    (rec.asker_node == *local_node && rec.from_mailbox_id == *slot_mb)
+        || (rec.target_node == *local_node && rec.to_mailbox_id == *slot_mb)
 }
 
 /// Resolve conversation slot inside the current MCP session strictly by precedence:
@@ -1374,11 +1768,11 @@ fn dispatch_tool(
         "ask" => tool_ask(shared, auth, sid, args, now),
         "inbox" => tool_inbox(shared, sid, args, now),
         "reply" => tool_reply(shared, sid, args, now),
-        "result" => tool_result(shared, args),
-        "progress" => tool_progress(shared, args),
-        "artifact_list" => tool_artifact_list(shared, args),
+        "result" => tool_result(shared, sid, args),
+        "progress" => tool_progress(shared, sid, args),
+        "artifact_list" => tool_artifact_list(shared, sid, args),
         "artifact_send" => tool_artifact_send(shared, sid, args, now),
-        "artifact_get" => tool_artifact_get(shared, args),
+        "artifact_get" => tool_artifact_get(shared, sid, args),
         _ => tool_err("unknown tool"),
     }
 }
@@ -1390,14 +1784,11 @@ fn tool_announce(
     args: &Value,
     now: u64,
 ) -> Value {
-    let banner = args
-        .get("banner")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-    if banner.len() > 128 {
-        return tool_err("banner exceeds 128 bytes");
-    }
+    let raw_banner = args.get("banner").and_then(Value::as_str).unwrap_or("");
+    let restore_requested = args
+        .get("restore_banner")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let thread_id = args
         .get("thread_id")
         .and_then(Value::as_str)
@@ -1411,13 +1802,40 @@ fn tool_announce(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    let (slot, local_node) = {
+    let restored = if raw_banner.is_empty() || restore_requested {
+        shared
+            .saved_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .restore_banner(
+                &shared.cfg.profile,
+                &auth.agent,
+                thread_id.as_deref(),
+                slot_hint.as_deref(),
+                now,
+            )
+    } else {
+        None
+    };
+    let banner = if raw_banner.is_empty() {
+        restored.unwrap_or_default()
+    } else if restore_requested {
+        restored.unwrap_or_else(|| raw_banner.to_owned())
+    } else {
+        raw_banner.to_owned()
+    };
+    if banner.len() > 128 {
+        return tool_err("banner exceeds 128 bytes");
+    }
+
+    let (slot, local_node, newly_created_mb) = {
         let mut reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = if new_session {
+        let (slot, created_mb) = if new_session {
             let Ok(mb) = reg.allocate_lease(&auth.agent) else {
                 return tool_err("lease pool exhausted");
             };
-            let slot_id = mb.as_str().rsplit('/').next().unwrap_or("slot").to_owned();
+            let mb_str = mb.as_str().to_owned();
+            let slot_id = mb_str.rsplit('/').next().unwrap_or("slot").to_owned();
             let created = ConversationSlot {
                 slot_id: slot_id.clone(),
                 mailbox_id: mb,
@@ -1428,7 +1846,7 @@ fn tool_announce(
                 return tool_err("session not found");
             };
             sess.slots.insert(slot_id, created.clone());
-            created
+            (created, Some(mb_str))
         } else {
             let resolved = match resolve_slot(&reg, sid, args) {
                 Ok(s) => s,
@@ -1444,7 +1862,7 @@ fn tool_announce(
             if let Some(ref tid) = thread_id {
                 mut_slot.thread_id = Some(tid.clone());
             }
-            mut_slot.clone()
+            (mut_slot.clone(), None)
         };
         let node = shared
             .store
@@ -1453,10 +1871,13 @@ fn tool_announce(
             .local_node()
             .as_str()
             .to_owned();
-        (slot, node)
+        (slot, node, created_mb)
     };
+    if let (Some(rt), Some(mb_str)) = (&shared.runtime, newly_created_mb) {
+        rt.register_local_mailbox(&mb_str);
+    }
 
-    if !banner.is_empty() {
+    if !banner.is_empty() && !raw_banner.is_empty() && !restore_requested {
         let _ = shared
             .saved_sessions
             .lock()
@@ -1577,12 +1998,25 @@ fn tool_ask(
             request_id,
             transfer_id,
             expires_at,
-        }) => tool_ok(json!({
-            "request_id": request_id.as_str(),
-            "transfer_id_hex": to_lower_hex(&transfer_id),
-            "expires_at": expires_at,
-            "replayed": false,
-        })),
+        }) => {
+            if let Some(ref tx) = shared.outbound_tx {
+                let _ = tx.send(OutboundMcpEvent::AskCreated {
+                    request_id: request_id.clone(),
+                    target_node,
+                    from_mailbox_id: slot.mailbox_id,
+                    to_mailbox_id,
+                    transfer_id,
+                    body_utf8: body_utf8.to_owned(),
+                    expires_at,
+                });
+            }
+            tool_ok(json!({
+                "request_id": request_id.as_str(),
+                "transfer_id_hex": to_lower_hex(&transfer_id),
+                "expires_at": expires_at,
+                "replayed": false,
+            }))
+        }
         Ok(RetryOutcome::Replayed {
             request_id,
             transfer_id,
@@ -1670,15 +2104,34 @@ fn tool_reply(shared: &SharedState, sid: &str, args: &Value, now: u64) -> Value 
         .unwrap_or_else(|e| e.into_inner())
         .reply_local_consultation(&slot.mailbox_id, &asker_node, &request_id, body, tid, now)
     {
-        Ok(rec) => tool_ok(json!({
-            "request_id": rec.request_id.as_str(),
-            "state": "answered",
-        })),
+        Ok(rec) => {
+            if let Some(ref tx) = shared.outbound_tx {
+                let _ = tx.send(OutboundMcpEvent::ReplyCreated {
+                    asker_node,
+                    request_id: rec.request_id.clone(),
+                    from_mailbox_id: slot.mailbox_id,
+                    to_mailbox_id: rec.from_mailbox_id,
+                    transfer_id: tid,
+                    body_utf8: body.to_owned(),
+                });
+            }
+            tool_ok(json!({
+                "request_id": rec.request_id.as_str(),
+                "state": "answered",
+            }))
+        }
         Err(e) => tool_err(&e.to_string()),
     }
 }
 
-fn tool_result(shared: &SharedState, args: &Value) -> Value {
+fn tool_result(shared: &SharedState, sid: &str, args: &Value) -> Value {
+    let slot = {
+        let reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        match resolve_slot(&reg, sid, args) {
+            Ok(s) => s,
+            Err(e) => return tool_err(e),
+        }
+    };
     let Some(rid_s) = args.get("request_id").and_then(Value::as_str) else {
         return tool_err("request_id is required");
     };
@@ -1689,13 +2142,15 @@ fn tool_result(shared: &SharedState, args: &Value) -> Value {
         .get("compact")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let rec = shared
-        .store
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_consultation_by_request_id(&request_id);
+    let (local_node, rec) = {
+        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            store.local_node().clone(),
+            store.get_consultation_by_request_id(&request_id),
+        )
+    };
     match rec {
-        Ok(Some(c)) => {
+        Ok(Some(c)) if consultation_owned_by_slot(&c, &local_node, &slot.mailbox_id) => {
             let mut out = json!({
                 "request_id": c.request_id.as_str(),
                 "asker_node": c.asker_node.as_str(),
@@ -1711,12 +2166,19 @@ fn tool_result(shared: &SharedState, args: &Value) -> Value {
             }
             tool_ok(out)
         }
-        Ok(None) => tool_err("consultation not found"),
+        Ok(_) => tool_err("consultation not found"),
         Err(e) => tool_err(&e.to_string()),
     }
 }
 
-fn tool_progress(shared: &SharedState, args: &Value) -> Value {
+fn tool_progress(shared: &SharedState, sid: &str, args: &Value) -> Value {
+    let slot = {
+        let reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        match resolve_slot(&reg, sid, args) {
+            Ok(s) => s,
+            Err(e) => return tool_err(e),
+        }
+    };
     let Some(rid_s) = args.get("request_id").and_then(Value::as_str) else {
         return tool_err("request_id is required");
     };
@@ -1724,13 +2186,19 @@ fn tool_progress(shared: &SharedState, args: &Value) -> Value {
         return tool_err("invalid request_id");
     };
     let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+    let local_node = store.local_node().clone();
     let asker = match args.get("asker_node").and_then(Value::as_str) {
         Some(a) => match NodeName::parse(a) {
             Ok(n) => n,
             Err(_) => return tool_err("invalid asker_node"),
         },
-        None => store.local_node().clone(),
+        None => local_node.clone(),
     };
+    match store.get_consultation(&asker, &request_id) {
+        Ok(Some(c)) if consultation_owned_by_slot(&c, &local_node, &slot.mailbox_id) => {}
+        Ok(_) => return tool_err("consultation not found"),
+        Err(e) => return tool_err(&e.to_string()),
+    }
     match store.get_progress(&asker, &request_id) {
         Ok(Some(p)) => {
             let _ = ProgressV2 {
@@ -1753,7 +2221,14 @@ fn tool_progress(shared: &SharedState, args: &Value) -> Value {
     }
 }
 
-fn tool_artifact_list(shared: &SharedState, args: &Value) -> Value {
+fn tool_artifact_list(shared: &SharedState, sid: &str, args: &Value) -> Value {
+    let slot = {
+        let reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        match resolve_slot(&reg, sid, args) {
+            Ok(s) => s,
+            Err(e) => return tool_err(e),
+        }
+    };
     let Some(rid_s) = args.get("request_id").and_then(Value::as_str) else {
         return tool_err("request_id is required");
     };
@@ -1761,13 +2236,19 @@ fn tool_artifact_list(shared: &SharedState, args: &Value) -> Value {
         return tool_err("invalid request_id");
     };
     let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+    let local_node = store.local_node().clone();
     let asker = match args.get("asker_node").and_then(Value::as_str) {
         Some(a) => match NodeName::parse(a) {
             Ok(n) => n,
             Err(_) => return tool_err("invalid asker_node"),
         },
-        None => store.local_node().clone(),
+        None => local_node.clone(),
     };
+    match store.get_consultation(&asker, &request_id) {
+        Ok(Some(c)) if consultation_owned_by_slot(&c, &local_node, &slot.mailbox_id) => {}
+        Ok(_) => return tool_err("consultation not found"),
+        Err(e) => return tool_err(&e.to_string()),
+    }
     match store.list_committed_artifacts(&asker, &request_id) {
         Ok(items) => {
             let list: Vec<Value> = items
@@ -1789,7 +2270,14 @@ fn tool_artifact_list(shared: &SharedState, args: &Value) -> Value {
     }
 }
 
-fn tool_artifact_send(shared: &SharedState, _sid: &str, args: &Value, now: u64) -> Value {
+fn tool_artifact_send(shared: &SharedState, sid: &str, args: &Value, now: u64) -> Value {
+    let slot = {
+        let reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        match resolve_slot(&reg, sid, args) {
+            Ok(s) => s,
+            Err(e) => return tool_err(e),
+        }
+    };
     let Some(rid_s) = args.get("request_id").and_then(Value::as_str) else {
         return tool_err("request_id is required");
     };
@@ -1816,7 +2304,7 @@ fn tool_artifact_send(shared: &SharedState, _sid: &str, args: &Value, now: u64) 
         return tool_err("artifact exceeds 2 MiB limit");
     }
     let artifact = ArtifactV2 {
-        request_id,
+        request_id: request_id.clone(),
         safe_filename,
         sha256: sha256(&content),
         content,
@@ -1830,6 +2318,11 @@ fn tool_artifact_send(shared: &SharedState, _sid: &str, args: &Value, now: u64) 
         },
         None => local_node.clone(),
     };
+    match store.get_consultation(&asker, &request_id) {
+        Ok(Some(c)) if consultation_owned_by_slot(&c, &local_node, &slot.mailbox_id) => {}
+        Ok(_) => return tool_err("consultation not found"),
+        Err(e) => return tool_err(&e.to_string()),
+    }
     match stage_and_commit_artifact(
         &mut store,
         &shared.cfg.artifact_config,
@@ -1855,7 +2348,14 @@ fn tool_artifact_send(shared: &SharedState, _sid: &str, args: &Value, now: u64) 
     }
 }
 
-fn tool_artifact_get(shared: &SharedState, args: &Value) -> Value {
+fn tool_artifact_get(shared: &SharedState, sid: &str, args: &Value) -> Value {
+    let slot = {
+        let reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        match resolve_slot(&reg, sid, args) {
+            Ok(s) => s,
+            Err(e) => return tool_err(e),
+        }
+    };
     let Some(rid_s) = args.get("request_id").and_then(Value::as_str) else {
         return tool_err("request_id is required");
     };
@@ -1865,15 +2365,37 @@ fn tool_artifact_get(shared: &SharedState, args: &Value) -> Value {
     let Some(name_s) = args.get("safe_filename").and_then(Value::as_str) else {
         return tool_err("safe_filename is required");
     };
+
+    // Validate slice parameters BEFORE reading disk.
+    let export_filename = args.get("export_filename").and_then(Value::as_str);
+    let max_bytes = if export_filename.is_none() {
+        let mb = args
+            .get("max_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_ARTIFACT_SLICE_BYTES as u64) as usize;
+        if mb == 0 || mb > MAX_ARTIFACT_SLICE_BYTES {
+            return tool_err("max_bytes must be between 1 and 65536");
+        }
+        mb
+    } else {
+        0
+    };
+
     let meta = {
         let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        let local_node = store.local_node().clone();
         let asker = match args.get("asker_node").and_then(Value::as_str) {
             Some(a) => match NodeName::parse(a) {
                 Ok(n) => n,
                 Err(_) => return tool_err("invalid asker_node"),
             },
-            None => store.local_node().clone(),
+            None => local_node.clone(),
         };
+        match store.get_consultation(&asker, &request_id) {
+            Ok(Some(c)) if consultation_owned_by_slot(&c, &local_node, &slot.mailbox_id) => {}
+            Ok(_) => return tool_err("consultation not found"),
+            Err(e) => return tool_err(&e.to_string()),
+        }
         match store.get_committed_artifact(&asker, &request_id, name_s) {
             Ok(Some(m)) => m,
             Ok(None) => return tool_err("artifact not found"),
@@ -1887,6 +2409,9 @@ fn tool_artifact_get(shared: &SharedState, args: &Value) -> Value {
     if fmeta.file_type().is_symlink() || !fmeta.is_file() {
         return tool_err("artifact file is not a regular file");
     }
+    if fmeta.len() != meta.size_bytes || fmeta.len() > MAX_ARTIFACT_RAW_BYTES as u64 {
+        return tool_err("artifact file size mismatch");
+    }
     let Ok(bytes) = fs::read(&artifact_path) else {
         return tool_err("failed to read artifact file");
     };
@@ -1895,14 +2420,18 @@ fn tool_artifact_get(shared: &SharedState, args: &Value) -> Value {
     }
 
     // Export mode: write atomically into operator-configured allowed_export_dir ONLY.
-    if let Some(export_name_raw) = args.get("export_filename").and_then(Value::as_str) {
+    if let Some(export_name_raw) = export_filename {
         let Ok(export_name) = SafeFilename::parse(export_name_raw) else {
             return tool_err("invalid export_filename");
         };
         let Some(ref export_dir) = shared.cfg.allowed_export_dir else {
             return tool_err("artifact export is disabled (allowed_export_dir not configured)");
         };
-        if let Err(e) = export_verified_file(export_dir, export_name.as_str(), &bytes) {
+        let overwrite = args
+            .get("overwrite")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if let Err(e) = export_verified_file(export_dir, export_name.as_str(), &bytes, overwrite) {
             return tool_err(&e);
         }
         return tool_ok(json!({
@@ -1916,13 +2445,6 @@ fn tool_artifact_get(shared: &SharedState, args: &Value) -> Value {
 
     // Bounded slice mode: cap max_bytes at 64 KiB.
     let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-    let max_bytes = args
-        .get("max_bytes")
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_ARTIFACT_SLICE_BYTES as u64) as usize;
-    if max_bytes == 0 || max_bytes > MAX_ARTIFACT_SLICE_BYTES {
-        return tool_err("max_bytes must be between 1 and 65536");
-    }
     let start = offset.min(bytes.len());
     let end = start.saturating_add(max_bytes).min(bytes.len());
     let slice = &bytes[start..end];
@@ -1939,7 +2461,12 @@ fn tool_artifact_get(shared: &SharedState, args: &Value) -> Value {
     }))
 }
 
-fn export_verified_file(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), String> {
+fn export_verified_file(
+    dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+    overwrite: bool,
+) -> Result<(), String> {
     if fs::symlink_metadata(dir).map_or(true, |m| m.file_type().is_symlink() || !m.is_dir()) {
         return Err("allowed_export_dir must exist and not be a symlink".to_owned());
     }
@@ -1959,7 +2486,17 @@ fn export_verified_file(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), 
     }
     tmp.write_all(bytes).map_err(|_| "export write failed")?;
     tmp.as_file().sync_all().map_err(|_| "export sync failed")?;
-    tmp.persist(&target).map_err(|_| "export persist failed")?;
+    if overwrite {
+        tmp.persist(&target).map_err(|_| "export persist failed")?;
+    } else {
+        tmp.persist_noclobber(&target).map_err(|e| {
+            if e.error.kind() == io::ErrorKind::AlreadyExists {
+                "export target already exists (pass overwrite: true to replace)"
+            } else {
+                "export persist failed"
+            }
+        })?;
+    }
     #[cfg(unix)]
     {
         let _ = File::open(dir).and_then(|d| d.sync_all());

@@ -452,6 +452,28 @@ impl TokenStore {
         raw_bearer: &str,
         now_unix: u64,
     ) -> Result<(Option<AuthenticatedToken>, Vec<String>), TokenError> {
+        self.authenticate_inner(raw_bearer, None, None, now_unix)
+    }
+
+    /// Authenticate a Bearer token strictly bound to `expected_profile` and (when provided)
+    /// `expected_port`, preventing cross-profile or cross-port token replay.
+    pub fn authenticate_for_server(
+        &mut self,
+        raw_bearer: &str,
+        expected_profile: &str,
+        expected_port: Option<u16>,
+        now_unix: u64,
+    ) -> Result<(Option<AuthenticatedToken>, Vec<String>), TokenError> {
+        self.authenticate_inner(raw_bearer, Some(expected_profile), expected_port, now_unix)
+    }
+
+    fn authenticate_inner(
+        &mut self,
+        raw_bearer: &str,
+        expected_profile: Option<&str>,
+        expected_port: Option<u16>,
+        now_unix: u64,
+    ) -> Result<(Option<AuthenticatedToken>, Vec<String>), TokenError> {
         let newly_retired = self.retire_completed_or_expired(now_unix)?;
         let presented = sha256(raw_bearer.as_bytes());
         let mut matched: Option<AuthenticatedToken> = None;
@@ -459,7 +481,9 @@ impl TokenStore {
             let stored = decode_hex_fixed::<32>(&tok.token_sha256_hex)
                 .map_err(|_| TokenError::Invalid("corrupt stored token digest"))?;
             let eq = ct_eq_32(&stored, &presented);
-            if eq && tok.status.is_accepted() {
+            let profile_ok = expected_profile.is_none_or(|p| tok.profile == p);
+            let port_ok = expected_port.is_none_or(|port| tok.bound_port == port);
+            if eq && tok.status.is_accepted() && profile_ok && port_ok {
                 matched = Some(AuthenticatedToken {
                     profile: tok.profile.clone(),
                     agent: tok.agent.clone(),
@@ -488,6 +512,8 @@ impl TokenStore {
     }
 
     /// Emergency-revoke a specific token ID immediately.
+    /// When revoking one side of an active rotation, restores/promotes the surviving
+    /// peer token back to `Active` so the agent is not stranded.
     pub fn emergency_revoke_token(
         &mut self,
         token_id: &str,
@@ -502,9 +528,51 @@ impl TokenStore {
             }
         }
         if !revoked.is_empty() {
+            let mut promote_to_active = Vec::new();
+            let mut retire_prepared = Vec::new();
             for rot in &mut self.file.rotations {
-                if revoked.contains(&rot.old_token_id) || revoked.contains(&rot.new_token_id) {
+                if rot.phase == RotationPhase::Retired {
+                    continue;
+                }
+                let old_revoked = revoked.contains(&rot.old_token_id);
+                let new_revoked = revoked.contains(&rot.new_token_id);
+                if old_revoked || new_revoked {
+                    match rot.phase {
+                        RotationPhase::Prepared => {
+                            if new_revoked && !old_revoked {
+                                promote_to_active.push(rot.old_token_id.clone());
+                            } else if old_revoked && !new_revoked {
+                                // Prepared token was never activated; retire it instead of promoting.
+                                retire_prepared.push(rot.new_token_id.clone());
+                            }
+                        }
+                        RotationPhase::DualAccepted
+                        | RotationPhase::NewSessionConfirmed
+                        | RotationPhase::Migrated => {
+                            if old_revoked && !new_revoked {
+                                promote_to_active.push(rot.new_token_id.clone());
+                            } else if new_revoked && !old_revoked {
+                                promote_to_active.push(rot.old_token_id.clone());
+                            }
+                        }
+                        RotationPhase::Retired => {}
+                    }
                     rot.phase = RotationPhase::Retired;
+                }
+            }
+            for tok in &mut self.file.tokens {
+                if promote_to_active.contains(&tok.token_id)
+                    && matches!(
+                        tok.status,
+                        TokenStatus::DualAccepted | TokenStatus::RotatingOld
+                    )
+                {
+                    tok.status = TokenStatus::Active;
+                } else if retire_prepared.contains(&tok.token_id)
+                    && tok.status == TokenStatus::Prepared
+                {
+                    tok.status = TokenStatus::Retired;
+                    tok.retired_at = Some(now_unix);
                 }
             }
             self.persist()?;
