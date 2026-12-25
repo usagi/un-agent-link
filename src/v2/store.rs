@@ -100,6 +100,7 @@ pub enum V2StoreError {
     InvalidInput(&'static str),
     RetryKeyConflict,
     RenewalConflict,
+    RenewalNotFound,
     RenewalExpired,
     TrustStateViolation(&'static str),
     EpochConflict,
@@ -125,6 +126,7 @@ impl std::fmt::Display for V2StoreError {
             Self::RenewalConflict => {
                 f.write_str("conflicting renewal request for predecessor certificate")
             }
+            Self::RenewalNotFound => f.write_str("matching renewal record not found"),
             Self::RenewalExpired => f.write_str("renewal request has expired and is closed"),
             Self::TrustStateViolation(m) => write!(f, "trust state violation: {m}"),
             Self::EpochConflict => f.write_str("active issuer epoch split-brain conflict"),
@@ -3944,6 +3946,11 @@ impl V2Store {
         response_cbor: &[u8],
         now_unix: u64,
     ) -> Result<IssuerRenewalOutcome> {
+        if !self.can_issue() {
+            return Err(V2StoreError::TrustStateViolation(
+                "node is not active issuer",
+            ));
+        }
         issuance_event.verify(&self.ca_pub, self.cluster_id)?;
         let mut next_issuances = self.issuances.clone();
         let ev_digest = issuance_event.entry_digest()?;
@@ -3996,6 +4003,14 @@ impl V2Store {
             }
         }
 
+        if self.has_active_untracked_successor_issuance(
+            node_name,
+            &issuance_event.initial_pubkey_sha256,
+            issuance_event.cert_seq,
+        ) {
+            return Err(V2StoreError::RenewalConflict);
+        }
+
         if !in_recovery {
             self.stage_pending_floor_full(
                 next_gen,
@@ -4007,12 +4022,6 @@ impl V2Store {
                 Self::collect_rev_digests_hex(&self.revocations),
                 Self::collect_iss_digests_hex(&next_issuances),
             )?;
-        }
-
-        if !self.can_issue() {
-            return Err(V2StoreError::TrustStateViolation(
-                "node is not active issuer",
-            ));
         }
 
         let tx = self
@@ -4204,9 +4213,25 @@ impl V2Store {
             )
             .optional()?;
         let Some((old_serial_raw, state, issued_at)) = row else {
-            return Err(V2StoreError::InvalidInput(
-                "matching renewal record not found for commit",
-            ));
+            let archived: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM issuer_renewal_history
+                               WHERE node_name = ?1 AND renewal_id = ?2)",
+                params![sender_node.as_str(), renewal_id.as_slice()],
+                |r| r.get(0),
+            )?;
+            if archived {
+                return Err(V2StoreError::RenewalExpired);
+            }
+            let diff_hash: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM issuer_renewals
+                               WHERE node_name = ?1 AND renewal_id = ?2)",
+                params![sender_node.as_str(), renewal_id.as_slice()],
+                |r| r.get(0),
+            )?;
+            if diff_hash {
+                return Err(V2StoreError::RenewalConflict);
+            }
+            return Err(V2StoreError::RenewalNotFound);
         };
         let old_serial = CertSerial::from_bytes(blob_to_fixed::<16>(
             old_serial_raw,
@@ -4263,6 +4288,127 @@ impl V2Store {
             }
         }
         false
+    }
+
+    /// Return `true` when the verified issuance set contains a non-revoked certificate for the
+    /// same node lineage at `expected_cert_seq` (e.g., issued by a previous active issuer).
+    pub fn has_active_untracked_successor_issuance(
+        &self,
+        node_name: &NodeName,
+        initial_pubkey_sha256: &[u8; 32],
+        expected_cert_seq: u64,
+    ) -> bool {
+        let mut cursor: Option<[u8; 32]> = None;
+        while let Ok((page, has_more)) = self.issuances.page_after(cursor, 64) {
+            if page.is_empty() {
+                break;
+            }
+            for ev in page {
+                if let Ok(d) = ev.entry_digest() {
+                    cursor = Some(d);
+                }
+                if ev.node_name == *node_name
+                    && ev.initial_pubkey_sha256 == *initial_pubkey_sha256
+                    && ev.cert_seq == expected_cert_seq
+                    && !self.revocations.is_revoked(
+                        node_name,
+                        &ev.current_pubkey_sha256,
+                        ev.cert_serial,
+                    )
+                {
+                    return true;
+                }
+            }
+            if !has_more {
+                break;
+            }
+        }
+        false
+    }
+
+    /// Return `true` if `issuer_renewals` already holds a committed row matching
+    /// `(sender_node, renewal_id, sender_cert_sha256)` (read-only idempotent check).
+    pub fn is_issuer_renewal_already_committed(
+        &self,
+        sender_node: &NodeName,
+        renewal_id: [u8; 16],
+        sender_cert_sha256: [u8; 32],
+    ) -> Result<bool> {
+        let exists: bool = self.db.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM issuer_renewals
+                WHERE node_name = ?1 AND renewal_id = ?2 AND new_cert_sha256 = ?3
+                  AND state IN ('old_serial_revocation_scheduled', 'old_serial_revoked')
+            )",
+            params![
+                sender_node.as_str(),
+                renewal_id.as_slice(),
+                sender_cert_sha256.as_slice(),
+            ],
+            |r| r.get(0),
+        )?;
+        Ok(exists)
+    }
+
+    /// Permanently transition any `issued_pending` / `old_serial_revocation_scheduled` renewal
+    /// rows to `old_serial_revoked` once the verified revocation set holds the matching CA-signed
+    /// predecessor revocation proof, ensuring later revocation pruning never re-exposes S2.
+    pub fn reconcile_committed_issuer_renewals(&mut self) -> Result<usize> {
+        let mut matched: Vec<(String, Vec<u8>)> = Vec::new();
+        {
+            let mut stmt = self.db.prepare(
+                "SELECT node_name, old_cert_serial, renewal_id, new_cert_sha256
+                 FROM issuer_renewals
+                 WHERE state IN ('issued_pending', 'old_serial_revocation_scheduled')",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (node_s, old_ser_raw, rid_raw, new_sha_raw) = row?;
+                let Ok(node) = NodeName::parse(&node_s) else {
+                    continue;
+                };
+                let Ok(old_ser_arr) = blob_to_fixed::<16>(old_ser_raw.clone(), "bad serial") else {
+                    continue;
+                };
+                let Ok(old_serial) = CertSerial::from_bytes(old_ser_arr) else {
+                    continue;
+                };
+                let Ok(rid) = blob_to_fixed::<16>(rid_raw, "bad renewal_id") else {
+                    continue;
+                };
+                let Ok(new_sha) = blob_to_fixed::<32>(new_sha_raw, "bad new_cert_sha256") else {
+                    continue;
+                };
+                if self.has_signed_renewal_commit_revocation(&node, old_serial, &rid, &new_sha) {
+                    matched.push((node_s, old_ser_raw));
+                }
+            }
+        }
+        if matched.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut updated = 0usize;
+        for (node_s, old_ser_raw) in matched {
+            updated += tx.execute(
+                "UPDATE issuer_renewals
+                 SET state = 'old_serial_revoked', revoke_due_at = NULL
+                 WHERE node_name = ?1 AND old_cert_serial = ?2
+                   AND state IN ('issued_pending', 'old_serial_revocation_scheduled')",
+                params![node_s, old_ser_raw],
+            )?;
+        }
+        tx.commit()?;
+        Ok(updated)
     }
 
     /// Return `true` when the verified issuance set contains a CA-signed renewal for
@@ -4517,14 +4663,20 @@ impl V2Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some((ex_rid, ex_state_s)) = existing
-            && ex_rid.as_slice() == renewal_id.as_slice()
-            && let Ok(ex_stage) = NodeRenewalStage::parse(&ex_state_s)
-            && stage_rank(ex_stage) > stage_rank(stage)
-        {
-            return Err(V2StoreError::InvalidInput(
-                "cannot regress persisted node_renewal_state stage",
-            ));
+        if let Some((ex_rid, ex_state_s)) = existing {
+            if ex_rid.as_slice() != renewal_id.as_slice() {
+                if NodeRenewalStage::parse(&ex_state_s).ok() != Some(NodeRenewalStage::Committed) {
+                    return Err(V2StoreError::InvalidInput(
+                        "cannot overwrite unfinished node_renewal_state with different renewal_id",
+                    ));
+                }
+            } else if let Ok(ex_stage) = NodeRenewalStage::parse(&ex_state_s)
+                && stage_rank(ex_stage) > stage_rank(stage)
+            {
+                return Err(V2StoreError::InvalidInput(
+                    "cannot regress persisted node_renewal_state stage",
+                ));
+            }
         }
         tx.execute(
             "INSERT INTO node_renewal_state (

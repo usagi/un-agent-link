@@ -544,6 +544,11 @@ impl V2DaemonRuntime {
                 Ok(n) => report.expired_consultations = n,
                 Err(e) => report.errors.push(format!("expire_consultations: {e}")),
             }
+            if let Err(e) = s.reconcile_committed_issuer_renewals() {
+                report
+                    .errors
+                    .push(format!("reconcile_committed_issuer_renewals: {e}"));
+            }
             if s.trust_state() != DaemonTrustState::RecoverySyncOnly {
                 match s.prune_expired_revocations(now_unix) {
                     Ok(n) => report.pruned_revocations = n,
@@ -1777,8 +1782,18 @@ impl V2DaemonRuntime {
                 } else {
                     let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
                     if !s.can_issue() {
-                        let detail = latest_issuer_epoch_cbor(&s);
-                        (AckStatus::Rejected, AckSubcode::NotActiveIssuer, detail)
+                        match s.is_issuer_renewal_already_committed(
+                            &sender,
+                            commit.renewal_id,
+                            sender_cert_sha,
+                        ) {
+                            Ok(true) => (AckStatus::Duplicate, AckSubcode::None, Vec::new()),
+                            Ok(false) => {
+                                let detail = latest_issuer_epoch_cbor(&s);
+                                (AckStatus::Rejected, AckSubcode::NotActiveIssuer, detail)
+                            }
+                            Err(_) => (AckStatus::Overloaded, AckSubcode::None, Vec::new()),
+                        }
                     } else {
                         match s.record_issuer_renewal_commit(
                             &sender,
@@ -1790,12 +1805,10 @@ impl V2DaemonRuntime {
                             Err(V2StoreError::RenewalExpired) => {
                                 (AckStatus::Rejected, AckSubcode::RequestClosed, Vec::new())
                             }
-                            Err(V2StoreError::Database(_))
-                            | Err(V2StoreError::Floor(_))
-                            | Err(V2StoreError::Io(_)) => {
-                                (AckStatus::Overloaded, AckSubcode::None, Vec::new())
+                            Err(V2StoreError::RenewalConflict) => {
+                                (AckStatus::Rejected, AckSubcode::IdConflict, Vec::new())
                             }
-                            Err(V2StoreError::InvalidInput(_))
+                            Err(V2StoreError::RenewalNotFound)
                                 if s.is_prior_other_issuer_renewal(
                                     &sender,
                                     opened.sender_cert.serial,
@@ -1803,6 +1816,12 @@ impl V2DaemonRuntime {
                             {
                                 let detail = latest_issuer_epoch_cbor(&s);
                                 (AckStatus::Rejected, AckSubcode::NotActiveIssuer, detail)
+                            }
+                            Err(V2StoreError::RenewalNotFound)
+                            | Err(V2StoreError::Database(_))
+                            | Err(V2StoreError::Floor(_))
+                            | Err(V2StoreError::Io(_)) => {
+                                (AckStatus::Overloaded, AckSubcode::None, Vec::new())
                             }
                             Err(_) => (AckStatus::Rejected, AckSubcode::IdConflict, Vec::new()),
                         }
@@ -1912,11 +1931,18 @@ impl V2DaemonRuntime {
         let Some(cert_epoch) = s.latest_cert_epoch().cloned() else {
             return (AckStatus::Rejected, AckSubcode::NotActiveIssuer, Vec::new());
         };
-        let Ok(new_serial) = generate_unique_serial(s.revocations(), s.issuances()) else {
-            return (AckStatus::Overloaded, AckSubcode::None, Vec::new());
-        };
         let Some(next_seq) = old_leaf.ext.cert_seq.checked_add(1) else {
             return (AckStatus::Invalid, AckSubcode::None, Vec::new());
+        };
+        if s.has_active_untracked_successor_issuance(
+            sender,
+            &old_leaf.ext.initial_pubkey_sha256,
+            next_seq,
+        ) {
+            return (AckStatus::Overloaded, AckSubcode::None, Vec::new());
+        }
+        let Ok(new_serial) = generate_unique_serial(s.revocations(), s.issuances()) else {
+            return (AckStatus::Overloaded, AckSubcode::None, Vec::new());
         };
         let ext = LeafExtV2 {
             cert_seq: next_seq,
@@ -2022,6 +2048,13 @@ impl V2DaemonRuntime {
         let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
         if !s.can_issue() {
             return (0, 0, Vec::new());
+        }
+        if let Err(e) = s.reconcile_committed_issuer_renewals() {
+            return (
+                0,
+                1,
+                vec![format!("reconcile_committed_issuer_renewals: {e}")],
+            );
         }
         let due = match s.due_renewal_revocations(now_unix) {
             Ok(d) => d,
