@@ -36,8 +36,7 @@ use un_agent_link_protocol::payloads::{
     RenewRequestV2, RenewResponseV2, StateSyncReqV2,
 };
 use un_agent_link_protocol::state::{
-    CertEpochV2, DaemonTrustState, IssuanceEventV2, IssuanceKind, IssuerEpochV2, RevocationEntryV2,
-    RevocationScope,
+    CertEpochV2, DaemonTrustState, IssuerEpochV2, RevocationEntryV2, RevocationScope,
 };
 use un_agent_link_protocol::{AckStatus, AckSubcode, HPKE_KEY_GRACE_SECS, Purpose};
 use un_agent_link_zenoh::{
@@ -116,7 +115,7 @@ fn make_runtime(
     subdir: &str,
     id: DaemonIdentity,
     trust_state: DaemonTrustState,
-) -> Arc<Mutex<V2DaemonRuntime>> {
+) -> Arc<V2DaemonRuntime> {
     let base = dir.path().join(subdir);
     let store = V2Store::open(
         base.join("ual-v2.sqlite3"),
@@ -128,7 +127,7 @@ fn make_runtime(
     )
     .unwrap();
     let art_cfg = ArtifactJournalConfig::new(base.join("artifacts"));
-    Arc::new(Mutex::new(V2DaemonRuntime::new(store, id, art_cfg)))
+    Arc::new(V2DaemonRuntime::new(store, id, art_cfg))
 }
 
 #[tokio::test]
@@ -165,26 +164,23 @@ async fn multi_node_in_memory_bus_4queue_e2e() {
     )
     .unwrap();
     {
-        let mut a = admin_rt.lock().unwrap();
-        a.store.mark_initialized().unwrap();
-        a.store.insert_cert_epoch(ce1.clone()).unwrap();
-        a.store.promote_active_issuer(epoch1.clone()).unwrap();
-        a.store.insert_revocation(rev_old, NOW).unwrap();
-        assert!(a.store.can_issue());
+        let mut a = admin_rt.store.lock().unwrap();
+        a.mark_initialized().unwrap();
+        a.insert_cert_epoch(ce1.clone()).unwrap();
+        a.promote_active_issuer(epoch1.clone()).unwrap();
+        a.insert_revocation(rev_old, NOW).unwrap();
+        assert!(a.can_issue());
     }
 
     // Track SSE advisory notifications on beta.
     let sse_events: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let sse_clone = sse_events.clone();
-    beta_rt
-        .lock()
-        .unwrap()
-        .set_sse_notifier(Arc::new(move |agent, msg| {
-            sse_clone
-                .lock()
-                .unwrap()
-                .push((agent.to_owned(), msg.to_owned()));
-        }));
+    beta_rt.set_sse_notifier(Arc::new(move |agent, msg| {
+        sse_clone
+            .lock()
+            .unwrap()
+            .push((agent.to_owned(), msg.to_owned()));
+    }));
 
     let bus = InMemoryBus::new(cluster_id());
     let admin_bus = Arc::new(
@@ -225,16 +221,19 @@ async fn multi_node_in_memory_bus_4queue_e2e() {
 
     // 1. StateSync: beta starts in BootstrapSyncRequired, pulls revocation + epochs from alpha-admin, becomes Healthy.
     let (sync_sealed, sync_req_payload) = {
-        let b = beta_rt.lock().unwrap();
+        let (rev_h, iss_h) = {
+            let s = beta_rt.store.lock().unwrap();
+            (s.revocations().set_hash(), s.issuances().set_hash())
+        };
         let req = StateSyncReqV2 {
             rev_after_digest: None,
             rev_max_entries: 64,
-            requester_rev_set_hash: b.store.revocations().set_hash(),
+            requester_rev_set_hash: rev_h,
             iss_after_digest: None,
             iss_max_entries: 32,
-            requester_iss_set_hash: b.store.issuances().set_hash(),
+            requester_iss_set_hash: iss_h,
         };
-        let sealed = b
+        let sealed = beta_rt
             .build_state_sync_request(&node("alpha-admin"), None, None, NOW)
             .unwrap();
         (sealed, req)
@@ -248,10 +247,22 @@ async fn multi_node_in_memory_bus_4queue_e2e() {
         .await
         .unwrap();
     {
-        let mut b = beta_rt.lock().unwrap();
-        let step = b
+        // Mismatched expected_peer must be rejected.
+        assert!(
+            beta_rt
+                .apply_state_sync_reply(
+                    &sync_reply,
+                    &node("impostor"),
+                    &sync_req_payload,
+                    sync_sealed.envelope.nonce,
+                    NOW,
+                )
+                .is_err()
+        );
+        let step = beta_rt
             .apply_state_sync_reply(
                 &sync_reply,
+                &node("alpha-admin"),
                 &sync_req_payload,
                 sync_sealed.envelope.nonce,
                 NOW,
@@ -259,46 +270,39 @@ async fn multi_node_in_memory_bus_4queue_e2e() {
             .unwrap();
         assert_eq!(step.inserted_revocations, 1);
         assert!(step.hashes_match);
-        let rev_h = b.store.revocations().set_hash();
-        let iss_h = b.store.issuances().set_hash();
-        b.store.complete_bootstrap_sync(rev_h, iss_h).unwrap();
-        assert_eq!(b.store.trust_state(), DaemonTrustState::Healthy);
+        let mut s = beta_rt.store.lock().unwrap();
+        let rev_h = s.revocations().set_hash();
+        let iss_h = s.issuances().set_hash();
+        s.complete_bootstrap_sync(rev_h, iss_h).unwrap();
+        assert_eq!(s.trust_state(), DaemonTrustState::Healthy);
     }
 
     // 2. Discovery via InfoSnapshotV2 put populates PeerDirectory.
-    let admin_put = admin_rt
-        .lock()
-        .unwrap()
-        .build_info_snapshot_put(NOW)
-        .unwrap();
-    let beta_put = beta_rt
-        .lock()
-        .unwrap()
-        .build_info_snapshot_put(NOW)
-        .unwrap();
+    let admin_put = admin_rt.build_info_snapshot_put(NOW).unwrap();
+    let beta_put = beta_rt.build_info_snapshot_put(NOW).unwrap();
     admin_bus.put_info(admin_put).await.unwrap();
     beta_bus.put_info(beta_put).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
     assert!(
         beta_rt
-            .lock()
-            .unwrap()
             .peers
+            .read()
+            .unwrap()
             .get(&node("alpha-admin"))
             .is_some()
     );
-    assert!(admin_rt.lock().unwrap().peers.get(&node("beta")).is_some());
+    assert!(admin_rt.peers.read().unwrap().get(&node("beta")).is_some());
 
     // 3. HPKE-encrypted DeliverV2 (`ask`) + SignedAckV2 + SSE notifier hook.
     let req_id = rid("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     let ask_sealed = {
-        let a = admin_rt.lock().unwrap();
-        let recip = a.verified_recipient(&node("beta"), NOW).unwrap();
+        let recip = admin_rt.verified_recipient(&node("beta"), NOW).unwrap();
+        let id = admin_rt.identity.read().unwrap();
         seal_envelope(SealEnvelopeParams {
             cluster_id: cluster_id(),
             sender_node: &node("alpha-admin"),
-            sender_cert_der: &a.identity.leaf_cert_der,
-            sender_key: &a.identity.ed25519_key,
+            sender_cert_der: &id.leaf_cert_der,
+            sender_key: &id.ed25519_key,
             target: EnvelopeTarget::Encrypted(&recip),
             allow_artifact_compression: false,
             issued_at: NOW,
@@ -331,38 +335,16 @@ async fn multi_node_in_memory_bus_4queue_e2e() {
     assert_eq!(sse_events.lock().unwrap()[0].0, "claude");
 
     // 4. ProgressV2 and zstd-compressed ArtifactV2 over dedicated queues.
-    let prog_sealed = {
-        let a = admin_rt.lock().unwrap();
-        let recip = a.verified_recipient(&node("beta"), NOW).unwrap();
-        seal_envelope(SealEnvelopeParams {
-            cluster_id: cluster_id(),
-            sender_node: &node("alpha-admin"),
-            sender_cert_der: &a.identity.leaf_cert_der,
-            sender_key: &a.identity.ed25519_key,
-            target: EnvelopeTarget::Encrypted(&recip),
-            allow_artifact_compression: false,
-            issued_at: NOW + 1,
-            ttl_secs: 120,
-            nonce: None,
-            payload: &PayloadV2::Progress(ProgressV2 {
-                request_id: req_id.clone(),
-                seq: 1,
-                percent: Some(50),
-                message: "halfway".to_owned(),
-            }),
-        })
-        .unwrap()
-    };
-    // Progress is accepted from target_node -> asker_node; here admin asks beta, so send from beta -> admin.
     let prog_from_beta = {
-        let b = beta_rt.lock().unwrap();
-        let recip = b.verified_recipient(&node("alpha-admin"), NOW + 1).unwrap();
-        let _ = prog_sealed;
+        let recip = beta_rt
+            .verified_recipient(&node("alpha-admin"), NOW + 1)
+            .unwrap();
+        let id = beta_rt.identity.read().unwrap();
         seal_envelope(SealEnvelopeParams {
             cluster_id: cluster_id(),
             sender_node: &node("beta"),
-            sender_cert_der: &b.identity.leaf_cert_der,
-            sender_key: &b.identity.ed25519_key,
+            sender_cert_der: &id.leaf_cert_der,
+            sender_key: &id.ed25519_key,
             target: EnvelopeTarget::Encrypted(&recip),
             allow_artifact_compression: false,
             issued_at: NOW + 1,
@@ -379,9 +361,9 @@ async fn multi_node_in_memory_bus_4queue_e2e() {
     };
     // First record matching ask on admin so progress participant check succeeds.
     admin_rt
+        .store
         .lock()
         .unwrap()
-        .store
         .create_local_ask_with_retry(un_agent_link::v2::AskRetryRequest {
             profile: "default",
             agent: "codex",
@@ -413,13 +395,13 @@ async fn multi_node_in_memory_bus_4queue_e2e() {
     // Send compressible ArtifactV2 from admin -> beta.
     let art_content = vec![b'Z'; 4096];
     let art_sealed = {
-        let a = admin_rt.lock().unwrap();
-        let recip = a.verified_recipient(&node("beta"), NOW + 2).unwrap();
+        let recip = admin_rt.verified_recipient(&node("beta"), NOW + 2).unwrap();
+        let id = admin_rt.identity.read().unwrap();
         seal_envelope(SealEnvelopeParams {
             cluster_id: cluster_id(),
             sender_node: &node("alpha-admin"),
-            sender_cert_der: &a.identity.leaf_cert_der,
-            sender_key: &a.identity.ed25519_key,
+            sender_cert_der: &id.leaf_cert_der,
+            sender_key: &id.ed25519_key,
             target: EnvelopeTarget::Encrypted(&recip),
             allow_artifact_compression: true,
             issued_at: NOW + 2,
@@ -447,35 +429,115 @@ async fn multi_node_in_memory_bus_4queue_e2e() {
     let detail = ArtifactAckDetailV2::decode(&art_ack.detail_cbor).unwrap();
     assert_eq!(detail.sha256, sha256(&art_content));
 
-    // 5. Two-phase CaRenew + CaRenewCommit + 2_160s old X25519 grace + StaleRecipientKey.
-    let new_ed = Ed25519Keypair::generate().unwrap();
-    let new_x = X25519Secret::generate().unwrap();
-    let renewal_id = [0x99; 16];
-    let renew_sealed = {
-        let b = beta_rt.lock().unwrap();
-        let req = RenewRequestV2::sign(
-            cluster_id(),
-            &node("beta"),
-            renewal_id,
-            &new_ed,
-            new_x.public_bytes(),
-            1,
-        )
-        .unwrap();
+    // Conflicting artifact digest for same filename returns Rejected / IdConflict (not Invalid/Overloaded).
+    let art_conflict = {
+        let recip = admin_rt.verified_recipient(&node("beta"), NOW + 3).unwrap();
+        let id = admin_rt.identity.read().unwrap();
         seal_envelope(SealEnvelopeParams {
             cluster_id: cluster_id(),
-            sender_node: &node("beta"),
-            sender_cert_der: &b.identity.leaf_cert_der,
-            sender_key: &b.identity.ed25519_key,
-            target: EnvelopeTarget::UnencryptedNode(&node("alpha-admin")),
+            sender_node: &node("alpha-admin"),
+            sender_cert_der: &id.leaf_cert_der,
+            sender_key: &id.ed25519_key,
+            target: EnvelopeTarget::Encrypted(&recip),
             allow_artifact_compression: false,
-            issued_at: NOW + 5,
-            ttl_secs: 60,
+            issued_at: NOW + 3,
+            ttl_secs: 300,
             nonce: None,
-            payload: &PayloadV2::CaRenew(req),
+            payload: &PayloadV2::Artifact(ArtifactV2 {
+                request_id: req_id.clone(),
+                safe_filename: SafeFilename::parse("bundle.log").unwrap(),
+                sha256: sha256(b"different"),
+                content: b"different".to_vec(),
+            }),
         })
         .unwrap()
     };
+    let conflict_ack = SignedAckV2::decode_closed(
+        &admin_bus
+            .get_unicast(
+                &KeyExprV2::artifact(cluster_id(), node("beta")),
+                art_conflict.encoded,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(conflict_ack.status, AckStatus::Rejected);
+    assert_eq!(conflict_ack.subcode, AckSubcode::IdConflict);
+
+    // Unknown mailbox returns Rejected / MailboxNotFound.
+    let bad_mb_ask = {
+        let recip = admin_rt.verified_recipient(&node("beta"), NOW + 4).unwrap();
+        let id = admin_rt.identity.read().unwrap();
+        seal_envelope(SealEnvelopeParams {
+            cluster_id: cluster_id(),
+            sender_node: &node("alpha-admin"),
+            sender_cert_der: &id.leaf_cert_der,
+            sender_key: &id.ed25519_key,
+            target: EnvelopeTarget::Encrypted(&recip),
+            allow_artifact_compression: false,
+            issued_at: NOW + 4,
+            ttl_secs: 600,
+            nonce: None,
+            payload: &PayloadV2::Deliver(DeliverV2 {
+                kind: DeliverKind::Ask,
+                transfer_id: [0x12; 16],
+                request_id: rid("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2"),
+                from_mailbox_id: mb("codex"),
+                to_mailbox_id: mb("unknown-box"),
+                body_utf8: "no box".to_owned(),
+                consultation_expires_at: NOW + 604,
+                from_banner: None,
+            }),
+        })
+        .unwrap()
+    };
+    let bad_mb_ack = SignedAckV2::decode_closed(
+        &admin_bus
+            .get_unicast(
+                &KeyExprV2::deliver(cluster_id(), node("beta")),
+                bad_mb_ask.encoded,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bad_mb_ack.status, AckStatus::Rejected);
+    assert_eq!(bad_mb_ack.subcode, AckSubcode::MailboxNotFound);
+
+    // 5. Two-phase CaRenew (including idempotent retry with fresh nonce!) + CaRenewCommit
+    //    + 2_160s old X25519 grace + StaleRecipientKey.
+    let new_ed = Ed25519Keypair::generate().unwrap();
+    let new_x = X25519Secret::generate().unwrap();
+    let renewal_id = [0x99; 16];
+    let renew_req = RenewRequestV2::sign(
+        cluster_id(),
+        &node("beta"),
+        renewal_id,
+        &new_ed,
+        new_x.public_bytes(),
+        1,
+    )
+    .unwrap();
+    let make_renew_env = |req: &RenewRequestV2, ts: u64| {
+        let id = beta_rt.identity.read().unwrap();
+        seal_envelope(SealEnvelopeParams {
+            cluster_id: cluster_id(),
+            sender_node: &node("beta"),
+            sender_cert_der: &id.leaf_cert_der,
+            sender_key: &id.ed25519_key,
+            target: EnvelopeTarget::UnencryptedNode(&node("alpha-admin")),
+            allow_artifact_compression: false,
+            issued_at: ts,
+            ttl_secs: 60,
+            nonce: None,
+            payload: &PayloadV2::CaRenew(req.clone()),
+        })
+        .unwrap()
+    };
+    let renew_sealed = make_renew_env(&renew_req, NOW + 5);
     let renew_ack_bytes = beta_bus
         .get_unicast(
             &KeyExprV2::ca_renew(cluster_id(), node("alpha-admin")),
@@ -490,6 +552,46 @@ async fn multi_node_in_memory_bus_4queue_e2e() {
     let new_cert_der = renew_resp.new_cert_der.clone();
     let new_cert_sha = sha256(&new_cert_der);
 
+    // Identical retry with a NEW envelope nonce returns Duplicate with the exact same RenewResponseV2!
+    let renew_retry_sealed = make_renew_env(&renew_req, NOW + 5);
+    let renew_retry_ack = SignedAckV2::decode_closed(
+        &beta_bus
+            .get_unicast(
+                &KeyExprV2::ca_renew(cluster_id(), node("alpha-admin")),
+                renew_retry_sealed.encoded,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(renew_retry_ack.status, AckStatus::Duplicate);
+    assert_eq!(renew_retry_ack.detail_cbor, renew_ack.detail_cbor);
+
+    // Conflicting renewal_id for the same predecessor cert returns Invalid / IdConflict.
+    let other_renew = RenewRequestV2::sign(
+        cluster_id(),
+        &node("beta"),
+        [0x88; 16],
+        &new_ed,
+        new_x.public_bytes(),
+        1,
+    )
+    .unwrap();
+    let conflict_renew_ack = SignedAckV2::decode_closed(
+        &beta_bus
+            .get_unicast(
+                &KeyExprV2::ca_renew(cluster_id(), node("alpha-admin")),
+                make_renew_env(&other_renew, NOW + 5).encoded,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(conflict_renew_ack.status, AckStatus::Invalid);
+    assert_eq!(conflict_renew_ack.subcode, AckSubcode::IdConflict);
+
     // Rotate beta identity keeping old X25519 key in 2_160s grace.
     let old_beta_recip = VerifiedRecipient::select(
         &ca.cert_der,
@@ -501,19 +603,19 @@ async fn multi_node_in_memory_bus_4queue_e2e() {
     )
     .unwrap();
     beta_rt
-        .lock()
-        .unwrap()
         .identity
+        .write()
+        .unwrap()
         .rotate_identity(new_cert_der.clone(), new_ed, new_x, NOW + 5);
 
     // Send RenewCommitV2 using the NEW cert.
     let commit_sealed = {
-        let b = beta_rt.lock().unwrap();
+        let id = beta_rt.identity.read().unwrap();
         seal_envelope(SealEnvelopeParams {
             cluster_id: cluster_id(),
             sender_node: &node("beta"),
-            sender_cert_der: &b.identity.leaf_cert_der,
-            sender_key: &b.identity.ed25519_key,
+            sender_cert_der: &id.leaf_cert_der,
+            sender_key: &id.ed25519_key,
             target: EnvelopeTarget::UnencryptedNode(&node("alpha-admin")),
             allow_artifact_compression: false,
             issued_at: NOW + 6,
@@ -526,6 +628,36 @@ async fn multi_node_in_memory_bus_4queue_e2e() {
         })
         .unwrap()
     };
+    // Sending CaRenewCommit to non-issuer beta returns NotActiveIssuer with latest IssuerEpochV2 detail!
+    let commit_to_beta = {
+        let id = beta_rt.identity.read().unwrap();
+        seal_envelope(SealEnvelopeParams {
+            cluster_id: cluster_id(),
+            sender_node: &node("beta"),
+            sender_cert_der: &id.leaf_cert_der,
+            sender_key: &id.ed25519_key,
+            target: EnvelopeTarget::UnencryptedNode(&node("beta")),
+            allow_artifact_compression: false,
+            issued_at: NOW + 6,
+            ttl_secs: 60,
+            nonce: None,
+            payload: &PayloadV2::CaRenewCommit(RenewCommitV2 {
+                renewal_id,
+                new_cert_sha256: new_cert_sha,
+            }),
+        })
+        .unwrap()
+    };
+    let not_issuer_res =
+        beta_rt.handle_inbound_query(Purpose::CaRenewCommit, &commit_to_beta.encoded, NOW + 6);
+    let InboundAction::ReplyBytes(not_issuer_bytes) = not_issuer_res else {
+        panic!("expected NotActiveIssuer ACK");
+    };
+    let not_issuer_ack = SignedAckV2::decode_closed(&not_issuer_bytes).unwrap();
+    assert_eq!(not_issuer_ack.status, AckStatus::Rejected);
+    assert_eq!(not_issuer_ack.subcode, AckSubcode::NotActiveIssuer);
+    assert!(!not_issuer_ack.detail_cbor.is_empty());
+
     let commit_ack_bytes = beta_bus
         .get_unicast(
             &KeyExprV2::ca_renew_commit(cluster_id(), node("alpha-admin")),
@@ -543,20 +675,18 @@ async fn multi_node_in_memory_bus_4queue_e2e() {
 
     // Admin revokes old beta serial after +60s.
     let revoked_count = admin_rt
-        .lock()
-        .unwrap()
         .process_due_renewal_revocations(NOW + 6 + 60)
         .unwrap();
     assert_eq!(revoked_count, 1);
 
     // Envelope encrypted to beta's OLD X25519 key succeeds WITHIN 2_160s grace.
     let send_old_key = |ts: u64, tid: u8, req: &str| {
-        let a = admin_rt.lock().unwrap();
+        let id = admin_rt.identity.read().unwrap();
         seal_envelope(SealEnvelopeParams {
             cluster_id: cluster_id(),
             sender_node: &node("alpha-admin"),
-            sender_cert_der: &a.identity.leaf_cert_der,
-            sender_key: &a.identity.ed25519_key,
+            sender_cert_der: &id.leaf_cert_der,
+            sender_key: &id.ed25519_key,
             target: EnvelopeTarget::Encrypted(&old_beta_recip),
             allow_artifact_compression: false,
             issued_at: ts,
@@ -575,7 +705,7 @@ async fn multi_node_in_memory_bus_4queue_e2e() {
         })
         .unwrap()
     };
-    let grace_ok = beta_rt.lock().unwrap().handle_inbound_query(
+    let grace_ok = beta_rt.handle_inbound_query(
         Purpose::Deliver,
         &send_old_key(NOW + 100, 0x41, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").encoded,
         NOW + 100,
@@ -590,7 +720,7 @@ async fn multi_node_in_memory_bus_4queue_e2e() {
 
     // Past 2_160s grace, beta returns SignedAckV2(StaleRecipientKey).
     let after_grace = NOW + 5 + HPKE_KEY_GRACE_SECS + 10;
-    let stale_res = beta_rt.lock().unwrap().handle_inbound_query(
+    let stale_res = beta_rt.handle_inbound_query(
         Purpose::Deliver,
         &send_old_key(after_grace, 0x42, "cccccccccccccccccccccccccccccccc").encoded,
         after_grace,
@@ -601,56 +731,90 @@ async fn multi_node_in_memory_bus_4queue_e2e() {
     let parsed_stale = SignedAckV2::decode_closed(&ack_stale).unwrap();
     assert_eq!(parsed_stale.subcode, AckSubcode::StaleRecipientKey);
 
-    // 6. Revoked-cert envelope is silently dropped.
-    let bad_rev_cert =
-        verify_leaf_cert(&ca.cert_der, &beta_initial_cert, &node("beta"), NOW).unwrap();
-    assert_eq!(bad_rev_cert.serial, serial(2));
-    let _ = IssuanceEventV2::sign(
-        &ca.keypair,
-        cluster_id(),
-        node("beta"),
-        bad_rev_cert.ext.initial_pubkey_sha256,
-        bad_rev_cert.ed25519_pubkey_sha256,
-        serial(2),
-        0,
-        IssuanceKind::Enroll,
-        NOW + 90 * 86_400,
-        node("alpha-admin"),
-        1,
-        NOW,
-    )
+    // 6. Real validly-signed envelope from a revoked certificate MUST drop silently.
+    let revoked_ed = Ed25519Keypair::generate().unwrap();
+    let revoked_x = X25519Secret::generate().unwrap();
+    let revoked_leaf_der = issue_leaf_cert(LeafIssueParams {
+        ca_cert_der: &ca.cert_der,
+        ca_key: &ca.keypair,
+        node_name: &node("evicted"),
+        leaf_ed25519_pub: &revoked_ed.public_bytes(),
+        ext: &LeafExtV2 {
+            cert_seq: 0,
+            enc_x25519_pub: revoked_x.public_bytes(),
+            initial_pubkey_sha256: pubkey_sha256(&revoked_ed.public_bytes()),
+        },
+        serial: serial(77),
+        not_before_unix: NOW - 60,
+        not_after_unix: NOW + 90 * 86_400,
+    })
     .unwrap();
-    // Revoke serial 2 on beta too, then confirm old-signed envelope drops silently.
-    let rev_s2 = RevocationEntryV2::sign(
+    let revoked_leaf =
+        verify_leaf_cert(&ca.cert_der, &revoked_leaf_der, &node("evicted"), NOW).unwrap();
+    let rev_s77 = RevocationEntryV2::sign(
         &ca.keypair,
         cluster_id(),
         RevocationScope::Certificate,
-        node("beta"),
+        node("evicted"),
         None,
-        Some(serial(2)),
+        Some(serial(77)),
         node("alpha-admin"),
         NOW + 70,
-        "rotated".to_owned(),
-        bad_rev_cert.not_after,
+        "evicted".to_owned(),
+        revoked_leaf.not_after,
     )
     .unwrap();
-    admin_rt
+    beta_rt
+        .store
         .lock()
         .unwrap()
-        .store
-        .insert_revocation(rev_s2, NOW + 70)
+        .insert_revocation(rev_s77, NOW + 70)
         .unwrap();
-    // Tampered signature envelope drops silently.
-    let mut forged = send_old_key(NOW + 101, 0x43, "dddddddddddddddddddddddddddddddd").encoded;
-    let last = forged.len() - 1;
-    forged[last] ^= 0xFF;
+    let beta_recip = {
+        let id = beta_rt.identity.read().unwrap();
+        let s = beta_rt.store.lock().unwrap();
+        VerifiedRecipient::select(
+            &ca.cert_der,
+            &id.leaf_cert_der,
+            &node("beta"),
+            s.revocations(),
+            s.issuances(),
+            NOW + 75,
+        )
+        .unwrap()
+    };
+    let valid_from_revoked = seal_envelope(SealEnvelopeParams {
+        cluster_id: cluster_id(),
+        sender_node: &node("evicted"),
+        sender_cert_der: &revoked_leaf_der,
+        sender_key: &revoked_ed,
+        target: EnvelopeTarget::Encrypted(&beta_recip),
+        allow_artifact_compression: false,
+        issued_at: NOW + 75,
+        ttl_secs: 600,
+        nonce: None,
+        payload: &PayloadV2::Deliver(DeliverV2 {
+            kind: DeliverKind::Ask,
+            transfer_id: [0x77; 16],
+            request_id: rid("77777777777777777777777777777777"),
+            from_mailbox_id: mb("codex"),
+            to_mailbox_id: mb("claude"),
+            body_utf8: "should drop".to_owned(),
+            consultation_expires_at: NOW + 675,
+            from_banner: None,
+        }),
+    })
+    .unwrap();
     assert_eq!(
-        beta_rt
-            .lock()
-            .unwrap()
-            .handle_inbound_query(Purpose::Deliver, &forged, NOW + 101),
+        beta_rt.handle_inbound_query(Purpose::Deliver, &valid_from_revoked.encoded, NOW + 75),
         InboundAction::SilentDrop
     );
+    // Outbound Info must be denied while in RecoverySyncOnly.
+    let rec_dir = tempfile::tempdir().unwrap();
+    let rec_id = make_identity(&ca, "rec-node", 88, false);
+    let rec_rt = make_runtime(&rec_dir, "rec", rec_id, DaemonTrustState::RecoverySyncOnly);
+    assert!(rec_rt.build_info_snapshot_put(NOW).is_err());
+    assert!(rec_rt.build_info_query(None, NOW).is_err());
 }
 
 #[tokio::test]
@@ -673,54 +837,62 @@ async fn tcp_onboarding_invite_and_attempt_capped_sas_approve() {
     admin_store.insert_cert_epoch(ce1).unwrap();
     admin_store.promote_active_issuer(ep1).unwrap();
 
-    // 1. SPAKE2 Invite flow over real loopback TCP.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    // 1. SPAKE2 Invite flow over real loopback TCP with persisted invite, max_uses,
+    //    idempotent replay after exhaustion, and node-name conflict protection.
     let invite_id = [0x33; 16];
     let code = "ABCDEFGH23";
+    admin_store
+        .create_invite(invite_id, code, NOW + 600, 1, NOW)
+        .unwrap();
+    let admin_store = Arc::new(Mutex::new(admin_store));
+    let limiter = Arc::new(Mutex::new(InviteAttemptLimiter::new(invite_id, 3)));
+
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    let addr = listener.local_addr().unwrap();
     let ca_der = ca.cert_der.clone();
     let ca_pem = ca.cert_pem.as_bytes().to_vec();
     let ca_key_bytes = *ca.keypair.seed_bytes();
 
+    let s1 = admin_store.clone();
+    let l1 = limiter.clone();
+    let ca_der_s1 = ca_der.clone();
+    let ca_pem_s1 = ca_pem.clone();
+    let lst1 = listener.clone();
     let server_task = tokio::spawn(async move {
-        let (mut sock, _) = listener.accept().await.unwrap();
-        let mut limiter = InviteAttemptLimiter::new(invite_id, 3);
+        let (mut sock, _) = lst1.accept().await.unwrap();
         let ca_kp = Ed25519Keypair::from_seed(ca_key_bytes);
-        let joined = run_invite_issuer_tcp(
+        run_invite_issuer_tcp(
             &mut sock,
-            &mut admin_store,
-            &mut limiter,
+            s1,
+            l1,
             InviteIssuerParams {
                 invite_id,
-                code,
-                expires_at: NOW + 600,
-                max_uses: 2,
-                ca_cert_der: &ca_der,
-                ca_pem: &ca_pem,
+                ca_cert_der: &ca_der_s1,
+                ca_pem: &ca_pem_s1,
                 ca_key: &ca_kp,
                 cluster_description: "test cluster",
                 now_unix: NOW,
             },
         )
         .await
-        .unwrap();
-        (joined, admin_store)
+        .unwrap()
     });
 
     let joiner_ed = Ed25519Keypair::generate().unwrap();
     let joiner_x = X25519Secret::generate().unwrap();
+    let joiner_enc_pub = joiner_x.public_bytes();
     let mut client = TcpStream::connect(addr).await.unwrap();
     let enrolled = run_invite_joiner_tcp(
         &mut client,
         InviteJoinerParams {
             invite_id: Some(invite_id),
-            mode: InviteMode::MultiUse {
-                ca_pubkey_hash: ca_hash,
+            mode: InviteMode::SingleUse {
+                ca_pubkey_hash: Some(ca_hash),
             },
             code,
             joiner_node: node("gamma"),
             joiner_ed_key: &joiner_ed,
-            joiner_enc_x25519_pub: joiner_x.public_bytes(),
+            joiner_enc_x25519_pub: joiner_enc_pub,
             now_unix: NOW,
         },
     )
@@ -730,9 +902,156 @@ async fn tcp_onboarding_invite_and_attempt_capped_sas_approve() {
         enrolled.initial_trust_state(),
         DaemonTrustState::BootstrapSyncRequired
     );
-    let (joined_name, mut admin_store) = server_task.await.unwrap();
+    let joined_name = server_task.await.unwrap();
     assert_eq!(joined_name, node("gamma"));
-    assert_eq!(admin_store.issuances().len(), 1);
+    assert_eq!(admin_store.lock().unwrap().issuances().len(), 1);
+
+    // 1b. Idempotent retry by the SAME (invite_id, gamma, ed_pub, enc_pub) succeeds even
+    //     after max_uses = 1 is consumed and returns the identical certificate!
+    let s1b = admin_store.clone();
+    let l1b = limiter.clone();
+    let ca_der_s1b = ca_der.clone();
+    let ca_pem_s1b = ca_pem.clone();
+    let lst1b = listener.clone();
+    let retry_srv = tokio::spawn(async move {
+        let (mut sock, _) = lst1b.accept().await.unwrap();
+        let ca_kp = Ed25519Keypair::from_seed(ca_key_bytes);
+        run_invite_issuer_tcp(
+            &mut sock,
+            s1b,
+            l1b,
+            InviteIssuerParams {
+                invite_id,
+                ca_cert_der: &ca_der_s1b,
+                ca_pem: &ca_pem_s1b,
+                ca_key: &ca_kp,
+                cluster_description: "test cluster",
+                now_unix: NOW + 1,
+            },
+        )
+        .await
+        .unwrap()
+    });
+    let mut client_retry = TcpStream::connect(addr).await.unwrap();
+    let enrolled_retry = run_invite_joiner_tcp(
+        &mut client_retry,
+        InviteJoinerParams {
+            invite_id: Some(invite_id),
+            mode: InviteMode::SingleUse {
+                ca_pubkey_hash: Some(ca_hash),
+            },
+            code,
+            joiner_node: node("gamma"),
+            joiner_ed_key: &joiner_ed,
+            joiner_enc_x25519_pub: joiner_enc_pub,
+            now_unix: NOW + 1,
+        },
+    )
+    .await
+    .unwrap();
+    retry_srv.await.unwrap();
+    assert_eq!(enrolled_retry.leaf.serial, enrolled.leaf.serial);
+    assert_eq!(
+        enrolled_retry.leaf.ed25519_pubkey_sha256,
+        enrolled.leaf.ed25519_pubkey_sha256
+    );
+    assert_eq!(admin_store.lock().unwrap().issuances().len(), 1);
+
+    // 1c. A second different node using the exhausted max_uses = 1 invite is rejected!
+    let s1c = admin_store.clone();
+    let l1c = limiter.clone();
+    let ca_der_s1c = ca_der.clone();
+    let ca_pem_s1c = ca_pem.clone();
+    let lst1c = listener.clone();
+    let exh_srv = tokio::spawn(async move {
+        let (mut sock, _) = lst1c.accept().await.unwrap();
+        let ca_kp = Ed25519Keypair::from_seed(ca_key_bytes);
+        run_invite_issuer_tcp(
+            &mut sock,
+            s1c,
+            l1c,
+            InviteIssuerParams {
+                invite_id,
+                ca_cert_der: &ca_der_s1c,
+                ca_pem: &ca_pem_s1c,
+                ca_key: &ca_kp,
+                cluster_description: "test cluster",
+                now_unix: NOW + 2,
+            },
+        )
+        .await
+    });
+    let intr_ed = Ed25519Keypair::generate().unwrap();
+    let intr_x = X25519Secret::generate().unwrap();
+    let mut client_exh = TcpStream::connect(addr).await.unwrap();
+    assert!(
+        run_invite_joiner_tcp(
+            &mut client_exh,
+            InviteJoinerParams {
+                invite_id: Some(invite_id),
+                mode: InviteMode::SingleUse {
+                    ca_pubkey_hash: Some(ca_hash),
+                },
+                code,
+                joiner_node: node("intruder"),
+                joiner_ed_key: &intr_ed,
+                joiner_enc_x25519_pub: intr_x.public_bytes(),
+                now_unix: NOW + 2,
+            },
+        )
+        .await
+        .is_err()
+    );
+    assert!(exh_srv.await.unwrap().is_err());
+
+    // 1d. Fresh invite attempting to enroll as `alpha-admin` (issuer name) MUST be rejected.
+    let hijack_id = [0x35; 16];
+    admin_store
+        .lock()
+        .unwrap()
+        .create_invite(hijack_id, code, NOW + 600, 1, NOW)
+        .unwrap();
+    let s1d = admin_store.clone();
+    let l1d = Arc::new(Mutex::new(InviteAttemptLimiter::new(hijack_id, 3)));
+    let ca_der_s1d = ca_der.clone();
+    let ca_pem_s1d = ca_pem.clone();
+    let lst1d = listener.clone();
+    let hijack_srv = tokio::spawn(async move {
+        let (mut sock, _) = lst1d.accept().await.unwrap();
+        let ca_kp = Ed25519Keypair::from_seed(ca_key_bytes);
+        run_invite_issuer_tcp(
+            &mut sock,
+            s1d,
+            l1d,
+            InviteIssuerParams {
+                invite_id: hijack_id,
+                ca_cert_der: &ca_der_s1d,
+                ca_pem: &ca_pem_s1d,
+                ca_key: &ca_kp,
+                cluster_description: "test cluster",
+                now_unix: NOW,
+            },
+        )
+        .await
+    });
+    let mut client_hijack = TcpStream::connect(addr).await.unwrap();
+    let hijack_err = run_invite_joiner_tcp(
+        &mut client_hijack,
+        InviteJoinerParams {
+            invite_id: Some(hijack_id),
+            mode: InviteMode::SingleUse {
+                ca_pubkey_hash: Some(ca_hash),
+            },
+            code,
+            joiner_node: node("alpha-admin"),
+            joiner_ed_key: &intr_ed,
+            joiner_enc_x25519_pub: intr_x.public_bytes(),
+            now_unix: NOW,
+        },
+    )
+    .await;
+    assert!(hijack_err.is_err());
+    assert!(hijack_srv.await.unwrap().is_err());
 
     // 2. 3-stage committed X25519 + attempt-capped LAN SAS approval over real loopback TCP.
     let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -770,7 +1089,7 @@ async fn tcp_onboarding_invite_and_attempt_capped_sas_approve() {
     let ca_kp2 = Ed25519Keypair::from_seed(ca_key_bytes2);
     let approved_name = run_approve_admin_tcp(
         &mut admin_sock,
-        &mut admin_store,
+        admin_store.clone(),
         ApproveAdminParams {
             request_id: req_id,
             expected_joiner: node("delta"),
@@ -795,7 +1114,41 @@ async fn tcp_onboarding_invite_and_attempt_capped_sas_approve() {
         DaemonTrustState::BootstrapSyncRequired
     );
     assert_eq!(remaining, MAX_APPROVE_ATTEMPTS - 1);
-    assert_eq!(admin_store.issuances().len(), 2);
+    assert_eq!(admin_store.lock().unwrap().issuances().len(), 2);
+
+    // 2b. Verify RAII waiter guard releases active slot on failure without refunding attempt counter.
+    let mut bad_waiter = ApproveWaiterSession::new([0x55; 16], node("epsilon"));
+    let bad_ed = Ed25519Keypair::generate().unwrap();
+    let bad_x = X25519Secret::generate().unwrap();
+    for expected_rem in [2u8, 1u8, 0u8] {
+        let (mut w_sock, mut a_sock) = tokio::io::duplex(4096);
+        let (_, commit) = un_agent_link_protocol::onboarding::ApproveAdmin::start(
+            [0x55; 16],
+            node("alpha-admin"),
+            node("epsilon"),
+            cluster_id(),
+            ca_hash,
+        )
+        .unwrap();
+        un_agent_link::v2::write_frame(&mut a_sock, &commit, Duration::from_secs(2))
+            .await
+            .unwrap();
+        drop(a_sock); // abruptly close after sending commit -> waiter must abort active slot cleanly
+        assert!(
+            run_approve_waiter_tcp(
+                &mut w_sock,
+                &mut bad_waiter,
+                &bad_ed,
+                bad_x.public_bytes(),
+                NOW,
+                |_, _, _| async { false },
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(bad_waiter.attempts_remaining(), expected_rem);
+    }
+    assert!(bad_waiter.is_exhausted());
 }
 
 #[test]
@@ -988,8 +1341,8 @@ async fn real_zenoh_mtls_loopback_e2e_and_live_reload() {
 
     let rt_a = make_runtime(&dir, "z-alpha", id_a, DaemonTrustState::Healthy);
     let rt_b = make_runtime(&dir, "z-beta", id_b, DaemonTrustState::Healthy);
-    rt_a.lock().unwrap().store.mark_initialized().unwrap();
-    rt_b.lock().unwrap().store.mark_initialized().unwrap();
+    rt_a.store.lock().unwrap().mark_initialized().unwrap();
+    rt_b.store.lock().unwrap().mark_initialized().unwrap();
 
     let (ctrl_a, rx_a) = TransportController::open(&cfg_a, now_unix).await.unwrap();
     let (ctrl_b, _rx_b) = TransportController::open(&cfg_b, now_unix).await.unwrap();
@@ -1001,13 +1354,15 @@ async fn real_zenoh_mtls_loopback_e2e_and_live_reload() {
 
     // Send HPKE-encrypted DeliverV2 ask from beta -> alpha over real Zenoh mTLS.
     let ask_sealed = {
-        let b = rt_b.lock().unwrap();
+        let alpha_cert = rt_a.identity.read().unwrap().leaf_cert_der.clone();
+        let b_id = rt_b.identity.read().unwrap();
+        let b_store = rt_b.store.lock().unwrap();
         let recip_a = VerifiedRecipient::select(
             &ca.cert_der,
-            &rt_a.lock().unwrap().identity.leaf_cert_der,
+            &alpha_cert,
             &node("alpha"),
-            b.store.revocations(),
-            b.store.issuances(),
+            b_store.revocations(),
+            b_store.issuances(),
             now_unix,
         )
         .unwrap();
@@ -1015,7 +1370,7 @@ async fn real_zenoh_mtls_loopback_e2e_and_live_reload() {
             cluster_id: cluster_id(),
             sender_node: &node("beta"),
             sender_cert_der: &cert_b_der,
-            sender_key: &b.identity.ed25519_key,
+            sender_key: &b_id.ed25519_key,
             target: EnvelopeTarget::Encrypted(&recip_a),
             allow_artifact_compression: false,
             issued_at: now_unix,

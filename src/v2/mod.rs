@@ -24,7 +24,10 @@ pub use cli_contract::{
     CLI_CONTRACT_VERSION, DoctorV2Report, TransportDiagSummary, WorkerJsonError,
     WorkerJsonResponse, build_doctor_v2_report,
 };
-pub use floor::{ExternalFloorMarker, FloorError, read_floor, write_floor_atomic};
+pub use floor::{
+    ExternalFloorMarker, FLOOR_MARKER_VERSION, FloorError, FloorMatch, PendingFloorMarker,
+    read_floor, write_floor_atomic,
+};
 pub use mcp_dialects::{
     ChangeKind, ClientDialect, DialectEditResult, DialectError, EditOp, EditOptions, TransportSpec,
     edit_client_config,
@@ -54,9 +57,11 @@ pub use saved_sessions::{
 };
 pub use store::{
     ArtifactMetadataRecord, AskRetryRequest, ConsultationRecord, ConsultationState,
-    DeliverApplyOutcome, DeliveryState, IssuerRenewalOutcome, NodeRenewalRecord, NodeRenewalStage,
-    PendingRenewalRevocation, ProgressApplyOutcome, ProgressRecord, ReplayCheckResult,
-    RetryOutcome, V2_APPLICATION_ID, V2_SCHEMA_VERSION, V2Store, V2StoreError,
+    DeliverApplyOutcome, DeliveryState, ExistingRenewalRecord, InviteEnrollmentRecord,
+    InviteRecord, IssuerRenewalOutcome, MAX_INBOX_LIST_LIMIT, MAX_OPEN_CONSULTATIONS_PER_SENDER,
+    NodeRenewalRecord, NodeRenewalStage, PendingRenewalRevocation, PersistedReplayOutcome,
+    ProgressApplyOutcome, ProgressRecord, RecoveryCompletion, ReplayCheckResult, RetryOutcome,
+    V2_APPLICATION_ID, V2_SCHEMA_VERSION, V2Store, V2StoreError,
 };
 pub use tokens::{
     AuthenticatedToken, RotationPhase, RotationRecord, TOKEN_STORE_VERSION, TokenError,

@@ -1,5 +1,10 @@
 //! External trust-floor marker stored outside SQLite to detect DB deletion or rollback.
 //!
+//! Uses a two-phase marker (`generation`, `pending`) so legitimate mutations (including
+//! `scope = 3` pruning) can recover cleanly from a crash between updating the marker and
+//! committing SQLite, while rejecting pre-prune backup rollbacks even when counts are
+//! higher than the floor.
+//!
 //! Uses pure hex encoding so this module compiles with zero optional features.
 //! On Windows, serialized JSON is wrapped with user-scoped DPAPI.
 
@@ -9,16 +14,14 @@ use std::io::{self, Write};
 use std::path::Path;
 use un_agent_link_protocol::identity::{ClusterId, to_lower_hex};
 
-pub const FLOOR_MARKER_VERSION: u32 = 1;
+pub const FLOOR_MARKER_VERSION: u32 = 2;
 const MAX_FLOOR_FILE_BYTES: u64 = 64 * 1024;
 const DPAPI_ENTROPY: &[u8] = b"UN-AgentLink/v2/trust-floor";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ExternalFloorMarker {
-    pub version: u32,
-    pub cluster_id_hex: String,
-    pub initialized: bool,
+pub struct PendingFloorMarker {
+    pub generation: u64,
     pub revocation_floor: u64,
     pub issuance_floor: u64,
     pub revocation_set_hash_hex: String,
@@ -26,10 +29,9 @@ pub struct ExternalFloorMarker {
     pub last_checkpoint_cbor_hex: Option<String>,
 }
 
-impl ExternalFloorMarker {
+impl PendingFloorMarker {
     pub fn new(
-        cluster_id: ClusterId,
-        initialized: bool,
+        generation: u64,
         revocation_floor: u64,
         issuance_floor: u64,
         revocation_set_hash: [u8; 32],
@@ -37,14 +39,85 @@ impl ExternalFloorMarker {
         last_checkpoint_cbor: Option<&[u8]>,
     ) -> Self {
         Self {
-            version: FLOOR_MARKER_VERSION,
-            cluster_id_hex: cluster_id.to_hex(),
-            initialized,
+            generation,
             revocation_floor,
             issuance_floor,
             revocation_set_hash_hex: to_lower_hex(&revocation_set_hash),
             issuance_set_hash_hex: to_lower_hex(&issuance_set_hash),
             last_checkpoint_cbor_hex: last_checkpoint_cbor.map(to_lower_hex),
+        }
+    }
+
+    pub fn revocation_set_hash(&self) -> Result<[u8; 32], FloorError> {
+        decode_hex_fixed::<32>(&self.revocation_set_hash_hex)
+            .map_err(|_| FloorError::Invalid("invalid pending revocation_set_hash_hex"))
+    }
+
+    pub fn issuance_set_hash(&self) -> Result<[u8; 32], FloorError> {
+        decode_hex_fixed::<32>(&self.issuance_set_hash_hex)
+            .map_err(|_| FloorError::Invalid("invalid pending issuance_set_hash_hex"))
+    }
+
+    pub fn last_checkpoint_cbor(&self) -> Result<Option<Vec<u8>>, FloorError> {
+        self.last_checkpoint_cbor_hex
+            .as_deref()
+            .map(|h| {
+                decode_hex(h).map_err(|_| FloorError::Invalid("invalid pending checkpoint hex"))
+            })
+            .transpose()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloorMatch {
+    /// Current DB generation, counts, and set hashes match the committed marker exactly.
+    MatchesCurrent,
+    /// Current DB matches the staged two-phase `pending` target (crash occurred after DB commit).
+    MatchesPending,
+    /// DB does not match committed or pending state (rollback, deletion, or tampering).
+    Mismatch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalFloorMarker {
+    pub version: u32,
+    pub cluster_id_hex: String,
+    pub initialized: bool,
+    pub generation: u64,
+    pub revocation_floor: u64,
+    pub issuance_floor: u64,
+    pub revocation_set_hash_hex: String,
+    pub issuance_set_hash_hex: String,
+    pub last_checkpoint_cbor_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending: Option<PendingFloorMarker>,
+}
+
+impl ExternalFloorMarker {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        cluster_id: ClusterId,
+        initialized: bool,
+        generation: u64,
+        revocation_floor: u64,
+        issuance_floor: u64,
+        revocation_set_hash: [u8; 32],
+        issuance_set_hash: [u8; 32],
+        last_checkpoint_cbor: Option<&[u8]>,
+        pending: Option<PendingFloorMarker>,
+    ) -> Self {
+        Self {
+            version: FLOOR_MARKER_VERSION,
+            cluster_id_hex: cluster_id.to_hex(),
+            initialized,
+            generation,
+            revocation_floor,
+            issuance_floor,
+            revocation_set_hash_hex: to_lower_hex(&revocation_set_hash),
+            issuance_set_hash_hex: to_lower_hex(&issuance_set_hash),
+            last_checkpoint_cbor_hex: last_checkpoint_cbor.map(to_lower_hex),
+            pending,
         }
     }
 
@@ -69,6 +142,57 @@ impl ExternalFloorMarker {
             .as_deref()
             .map(|h| decode_hex(h).map_err(|_| FloorError::Invalid("invalid checkpoint hex")))
             .transpose()
+    }
+
+    /// Compare the verified SQLite state against this external marker (exact generation and hashes).
+    pub fn matches_state(
+        &self,
+        db_initialized: bool,
+        db_generation: u64,
+        rev_count: u64,
+        iss_count: u64,
+        rev_hash: [u8; 32],
+        iss_hash: [u8; 32],
+    ) -> Result<FloorMatch, FloorError> {
+        if self.initialized && !db_initialized {
+            return Ok(FloorMatch::Mismatch);
+        }
+        if let Some(ref p) = self.pending {
+            let p_rev_hash = p.revocation_set_hash()?;
+            let p_iss_hash = p.issuance_set_hash()?;
+            if db_generation == p.generation
+                && rev_count == p.revocation_floor
+                && iss_count == p.issuance_floor
+                && rev_hash == p_rev_hash
+                && iss_hash == p_iss_hash
+            {
+                return Ok(FloorMatch::MatchesPending);
+            }
+        }
+        let cur_rev_hash = self.revocation_set_hash()?;
+        let cur_iss_hash = self.issuance_set_hash()?;
+        if db_generation == self.generation
+            && rev_count == self.revocation_floor
+            && iss_count == self.issuance_floor
+            && rev_hash == cur_rev_hash
+            && iss_hash == cur_iss_hash
+        {
+            return Ok(FloorMatch::MatchesCurrent);
+        }
+        Ok(FloorMatch::Mismatch)
+    }
+
+    /// Promote `pending` to the committed state and clear `pending`.
+    pub fn finalize_pending(&mut self, initialized: bool) {
+        if let Some(p) = self.pending.take() {
+            self.initialized = self.initialized || initialized;
+            self.generation = p.generation;
+            self.revocation_floor = p.revocation_floor;
+            self.issuance_floor = p.issuance_floor;
+            self.revocation_set_hash_hex = p.revocation_set_hash_hex;
+            self.issuance_set_hash_hex = p.issuance_set_hash_hex;
+            self.last_checkpoint_cbor_hex = p.last_checkpoint_cbor_hex;
+        }
     }
 }
 
@@ -222,6 +346,11 @@ pub fn read_floor(path: &Path) -> Result<Option<ExternalFloorMarker>, FloorError
     let _ = marker.revocation_set_hash()?;
     let _ = marker.issuance_set_hash()?;
     let _ = marker.last_checkpoint_cbor()?;
+    if let Some(ref p) = marker.pending {
+        let _ = p.revocation_set_hash()?;
+        let _ = p.issuance_set_hash()?;
+        let _ = p.last_checkpoint_cbor()?;
+    }
     Ok(Some(marker))
 }
 

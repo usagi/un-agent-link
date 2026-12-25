@@ -4,14 +4,17 @@
 //! artifact journal reconciliation.
 
 use rusqlite::Connection;
+use std::collections::BTreeSet;
 use std::fs;
 use un_agent_link::sqlite::{Store as V1Store, StoreError as V1StoreError};
 use un_agent_link::v2::{
     ARTIFACT_POST_ANSWER_WINDOW_SECS, ArtifactJournalConfig, ArtifactReconcileReport,
     ArtifactStoreOutcome, AskRetryRequest, ConsultationState, DeliverApplyOutcome, DeliveryState,
-    IssuerRenewalOutcome, NodeRenewalStage, ProgressApplyOutcome, ReplayCheckResult, RetryOutcome,
-    V2Store, V2StoreError, reconcile_artifacts_on_startup, stage_and_commit_artifact,
-    stage_artifact_up_to_rename,
+    ExternalFloorMarker, IssuerRenewalOutcome, MAX_INBOX_LIST_LIMIT,
+    MAX_OPEN_CONSULTATIONS_PER_SENDER, NodeRenewalStage, PendingFloorMarker,
+    PersistedReplayOutcome, ProgressApplyOutcome, RecoveryCompletion, ReplayCheckResult,
+    RetryOutcome, V2Store, V2StoreError, read_floor, reconcile_artifacts_on_startup,
+    stage_and_commit_artifact, stage_artifact_up_to_rename, write_floor_atomic,
 };
 use un_agent_link_protocol::crypto::{Ed25519Keypair, sha256};
 use un_agent_link_protocol::identity::{
@@ -22,6 +25,11 @@ use un_agent_link_protocol::state::{
     CertEpochV2, DaemonTrustState, IssuanceEventV2, IssuanceKind, IssuerEpochV2,
     RevocationCheckpointV2, RevocationEntryV2, RevocationInsertResult, RevocationScope,
 };
+use un_agent_link_protocol::{AckStatus, AckSubcode, EXPIRY_GRACE_SECS};
+
+fn mailboxes(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|s| (*s).to_owned()).collect()
+}
 
 const NOW: u64 = 1_800_000_000;
 
@@ -262,15 +270,23 @@ fn external_floor_detects_db_deletion_and_rollback() {
         .unwrap();
         assert_eq!(s.trust_state(), DaemonTrustState::RecoverySyncOnly);
         assert_eq!(s.revocation_floor(), 2);
-        // Recovery cannot complete while below floor without override.
+        // Recovery cannot complete while below floor or without verified sync flag.
         assert!(matches!(
             s.complete_recovery_sync(false),
             Err(V2StoreError::TrustStateViolation(_))
         ));
-        // Inserting both entries satisfies floor and restores Healthy.
+        // Inserting both entries satisfies floor; without verified sync it still refuses.
         s.insert_revocation(rev_a.clone(), NOW).unwrap();
         s.insert_revocation(rev_b.clone(), NOW).unwrap();
-        s.complete_recovery_sync(false).unwrap();
+        assert!(matches!(
+            s.complete_recovery_sync(false),
+            Err(V2StoreError::TrustStateViolation(_))
+        ));
+        s.mark_verified_sync_completed().unwrap();
+        assert_eq!(
+            s.complete_recovery_sync(false).unwrap(),
+            RecoveryCompletion::Recovered
+        );
         assert_eq!(s.trust_state(), DaemonTrustState::Healthy);
     }
 
@@ -473,11 +489,23 @@ fn restored_hold_and_bootstrap_sync_transitions() {
         .unwrap();
         assert_eq!(s.trust_state(), DaemonTrustState::RestoredHold);
         assert!(s.is_standby());
+        // Cannot exit RestoredHold without verified peer sync.
+        assert!(matches!(
+            s.complete_restored_sync_to_standby(),
+            Err(V2StoreError::TrustStateViolation(_))
+        ));
+        s.mark_verified_sync_completed().unwrap();
         s.complete_restored_sync_to_standby().unwrap();
         assert_eq!(s.trust_state(), DaemonTrustState::Healthy);
         assert!(s.is_standby());
         assert!(!s.can_issue());
-        s.promote_active_issuer(epoch1).unwrap();
+        // Epoch 1 is already present, so promote MUST use local_max + 1 (epoch 2).
+        assert!(matches!(
+            s.promote_active_issuer(epoch1),
+            Err(V2StoreError::InvalidInput(_))
+        ));
+        let epoch2 = IssuerEpochV2::sign(&ca, cluster_id(), 2, node("alpha"), NOW + 1).unwrap();
+        s.promote_active_issuer(epoch2).unwrap();
         assert!(!s.is_standby());
         assert!(s.can_issue());
     }
@@ -609,15 +637,30 @@ fn retry_key_idempotency_early_reply_and_progress_invariants() {
         consultation_expires_at: NOW + 600,
         from_banner: None,
     };
+    let allowed_mbs = mailboxes(&["codex"]);
     assert_eq!(
-        s.apply_inbound_deliver(&node("node-b"), &node("node-a"), &reply, NOW + 8, NOW + 10)
-            .unwrap(),
+        s.apply_inbound_deliver(
+            &node("node-b"),
+            &node("node-a"),
+            &reply,
+            &allowed_mbs,
+            NOW + 8,
+            NOW + 10
+        )
+        .unwrap(),
         DeliverApplyOutcome::Applied
     );
     // Duplicate replay of exact same transfer_id -> Duplicate.
     assert_eq!(
-        s.apply_inbound_deliver(&node("node-b"), &node("node-a"), &reply, NOW + 8, NOW + 11)
-            .unwrap(),
+        s.apply_inbound_deliver(
+            &node("node-b"),
+            &node("node-a"),
+            &reply,
+            &allowed_mbs,
+            NOW + 8,
+            NOW + 11
+        )
+        .unwrap(),
         DeliverApplyOutcome::Duplicate
     );
     // Same transfer_id with mutated body -> IdConflict.
@@ -628,6 +671,7 @@ fn retry_key_idempotency_early_reply_and_progress_invariants() {
             &node("node-b"),
             &node("node-a"),
             &mutated_reply,
+            &allowed_mbs,
             NOW + 8,
             NOW + 12
         )
@@ -653,29 +697,76 @@ fn retry_key_idempotency_early_reply_and_progress_invariants() {
         ProgressApplyOutcome::SuppressedDuplicate
     );
 
-    // Persistent replay cache check & ack storage.
+    // Persistent replay cache check & structured outcome storage (PK includes purpose).
     let nonce = [0x77; 16];
     let rh = [0x88; 32];
     assert_eq!(
-        s.check_or_insert_replay(&node("node-b"), nonce, 2, rh, NOW + 300)
+        s.check_or_insert_replay(&node("node-b"), 2, nonce, rh, NOW + 300)
             .unwrap(),
         ReplayCheckResult::New
     );
-    s.store_replay_ack(&node("node-b"), nonce, b"ack-bytes")
+    // Same (sender, nonce) under purpose = 3 is distinct!
+    assert_eq!(
+        s.check_or_insert_replay(&node("node-b"), 3, nonce, [0x44; 32], NOW + 300)
+            .unwrap(),
+        ReplayCheckResult::New
+    );
+    // Incomplete (ack_status IS NULL) returns Incomplete so caller reprocesses idempotently.
+    assert_eq!(
+        s.check_or_insert_replay(&node("node-b"), 2, nonce, rh, NOW + 300)
+            .unwrap(),
+        ReplayCheckResult::Incomplete
+    );
+    let outcome = PersistedReplayOutcome {
+        status: AckStatus::Ok,
+        subcode: AckSubcode::None,
+        detail_cbor: b"detail".to_vec(),
+    };
+    s.store_replay_outcome(&node("node-b"), 2, nonce, &outcome)
         .unwrap();
     assert_eq!(
-        s.check_or_insert_replay(&node("node-b"), nonce, 2, rh, NOW + 300)
+        s.check_or_insert_replay(&node("node-b"), 2, nonce, rh, NOW + 300)
             .unwrap(),
-        ReplayCheckResult::Duplicate {
-            ack_cbor: Some(b"ack-bytes".to_vec())
-        }
+        ReplayCheckResult::Duplicate(outcome)
     );
     assert_eq!(
-        s.check_or_insert_replay(&node("node-b"), nonce, 2, [0x99; 32], NOW + 300)
+        s.check_or_insert_replay(&node("node-b"), 2, nonce, [0x99; 32], NOW + 300)
             .unwrap(),
         ReplayCheckResult::HashMismatch
     );
-    assert_eq!(s.prune_replay_cache(NOW + 300).unwrap(), 1);
+    // Overloaded outcomes are NEVER persisted.
+    let n2 = [0x78; 16];
+    assert_eq!(
+        s.check_or_insert_replay(&node("node-b"), 2, n2, rh, NOW + 300)
+            .unwrap(),
+        ReplayCheckResult::New
+    );
+    s.store_replay_outcome(
+        &node("node-b"),
+        2,
+        n2,
+        &PersistedReplayOutcome {
+            status: AckStatus::Overloaded,
+            subcode: AckSubcode::None,
+            detail_cbor: Vec::new(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        s.check_or_insert_replay(&node("node-b"), 2, n2, rh, NOW + 300)
+            .unwrap(),
+        ReplayCheckResult::New
+    );
+    // Prune waits until expires_at + EXPIRY_GRACE_SECS.
+    assert_eq!(
+        s.prune_replay_cache(NOW + 300 + EXPIRY_GRACE_SECS).unwrap(),
+        0
+    );
+    assert_eq!(
+        s.prune_replay_cache(NOW + 300 + EXPIRY_GRACE_SECS + 1)
+            .unwrap(),
+        3
+    );
 }
 
 #[test]
@@ -699,6 +790,8 @@ fn two_phase_renewal_issuer_and_node_state() {
             rid_a,
             new_iss.clone(),
             new_cert_hash,
+            [0x11; 32],
+            [0x22; 32],
             b"resp-cbor",
             NOW,
         )
@@ -716,6 +809,8 @@ fn two_phase_renewal_issuer_and_node_state() {
             rid_a,
             new_iss.clone(),
             new_cert_hash,
+            [0x11; 32],
+            [0x22; 32],
             b"ignored",
             NOW + 5,
         )
@@ -732,15 +827,20 @@ fn two_phase_renewal_issuer_and_node_state() {
             rid_b,
             new_iss,
             [0xDD; 32],
+            [0x11; 32],
+            [0x22; 32],
             b"resp2",
             NOW + 10,
         ),
         Err(V2StoreError::RenewalConflict)
     ));
 
-    // Uncommitted renewal becomes due after 3600s.
+    // Uncommitted renewal becomes due after 3600s and targets the UNCOMMITTED new_cert_serial (11).
     assert!(s.due_renewal_revocations(NOW + 3_599).unwrap().is_empty());
-    assert_eq!(s.due_renewal_revocations(NOW + 3_600).unwrap().len(), 1);
+    let uncommitted_due = s.due_renewal_revocations(NOW + 3_600).unwrap();
+    assert_eq!(uncommitted_due.len(), 1);
+    assert!(uncommitted_due[0].target_is_new_serial);
+    assert_eq!(uncommitted_due[0].target_cert_serial, serial(11));
 
     // Commit derives old_cert_serial solely from persisted DB row and schedules revoke at +60s.
     let derived = s
@@ -750,10 +850,12 @@ fn two_phase_renewal_issuer_and_node_state() {
     assert!(s.due_renewal_revocations(NOW + 79).unwrap().is_empty());
     let due = s.due_renewal_revocations(NOW + 80).unwrap();
     assert_eq!(due.len(), 1);
+    assert!(!due[0].target_is_new_serial);
+    assert_eq!(due[0].target_cert_serial, old_ser);
     assert_eq!(due[0].old_cert_serial, old_ser);
 
     let rev = make_cert_rev(&ca, "node-b", 10, NOW + 3_600);
-    s.mark_renewal_revoked(&node("node-b"), old_ser, rev)
+    s.mark_renewal_revoked(&node("node-b"), old_ser, false, rev)
         .unwrap();
     assert!(s.due_renewal_revocations(NOW + 10_000).unwrap().is_empty());
     assert_eq!(s.revocations().len(), 1);
@@ -931,9 +1033,17 @@ fn artifact_journal_quotas_dedup_window_and_crash_recovery() {
         consultation_expires_at: NOW + 600,
         from_banner: None,
     };
+    let allowed_mbs = mailboxes(&["codex"]);
     assert_eq!(
-        s.apply_inbound_deliver(&node("node-b"), &node("node-a"), &reply, NOW + 10, NOW + 10)
-            .unwrap(),
+        s.apply_inbound_deliver(
+            &node("node-b"),
+            &node("node-a"),
+            &reply,
+            &allowed_mbs,
+            NOW + 10,
+            NOW + 10
+        )
+        .unwrap(),
         DeliverApplyOutcome::Applied
     );
     let art_late = ArtifactV2 {
@@ -1073,4 +1183,338 @@ fn artifact_journal_cleans_mid_write_crash_and_restores_quota() {
         .unwrap(),
         ArtifactStoreOutcome::Committed(_)
     ));
+}
+
+#[test]
+fn pre_prune_backup_rollback_and_missing_floor_enter_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ed25519Keypair::generate().unwrap();
+    let db = dir.path().join("ual-v2.sqlite3");
+    let floor = dir.path().join("trust-floor.json");
+    let pre_prune_bak = dir.path().join("pre-prune.sqlite3");
+    let not_after = NOW + 1_000;
+
+    let rev_a = make_node_rev(&ca, "node-a");
+    let rev_c1 = make_cert_rev(&ca, "node-c1", 1, not_after);
+    let rev_c2 = make_cert_rev(&ca, "node-c2", 2, not_after);
+    let rev_c3 = make_cert_rev(&ca, "node-c3", 3, not_after);
+    let rev_d = make_node_rev(&ca, "node-d");
+
+    // Seed {A, C1, C2, C3} (4 rows), then copy DB before pruning.
+    {
+        let mut s = V2Store::open(
+            &db,
+            &floor,
+            cluster_id(),
+            node("alpha"),
+            ca.public_bytes(),
+            DaemonTrustState::Healthy,
+        )
+        .unwrap();
+        s.mark_initialized().unwrap();
+        s.insert_issuance(make_issuance(&ca, "node-c1", 1, 0, not_after))
+            .unwrap();
+        s.insert_issuance(make_issuance(&ca, "node-c2", 2, 0, not_after))
+            .unwrap();
+        s.insert_issuance(make_issuance(&ca, "node-c3", 3, 0, not_after))
+            .unwrap();
+        s.insert_revocation(rev_a, NOW).unwrap();
+        s.insert_revocation(rev_c1, NOW).unwrap();
+        s.insert_revocation(rev_c2, NOW).unwrap();
+        s.insert_revocation(rev_c3, NOW).unwrap();
+        assert_eq!(s.revocations().len(), 4);
+    }
+    fs::copy(&db, &pre_prune_bak).unwrap();
+
+    // Prune C1..C3, then add D so post-prune count is 2 (strictly less than backup's 4).
+    {
+        let mut s = V2Store::open(
+            &db,
+            &floor,
+            cluster_id(),
+            node("alpha"),
+            ca.public_bytes(),
+            DaemonTrustState::Healthy,
+        )
+        .unwrap();
+        assert_eq!(
+            s.prune_expired_revocations(not_after + 86_400 + 1).unwrap(),
+            3
+        );
+        s.insert_revocation(rev_d, not_after + 86_400 + 2).unwrap();
+        assert_eq!(s.revocations().len(), 2);
+        assert_eq!(s.revocation_floor(), 2);
+    }
+
+    // Restore pre-prune 4-row backup (count 4 > floor 2, missing D!) -> MUST enter RecoverySyncOnly.
+    let _ = fs::remove_file(dir.path().join("ual-v2.sqlite3-wal"));
+    let _ = fs::remove_file(dir.path().join("ual-v2.sqlite3-shm"));
+    fs::copy(&pre_prune_bak, &db).unwrap();
+    {
+        let mut s = V2Store::open(
+            &db,
+            &floor,
+            cluster_id(),
+            node("alpha"),
+            ca.public_bytes(),
+            DaemonTrustState::Healthy,
+        )
+        .unwrap();
+        assert_eq!(s.trust_state(), DaemonTrustState::RecoverySyncOnly);
+        assert!(s.recovery_reason().is_some());
+        // Prune and RestoredHold MUST be refused while in RecoverySyncOnly.
+        assert!(matches!(
+            s.prune_expired_revocations(not_after + 86_400 + 100),
+            Err(V2StoreError::TrustStateViolation(_))
+        ));
+        assert!(matches!(
+            s.enter_restored_hold(),
+            Err(V2StoreError::TrustStateViolation(_))
+        ));
+        assert!(matches!(
+            s.complete_recovery_sync(false),
+            Err(V2StoreError::TrustStateViolation(_))
+        ));
+    }
+
+    // Deleting external floor marker on an initialized DB -> MUST enter RecoverySyncOnly.
+    let dir2 = tempfile::tempdir().unwrap();
+    let db2 = dir2.path().join("init.sqlite3");
+    let floor2 = dir2.path().join("init-floor.json");
+    {
+        let mut s = V2Store::open(
+            &db2,
+            &floor2,
+            cluster_id(),
+            node("alpha"),
+            ca.public_bytes(),
+            DaemonTrustState::Healthy,
+        )
+        .unwrap();
+        s.mark_initialized().unwrap();
+    }
+    fs::remove_file(&floor2).unwrap();
+    {
+        let s = V2Store::open(
+            &db2,
+            &floor2,
+            cluster_id(),
+            node("alpha"),
+            ca.public_bytes(),
+            DaemonTrustState::Healthy,
+        )
+        .unwrap();
+        assert_eq!(s.trust_state(), DaemonTrustState::RecoverySyncOnly);
+        assert_eq!(
+            s.recovery_reason(),
+            Some("external trust-floor marker missing")
+        );
+    }
+}
+
+#[test]
+fn two_phase_floor_crash_after_db_commit_finalizes_pending() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ed25519Keypair::generate().unwrap();
+    let db = dir.path().join("tp.sqlite3");
+    let floor = dir.path().join("tp-floor.json");
+
+    let (post_gen, post_rev_hash, post_iss_hash) = {
+        let mut s = V2Store::open(
+            &db,
+            &floor,
+            cluster_id(),
+            node("alpha"),
+            ca.public_bytes(),
+            DaemonTrustState::Healthy,
+        )
+        .unwrap();
+        s.mark_initialized().unwrap();
+        s.insert_revocation(make_node_rev(&ca, "node-x"), NOW)
+            .unwrap();
+        (
+            s.floor_generation(),
+            s.revocations().set_hash(),
+            s.issuances().set_hash(),
+        )
+    };
+
+    // Simulate a crash right after DB commit (before finalizing the external marker):
+    // marker still holds generation - 1 as current and generation as pending.
+    let stale_marker = ExternalFloorMarker::new(
+        cluster_id(),
+        true,
+        post_gen - 1,
+        0,
+        0,
+        un_agent_link_protocol::state::RevocationSet::new().set_hash(),
+        un_agent_link_protocol::state::IssuanceSet::new().set_hash(),
+        None,
+        Some(PendingFloorMarker::new(
+            post_gen,
+            1,
+            0,
+            post_rev_hash,
+            post_iss_hash,
+            None,
+        )),
+    );
+    write_floor_atomic(&floor, &stale_marker).unwrap();
+
+    // Reopen must recognize MatchesPending, stay Healthy, and finalize/clear pending.
+    let reopened = V2Store::open(
+        &db,
+        &floor,
+        cluster_id(),
+        node("alpha"),
+        ca.public_bytes(),
+        DaemonTrustState::Healthy,
+    )
+    .unwrap();
+    assert_eq!(reopened.trust_state(), DaemonTrustState::Healthy);
+    assert_eq!(reopened.floor_generation(), post_gen);
+    let finalized = read_floor(&floor).unwrap().unwrap();
+    assert!(finalized.pending.is_none());
+    assert_eq!(finalized.generation, post_gen);
+    assert_eq!(finalized.revocation_floor, 1);
+}
+
+#[test]
+fn uncommitted_renewal_timeout_revokes_new_cert_serial_not_old() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ed25519Keypair::generate().unwrap();
+    let mut s = open_fresh(&dir, &ca, "alpha-admin", DaemonTrustState::Healthy);
+    s.mark_initialized().unwrap();
+
+    let old_ser = serial(20);
+    let new_iss = make_issuance(&ca, "node-r", 21, 1, NOW + 86_400);
+    s.record_issuer_renewal(
+        &node("node-r"),
+        old_ser,
+        NOW + 10_000,
+        [0x55; 16],
+        new_iss,
+        [0x66; 32],
+        [0x11; 32],
+        [0x22; 32],
+        b"resp",
+        NOW,
+    )
+    .unwrap();
+
+    let due = s.due_renewal_revocations(NOW + 3_600).unwrap();
+    assert_eq!(due.len(), 1);
+    assert!(due[0].target_is_new_serial);
+    assert_eq!(due[0].target_cert_serial, serial(21));
+    assert_eq!(due[0].target_cert_not_after, NOW + 86_400);
+
+    // Revoking old_ser instead of new_ser must be rejected for uncommitted timeout.
+    let wrong_rev = make_cert_rev(&ca, "node-r", 20, NOW + 10_000);
+    assert!(matches!(
+        s.mark_renewal_revoked(&node("node-r"), old_ser, true, wrong_rev),
+        Err(V2StoreError::InvalidInput(_))
+    ));
+
+    let right_rev = make_cert_rev(&ca, "node-r", 21, NOW + 86_400);
+    s.mark_renewal_revoked(&node("node-r"), old_ser, true, right_rev)
+        .unwrap();
+    assert!(!s.revocations().contains_serial(old_ser));
+    assert!(s.revocations().contains_serial(serial(21)));
+    assert!(s.due_renewal_revocations(NOW + 10_000).unwrap().is_empty());
+    // Late commit against an already-revoked uncommitted renewal must fail.
+    assert!(matches!(
+        s.record_issuer_renewal_commit(&node("node-r"), [0x55; 16], [0x66; 32], NOW + 4_000),
+        Err(V2StoreError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn checkpoint_issued_at_must_be_monotonic() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ed25519Keypair::generate().unwrap();
+    let mut s = open_fresh(&dir, &ca, "alpha", DaemonTrustState::Healthy);
+    s.mark_initialized().unwrap();
+    let h = s.revocations().set_hash();
+    let cp2 = RevocationCheckpointV2::sign(&ca, cluster_id(), 0, h, NOW + 100).unwrap();
+    let cp1 = RevocationCheckpointV2::sign(&ca, cluster_id(), 0, h, NOW + 50).unwrap();
+    s.insert_revocation_checkpoint(cp2).unwrap();
+    assert!(matches!(
+        s.insert_revocation_checkpoint(cp1),
+        Err(V2StoreError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn deliver_mailbox_not_found_per_sender_open_cap_and_inbox_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ed25519Keypair::generate().unwrap();
+    let mut s = open_fresh(&dir, &ca, "node-a", DaemonTrustState::Healthy);
+    s.mark_initialized().unwrap();
+    let allowed = mailboxes(&["codex"]);
+
+    // Unknown target mailbox -> MailboxNotFound.
+    let bad_mb = DeliverV2 {
+        kind: DeliverKind::Ask,
+        transfer_id: [0xF0; 16],
+        request_id: rid("f0000000000000000000000000000001"),
+        from_mailbox_id: mb("claude"),
+        to_mailbox_id: mb("nonexistent"),
+        body_utf8: "hi".to_owned(),
+        consultation_expires_at: NOW + 600,
+        from_banner: None,
+    };
+    assert_eq!(
+        s.apply_inbound_deliver(
+            &node("node-b"),
+            &node("node-a"),
+            &bad_mb,
+            &allowed,
+            NOW,
+            NOW
+        )
+        .unwrap(),
+        DeliverApplyOutcome::MailboxNotFound
+    );
+
+    // Fill MAX_OPEN_CONSULTATIONS_PER_SENDER (256) open asks from node-b.
+    for i in 0..MAX_OPEN_CONSULTATIONS_PER_SENDER {
+        let mut tid = [0u8; 16];
+        tid[8..16].copy_from_slice(&i.to_be_bytes());
+        let ask = DeliverV2 {
+            kind: DeliverKind::Ask,
+            transfer_id: tid,
+            request_id: rid(&format!("{i:032x}")),
+            from_mailbox_id: mb("claude"),
+            to_mailbox_id: mb("codex"),
+            body_utf8: "q".to_owned(),
+            consultation_expires_at: NOW + 600,
+            from_banner: None,
+        };
+        assert_eq!(
+            s.apply_inbound_deliver(&node("node-b"), &node("node-a"), &ask, &allowed, NOW, NOW)
+                .unwrap(),
+            DeliverApplyOutcome::Applied
+        );
+    }
+
+    // 257th open ask from node-b -> QuotaExceeded.
+    let extra = DeliverV2 {
+        kind: DeliverKind::Ask,
+        transfer_id: [0xEE; 16],
+        request_id: rid("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeee1"),
+        from_mailbox_id: mb("claude"),
+        to_mailbox_id: mb("codex"),
+        body_utf8: "overflow".to_owned(),
+        consultation_expires_at: NOW + 600,
+        from_banner: None,
+    };
+    assert_eq!(
+        s.apply_inbound_deliver(&node("node-b"), &node("node-a"), &extra, &allowed, NOW, NOW)
+            .unwrap(),
+        DeliverApplyOutcome::QuotaExceeded
+    );
+
+    // list_inbox_for_mailbox is bounded to MAX_INBOX_LIST_LIMIT (100).
+    let inbox = s.list_inbox_for_mailbox(&mb("codex"), NOW).unwrap();
+    assert_eq!(inbox.len() as i64, MAX_INBOX_LIST_LIMIT);
 }

@@ -8,11 +8,12 @@ use crate::v2::artifact_journal::{
     ArtifactJournalConfig, ArtifactStoreOutcome, stage_and_commit_artifact,
 };
 use crate::v2::store::{
-    DeliverApplyOutcome, IssuerRenewalOutcome, ProgressApplyOutcome, ReplayCheckResult, V2Store,
-    V2StoreError,
+    DeliverApplyOutcome, IssuerRenewalOutcome, PersistedReplayOutcome, ProgressApplyOutcome,
+    ReplayCheckResult, V2Store, V2StoreError,
 };
-use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::task::JoinHandle;
 use un_agent_link_protocol::cert::{
     LeafExtV2, LeafIssueParams, VerifiedLeafCert, VerifiedRecipient, issue_leaf_cert,
@@ -20,21 +21,21 @@ use un_agent_link_protocol::cert::{
 };
 use un_agent_link_protocol::crypto::{Ed25519Keypair, X25519Secret, sha256};
 use un_agent_link_protocol::envelope::{
-    CachedOutcome, EnvelopeTarget, PayloadV2, RecipientHpkeKeys, ReplayCache, SealEnvelopeParams,
-    SealedEnvelope, VerifyEnvelopeContext, receive_envelope, seal_envelope, sign_ack,
-    verify_envelope,
+    CachedOutcome, EnvelopeTarget, PayloadV2, RecipientHpkeKeys, ReplayCache, ReplayDecision,
+    ReplayPermit, SealEnvelopeParams, SealedEnvelope, VerifyEnvelopeContext, open_verified,
+    seal_envelope, sign_ack, verify_envelope,
 };
-use un_agent_link_protocol::error::ReceiveDecision;
+use un_agent_link_protocol::error::VerifiedEnvelopeMeta;
 use un_agent_link_protocol::identity::{ClusterId, MailboxId, NodeName, pubkey_sha256};
 use un_agent_link_protocol::payloads::{
     DeliverKind, InfoMessageV2, InfoSnapshotV2, RenewResponseV2, StateSyncBundleV2,
     StateSyncMessageV2, StateSyncReqV2,
 };
 use un_agent_link_protocol::state::{
-    IssuanceEventV2, IssuanceKind, RevocationEntryV2, RevocationInsertResult,
-    generate_unique_serial,
+    DaemonTrustState, IssuanceEventV2, IssuanceKind, RevocationEntryV2, RevocationInsertResult,
+    RevocationScope, generate_unique_serial,
 };
-use un_agent_link_protocol::{AckStatus, AckSubcode, HPKE_KEY_GRACE_SECS, Purpose};
+use un_agent_link_protocol::{AckStatus, AckSubcode, HPKE_KEY_GRACE_SECS, ProtocolError, Purpose};
 use un_agent_link_zenoh::{
     ArtifactSendRoute, InFlightByteBudget, InMemoryNode, InboundItem, IpcProbeResult,
     PostAuthSenderConfig, PostAuthSenderLimiter, SystemClock, TransportError,
@@ -210,16 +211,22 @@ pub struct StateSyncStepOutcome {
 
 pub type SseNotifier = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
+/// Fine-grained concurrent v2 daemon runtime.
+///
+/// The 4 inbound worker queues share `Arc<V2DaemonRuntime>` without one global outer mutex:
+/// pre-auth signature verification runs lock-free, `PostAuthSenderLimiter` is acquired before
+/// HPKE/zstd decryption, and heavy SQLite / artifact I/O runs inside `spawn_blocking`.
 pub struct V2DaemonRuntime {
-    pub store: V2Store,
-    pub identity: DaemonIdentity,
+    pub store: Arc<Mutex<V2Store>>,
+    pub identity: Arc<RwLock<DaemonIdentity>>,
     pub artifact_cfg: ArtifactJournalConfig,
-    pub replay_cache: ReplayCache,
-    pub sender_limiter: PostAuthSenderLimiter,
-    pub byte_budget: InFlightByteBudget,
-    pub peers: PeerDirectory,
-    snapshot_seq: u64,
-    sse_notifier: Option<SseNotifier>,
+    pub replay_cache: Arc<Mutex<ReplayCache>>,
+    pub sender_limiter: Arc<PostAuthSenderLimiter>,
+    pub byte_budget: Arc<InFlightByteBudget>,
+    pub peers: Arc<RwLock<PeerDirectory>>,
+    pub local_mailboxes: Arc<RwLock<BTreeSet<String>>>,
+    snapshot_seq: AtomicU64,
+    sse_notifier: RwLock<Option<SseNotifier>>,
 }
 
 impl V2DaemonRuntime {
@@ -228,6 +235,18 @@ impl V2DaemonRuntime {
         identity: DaemonIdentity,
         artifact_cfg: ArtifactJournalConfig,
     ) -> Self {
+        Self::with_shared_store(Arc::new(Mutex::new(store)), identity, artifact_cfg)
+    }
+
+    pub fn with_shared_store(
+        store: Arc<Mutex<V2Store>>,
+        identity: DaemonIdentity,
+        artifact_cfg: ArtifactJournalConfig,
+    ) -> Self {
+        let mut mailboxes = BTreeSet::new();
+        for mb in &identity.fixed_mailboxes {
+            mailboxes.insert(mb.as_str().to_owned());
+        }
         let clock = Arc::new(SystemClock::new());
         let sender_limiter = PostAuthSenderLimiter::new(PostAuthSenderConfig::default(), clock)
             .expect("default PostAuthSenderConfig is valid");
@@ -235,19 +254,41 @@ impl V2DaemonRuntime {
             .expect("default InFlightByteBudget is valid");
         Self {
             store,
-            identity,
+            identity: Arc::new(RwLock::new(identity)),
             artifact_cfg,
-            replay_cache: ReplayCache::new(DEFAULT_REPLAY_PER_SENDER),
-            sender_limiter,
-            byte_budget,
-            peers: PeerDirectory::new(),
-            snapshot_seq: 0,
-            sse_notifier: None,
+            replay_cache: Arc::new(Mutex::new(ReplayCache::new(DEFAULT_REPLAY_PER_SENDER))),
+            sender_limiter: Arc::new(sender_limiter),
+            byte_budget: Arc::new(byte_budget),
+            peers: Arc::new(RwLock::new(PeerDirectory::new())),
+            local_mailboxes: Arc::new(RwLock::new(mailboxes)),
+            snapshot_seq: AtomicU64::new(0),
+            sse_notifier: RwLock::new(None),
         }
     }
 
-    pub fn set_sse_notifier(&mut self, notifier: SseNotifier) {
-        self.sse_notifier = Some(notifier);
+    pub fn set_sse_notifier(&self, notifier: SseNotifier) {
+        *self.sse_notifier.write().unwrap_or_else(|e| e.into_inner()) = Some(notifier);
+    }
+
+    pub fn register_local_mailbox(&self, mailbox: &str) {
+        self.local_mailboxes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(mailbox.to_owned());
+    }
+
+    pub fn unregister_local_mailbox(&self, mailbox: &str) {
+        self.local_mailboxes
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(mailbox);
+    }
+
+    pub fn allowed_local_mailboxes(&self) -> BTreeSet<String> {
+        self.local_mailboxes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Select a verified recipient certificate from `PeerDirectory` eligible for HPKE encryption.
@@ -256,16 +297,28 @@ impl V2DaemonRuntime {
         target: &NodeName,
         now_unix: u64,
     ) -> Result<VerifiedRecipient, V2StoreError> {
-        let rec = self
-            .peers
-            .get(target)
-            .ok_or(V2StoreError::InvalidInput("unknown peer certificate"))?;
+        let leaf_cert_der = {
+            let peers = self.peers.read().unwrap_or_else(|e| e.into_inner());
+            peers
+                .get(target)
+                .ok_or(V2StoreError::InvalidInput("unknown peer certificate"))?
+                .leaf_cert_der
+                .clone()
+        };
+        let ca_cert_der = {
+            let id = self.identity.read().unwrap_or_else(|e| e.into_inner());
+            id.ca_cert_der.clone()
+        };
+        let (revocations, issuances) = {
+            let s = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            (s.revocations().clone(), s.issuances().clone())
+        };
         Ok(VerifiedRecipient::select(
-            &self.identity.ca_cert_der,
-            &rec.leaf_cert_der,
+            &ca_cert_der,
+            &leaf_cert_der,
             target,
-            self.store.revocations(),
-            self.store.issuances(),
+            &revocations,
+            &issuances,
             now_unix,
         )?)
     }
@@ -278,45 +331,77 @@ impl V2DaemonRuntime {
         decide_artifact_transport(probe, allow_standalone, explicit_target)
     }
 
-    fn build_local_snapshot(
-        &mut self,
-        in_reply_to: Option<[u8; 16]>,
-        now_unix: u64,
-    ) -> InfoSnapshotV2 {
-        self.snapshot_seq = self.snapshot_seq.saturating_add(1);
-        let issuer_epoch = self
-            .store
-            .issuer_epochs()
-            .current_active()
-            .ok()
-            .flatten()
-            .cloned();
-        let cert_epoch = self.store.latest_cert_epoch().cloned();
+    fn build_local_snapshot(&self, in_reply_to: Option<[u8; 16]>, now_unix: u64) -> InfoSnapshotV2 {
+        let seq = self.snapshot_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let (node_description, tags, fixed_mailboxes) = {
+            let id = self.identity.read().unwrap_or_else(|e| e.into_inner());
+            (
+                id.node_description.clone(),
+                id.tags.clone(),
+                id.fixed_mailboxes.clone(),
+            )
+        };
+        let (
+            snapshot_generation,
+            rev_count,
+            rev_hash,
+            iss_count,
+            iss_hash,
+            issuer_epoch,
+            cert_epoch,
+        ) = {
+            let s = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                s.snapshot_generation(),
+                s.revocations().len() as u64,
+                s.revocations().set_hash(),
+                s.issuances().len() as u64,
+                s.issuances().set_hash(),
+                s.issuer_epochs().current_active().ok().flatten().cloned(),
+                s.latest_cert_epoch().cloned(),
+            )
+        };
         InfoSnapshotV2 {
-            snapshot_generation: self.store.snapshot_generation(),
-            snapshot_seq: self.snapshot_seq,
+            snapshot_generation,
+            snapshot_seq: seq,
             snapshot_expires_at: now_unix.saturating_add(DEFAULT_INFO_SNAPSHOT_TTL_SECS),
-            node_description: self.identity.node_description.clone(),
-            tags: self.identity.tags.clone(),
-            fixed_mailboxes: self.identity.fixed_mailboxes.clone(),
+            node_description,
+            tags,
+            fixed_mailboxes,
             active_sessions: Vec::new(),
-            revocation_entry_count: self.store.revocations().len() as u64,
-            revocation_set_hash: self.store.revocations().set_hash(),
-            issuance_event_count: self.store.issuances().len() as u64,
-            issuance_set_hash: self.store.issuances().set_hash(),
+            revocation_entry_count: rev_count,
+            revocation_set_hash: rev_hash,
+            issuance_event_count: iss_count,
+            issuance_set_hash: iss_hash,
             issuer_epoch,
             cert_epoch,
             in_reply_to,
         }
     }
 
-    pub fn build_info_snapshot_put(&mut self, now_unix: u64) -> Result<Vec<u8>, V2StoreError> {
+    fn check_outbound_trust(&self, purpose: Purpose) -> Result<(), V2StoreError> {
+        let state = self
+            .store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .trust_state();
+        if !state.allows_outbound(purpose) {
+            return Err(V2StoreError::TrustStateViolation(
+                "outbound purpose disallowed in current trust state",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn build_info_snapshot_put(&self, now_unix: u64) -> Result<Vec<u8>, V2StoreError> {
+        self.check_outbound_trust(Purpose::Info)?;
         let snap = self.build_local_snapshot(None, now_unix);
+        let id = self.identity.read().unwrap_or_else(|e| e.into_inner());
         let sealed = seal_envelope(SealEnvelopeParams {
-            cluster_id: self.identity.cluster_id,
-            sender_node: &self.identity.local_node,
-            sender_cert_der: &self.identity.leaf_cert_der,
-            sender_key: &self.identity.ed25519_key,
+            cluster_id: id.cluster_id,
+            sender_node: &id.local_node,
+            sender_cert_der: &id.leaf_cert_der,
+            sender_key: &id.ed25519_key,
             target: EnvelopeTarget::Broadcast,
             allow_artifact_compression: false,
             issued_at: now_unix,
@@ -332,15 +417,17 @@ impl V2DaemonRuntime {
         target: Option<&NodeName>,
         now_unix: u64,
     ) -> Result<SealedEnvelope, V2StoreError> {
+        self.check_outbound_trust(Purpose::Info)?;
         let env_target = match target {
             Some(n) => EnvelopeTarget::UnencryptedNode(n),
             None => EnvelopeTarget::Broadcast,
         };
+        let id = self.identity.read().unwrap_or_else(|e| e.into_inner());
         Ok(seal_envelope(SealEnvelopeParams {
-            cluster_id: self.identity.cluster_id,
-            sender_node: &self.identity.local_node,
-            sender_cert_der: &self.identity.leaf_cert_der,
-            sender_key: &self.identity.ed25519_key,
+            cluster_id: id.cluster_id,
+            sender_node: &id.local_node,
+            sender_cert_der: &id.leaf_cert_der,
+            sender_key: &id.ed25519_key,
             target: env_target,
             allow_artifact_compression: false,
             issued_at: now_unix,
@@ -357,19 +444,24 @@ impl V2DaemonRuntime {
         iss_after_digest: Option<[u8; 32]>,
         now_unix: u64,
     ) -> Result<SealedEnvelope, V2StoreError> {
+        let (rev_hash, iss_hash) = {
+            let s = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            (s.revocations().set_hash(), s.issuances().set_hash())
+        };
         let req = StateSyncReqV2 {
             rev_after_digest,
             rev_max_entries: MAX_STATE_SYNC_REV_PAGE,
-            requester_rev_set_hash: self.store.revocations().set_hash(),
+            requester_rev_set_hash: rev_hash,
             iss_after_digest,
             iss_max_entries: MAX_STATE_SYNC_ISS_PAGE,
-            requester_iss_set_hash: self.store.issuances().set_hash(),
+            requester_iss_set_hash: iss_hash,
         };
+        let id = self.identity.read().unwrap_or_else(|e| e.into_inner());
         Ok(seal_envelope(SealEnvelopeParams {
-            cluster_id: self.identity.cluster_id,
-            sender_node: &self.identity.local_node,
-            sender_cert_der: &self.identity.leaf_cert_der,
-            sender_key: &self.identity.ed25519_key,
+            cluster_id: id.cluster_id,
+            sender_node: &id.local_node,
+            sender_cert_der: &id.leaf_cert_der,
+            sender_key: &id.ed25519_key,
             target: EnvelopeTarget::UnencryptedNode(target),
             allow_artifact_compression: false,
             issued_at: now_unix,
@@ -379,83 +471,157 @@ impl V2DaemonRuntime {
         })?)
     }
 
+    fn verify_snapshot(
+        &self,
+        expected_purpose: Purpose,
+        raw: &[u8],
+        now_unix: u64,
+    ) -> Result<un_agent_link_protocol::VerifiedEnvelope, un_agent_link_protocol::PreAuthError>
+    {
+        let (cluster_id, local_node, ca_cert_der) = {
+            let id = self.identity.read().unwrap_or_else(|e| e.into_inner());
+            (id.cluster_id, id.local_node.clone(), id.ca_cert_der.clone())
+        };
+        let (trust_state, revocations, issuances) = {
+            let s = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                s.trust_state(),
+                s.revocations().clone(),
+                s.issuances().clone(),
+            )
+        };
+        let ctx = VerifyEnvelopeContext {
+            expected_purpose,
+            expected_cluster: cluster_id,
+            local_node: &local_node,
+            ca_cert_der: &ca_cert_der,
+            revocations: &revocations,
+            issuances: &issuances,
+            trust_state,
+            now_unix,
+        };
+        verify_envelope(raw, &ctx)
+    }
+
     /// Process an inbound `InfoSnapshotV2` publication (never elicits a reply).
-    pub fn handle_inbound_info_put(&mut self, raw: &[u8], now_unix: u64) -> bool {
+    pub fn handle_inbound_info_put(&self, raw: &[u8], now_unix: u64) -> bool {
         let Some(_budget) = self.byte_budget.try_acquire(raw.len()) else {
             return false;
         };
-        let ctx = VerifyEnvelopeContext {
-            expected_purpose: Purpose::Info,
-            expected_cluster: self.identity.cluster_id,
-            local_node: &self.identity.local_node,
-            ca_cert_der: &self.identity.ca_cert_der,
-            revocations: self.store.revocations(),
-            issuances: self.store.issuances(),
-            trust_state: self.store.trust_state(),
-            now_unix,
-        };
-        let ReceiveDecision::Accepted { opened, permit } =
-            receive_envelope(raw, &ctx, &mut self.replay_cache, None)
-        else {
+        let Ok(verified) = self.verify_snapshot(Purpose::Info, raw, now_unix) else {
             return false;
+        };
+        let sender = verified.envelope().sender_node.clone();
+        let Some(_sender_permit) = self.sender_limiter.try_acquire_sender(&sender) else {
+            return false;
+        };
+        let permit = {
+            let mut rc = self.replay_cache.lock().unwrap_or_else(|e| e.into_inner());
+            match rc.begin_verified(&verified, now_unix) {
+                Ok(ReplayDecision::Proceed(p)) => p,
+                _ => return false,
+            }
+        };
+        let opened = match open_verified(verified, &permit, None, now_unix) {
+            Ok(o) => o,
+            Err(_) => {
+                self.replay_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .cancel(permit);
+                return false;
+            }
         };
         let ok = match opened.payload {
             PayloadV2::Info(info) => match *info {
                 InfoMessageV2::Snapshot(snap) if snap.validate_for_put().is_ok() => {
-                    if let Some(ie) = snap.issuer_epoch.clone() {
-                        let _ = self.store.insert_issuer_epoch(ie);
+                    {
+                        let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(ie) = snap.issuer_epoch.clone() {
+                            let _ = s.insert_issuer_epoch(ie);
+                        }
+                        if let Some(ce) = snap.cert_epoch.clone() {
+                            let _ = s.insert_cert_epoch(ce);
+                        }
                     }
-                    if let Some(ce) = snap.cert_epoch.clone() {
-                        let _ = self.store.insert_cert_epoch(ce);
-                    }
-                    self.peers.update_snapshot(
-                        opened.envelope.sender_node,
-                        opened.envelope.sender_cert_der,
-                        opened.sender_cert,
-                        *snap,
-                        now_unix,
-                    )
+                    self.peers
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .update_snapshot(
+                            opened.envelope.sender_node,
+                            opened.envelope.sender_cert_der,
+                            opened.sender_cert,
+                            *snap,
+                            now_unix,
+                        )
                 }
                 _ => false,
             },
             _ => false,
         };
-        self.replay_cache.finish(
-            permit,
-            CachedOutcome {
-                status: AckStatus::Ok,
-                subcode: AckSubcode::None,
-                detail_cbor: Vec::new(),
-            },
-        );
+        self.replay_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish(
+                permit,
+                CachedOutcome {
+                    status: AckStatus::Ok,
+                    subcode: AckSubcode::None,
+                    detail_cbor: Vec::new(),
+                },
+            );
         ok
     }
 
     /// Apply a `StateSyncBundleV2` reply returned to our own outbound `state_sync` request.
-    /// Accepted even in `RecoverySyncOnly` (§6.4).
+    /// Verifies responder identity against `expected_peer` and marks verified sync complete
+    /// once both hashes converge with no remaining pages.
     pub fn apply_state_sync_reply(
-        &mut self,
+        &self,
         raw_reply: &[u8],
+        expected_peer: &NodeName,
         sent_req: &StateSyncReqV2,
         expected_nonce: [u8; 16],
         now_unix: u64,
     ) -> Result<StateSyncStepOutcome, V2StoreError> {
-        if !self.store.trust_state().allows_inbound_state_sync(true) {
+        let (cluster_id, local_node, ca_cert_der, ca_pub) = {
+            let id = self.identity.read().unwrap_or_else(|e| e.into_inner());
+            (
+                id.cluster_id,
+                id.local_node.clone(),
+                id.ca_cert_der.clone(),
+                id.ca_pub,
+            )
+        };
+        let (trust_state, revocations, issuances) = {
+            let s = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                s.trust_state(),
+                s.revocations().clone(),
+                s.issuances().clone(),
+            )
+        };
+        if !trust_state.allows_inbound_state_sync(true) {
             return Err(V2StoreError::TrustStateViolation(
                 "state_sync reply disallowed in current trust state",
             ));
         }
         let ctx = VerifyEnvelopeContext {
             expected_purpose: Purpose::StateSync,
-            expected_cluster: self.identity.cluster_id,
-            local_node: &self.identity.local_node,
-            ca_cert_der: &self.identity.ca_cert_der,
-            revocations: self.store.revocations(),
-            issuances: self.store.issuances(),
-            trust_state: self.store.trust_state(),
+            expected_cluster: cluster_id,
+            local_node: &local_node,
+            ca_cert_der: &ca_cert_der,
+            revocations: &revocations,
+            issuances: &issuances,
+            trust_state,
             now_unix,
         };
         let verified = verify_envelope(raw_reply, &ctx).map_err(|e| V2StoreError::Protocol(e.0))?;
+        if &verified.envelope().sender_node != expected_peer {
+            return Err(V2StoreError::InvalidInput(
+                "state_sync reply sender does not match expected peer",
+            ));
+        }
         let bundle =
             match PayloadV2::decode(Purpose::StateSync, &verified.envelope().payload_bytes)? {
                 PayloadV2::StateSync(msg) => match *msg {
@@ -470,36 +636,47 @@ impl V2DaemonRuntime {
                     ));
                 }
             };
-        let validated = bundle.validate_against_request(
-            sent_req,
-            expected_nonce,
-            &self.identity.ca_pub,
-            self.identity.cluster_id,
-        )?;
+        let validated =
+            bundle.validate_against_request(sent_req, expected_nonce, &ca_pub, cluster_id)?;
+
         // Persist valid CA-signed records even if bundle carried a partial error (§8.3).
+        let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
         let mut inserted_issuances = 0usize;
         for ev in validated.valid_iss_events {
-            if self.store.insert_issuance(ev)? {
+            if s.insert_issuance(ev)? {
                 inserted_issuances += 1;
             }
         }
         let mut inserted_revocations = 0usize;
         for rev in validated.valid_rev_entries {
-            if self.store.insert_revocation(rev, now_unix)? == RevocationInsertResult::Inserted {
+            if s.insert_revocation(rev, now_unix)? == RevocationInsertResult::Inserted {
                 inserted_revocations += 1;
             }
         }
         if let Some(ie) = validated.valid_issuer_epoch {
-            self.store.insert_issuer_epoch(ie)?;
+            s.insert_issuer_epoch(ie)?;
         }
         if let Some(ce) = validated.valid_cert_epoch {
-            self.store.insert_cert_epoch(ce)?;
+            s.insert_cert_epoch(ce)?;
         }
         if let Some(cp) = validated.valid_checkpoint {
-            self.store.insert_revocation_checkpoint(cp)?;
+            let is_newer = s.latest_checkpoint().is_none_or(|cur| {
+                cp.issued_at > cur.issued_at
+                    || (cp.issued_at == cur.issued_at && cp.entry_count >= cur.entry_count)
+            });
+            if is_newer {
+                s.insert_revocation_checkpoint(cp)?;
+            }
         }
-        let hashes_match = self.store.revocations().set_hash() == bundle.rev_set_hash
-            && self.store.issuances().set_hash() == bundle.iss_set_hash;
+        let hashes_match = s.revocations().set_hash() == bundle.rev_set_hash
+            && s.issuances().set_hash() == bundle.iss_set_hash;
+        if hashes_match
+            && !validated.rev_has_more
+            && !validated.iss_has_more
+            && validated.page_error.is_none()
+        {
+            s.mark_verified_sync_completed()?;
+        }
         Ok(StateSyncStepOutcome {
             inserted_revocations,
             inserted_issuances,
@@ -513,9 +690,10 @@ impl V2DaemonRuntime {
     }
 
     /// Process any inbound query across all four queues enforcing pre-auth verification,
-    /// `InFlightByteBudget`, `PostAuthSenderLimiter`, persistent replay checks, and `SignedAckV2`.
+    /// `InFlightByteBudget`, `PostAuthSenderLimiter` (before decryption), unified persistent
+    /// replay checks, and fresh `SignedAckV2` signing.
     pub fn handle_inbound_query(
-        &mut self,
+        &self,
         expected_purpose: Purpose,
         raw: &[u8],
         now_unix: u64,
@@ -523,231 +701,201 @@ impl V2DaemonRuntime {
         let Some(_budget) = self.byte_budget.try_acquire(raw.len()) else {
             return InboundAction::SilentDrop;
         };
-        let hpke_keys = self.identity.hpke_keys();
-        let ctx = VerifyEnvelopeContext {
-            expected_purpose,
-            expected_cluster: self.identity.cluster_id,
-            local_node: &self.identity.local_node,
-            ca_cert_der: &self.identity.ca_cert_der,
-            revocations: self.store.revocations(),
-            issuances: self.store.issuances(),
-            trust_state: self.store.trust_state(),
-            now_unix,
+        let verified = match self.verify_snapshot(expected_purpose, raw, now_unix) {
+            Ok(v) => v,
+            Err(_) => return InboundAction::SilentDrop,
         };
-        let decision = receive_envelope(
-            raw,
-            &ctx,
-            &mut self.replay_cache,
-            expected_purpose.hpke_required().then_some(&hpke_keys),
-        );
-        match decision {
-            ReceiveDecision::Drop(_) | ReceiveDecision::InFlight(_) => InboundAction::SilentDrop,
-            ReceiveDecision::Cached(meta, cached) => {
-                if !expected_purpose.ack_allowed()
-                    || !self.sender_limiter.allow_overloaded_ack(&meta.sender_node)
-                {
-                    return InboundAction::SilentDrop;
-                }
-                match sign_ack(
-                    &meta,
-                    &self.identity.local_node,
-                    &self.identity.leaf_cert_der,
-                    &self.identity.ed25519_key,
-                    cached.status,
-                    cached.subcode,
-                    now_unix,
-                    cached.detail_cbor,
-                ) {
-                    Ok((_, bytes)) => InboundAction::ReplyBytes(bytes),
-                    Err(_) => InboundAction::SilentDrop,
-                }
-            }
-            ReceiveDecision::Reject(post_err) => {
-                if let Some((status, subcode)) = post_err.suggested_ack
-                    && expected_purpose.ack_allowed()
-                    && self
-                        .sender_limiter
-                        .allow_overloaded_ack(&post_err.meta.sender_node)
-                {
-                    return match sign_ack(
-                        &post_err.meta,
-                        &self.identity.local_node,
-                        &self.identity.leaf_cert_der,
-                        &self.identity.ed25519_key,
-                        status,
-                        subcode,
+        let meta = verified.meta();
+        let sender = meta.sender_node.clone();
+
+        // Acquire per-sender permit right after signature verification and BEFORE HPKE/zstd decrypt.
+        let Some(_sender_permit) = self.sender_limiter.try_acquire_sender(&sender) else {
+            return InboundAction::SilentDrop;
+        };
+
+        let permit = {
+            let mut rc = self.replay_cache.lock().unwrap_or_else(|e| e.into_inner());
+            match rc.begin_verified(&verified, now_unix) {
+                Ok(ReplayDecision::Proceed(p)) => p,
+                Ok(ReplayDecision::Duplicate(outcome)) => {
+                    drop(rc);
+                    if !expected_purpose.ack_allowed()
+                        || !self.sender_limiter.allow_overloaded_ack(&sender)
+                    {
+                        return InboundAction::SilentDrop;
+                    }
+                    return self.emit_signed_ack(
+                        &meta,
+                        outcome.status,
+                        outcome.subcode,
+                        outcome.detail_cbor,
                         now_unix,
-                        Vec::new(),
-                    ) {
-                        Ok((_, bytes)) => InboundAction::ReplyBytes(bytes),
-                        Err(_) => InboundAction::SilentDrop,
-                    };
+                    );
                 }
-                InboundAction::SilentDrop
-            }
-            ReceiveDecision::Accepted { opened, permit } => {
-                let sender = opened.envelope.sender_node.clone();
-                let Some(_sender_permit) = self.sender_limiter.try_acquire_sender(&sender) else {
-                    self.replay_cache.cancel(permit);
+                Err(e) if e.error == ProtocolError::ReplayInFlight => {
                     return InboundAction::SilentDrop;
-                };
-                self.peers.observe_cert(
-                    sender.clone(),
-                    opened.envelope.sender_cert_der.clone(),
-                    opened.sender_cert.clone(),
-                    now_unix,
-                );
-                let meta = un_agent_link_protocol::error::VerifiedEnvelopeMeta {
-                    purpose: opened.envelope.purpose,
-                    cluster_id: opened.envelope.cluster_id,
-                    sender_node: sender.clone(),
-                    nonce: opened.envelope.nonce,
-                    request_hash: opened.request_hash,
-                    issued_at: opened.envelope.issued_at,
-                };
-
-                // Persistent replay check across daemon restarts.
-                if expected_purpose.ack_allowed() {
-                    match self.store.check_or_insert_replay(
-                        &sender,
-                        meta.nonce,
-                        expected_purpose.code(),
-                        meta.request_hash,
-                        opened.envelope.expires_at,
-                    ) {
-                        Ok(ReplayCheckResult::New) => {}
-                        Ok(ReplayCheckResult::Duplicate {
-                            ack_cbor: Some(bytes),
-                        }) => {
-                            self.replay_cache.finish(
-                                permit,
-                                CachedOutcome {
-                                    status: AckStatus::Duplicate,
-                                    subcode: AckSubcode::None,
-                                    detail_cbor: Vec::new(),
-                                },
-                            );
-                            return InboundAction::ReplyBytes(bytes);
-                        }
-                        Ok(ReplayCheckResult::Duplicate { ack_cbor: None }) => {
-                            self.replay_cache.cancel(permit);
-                            return InboundAction::SilentDrop;
-                        }
-                        Ok(ReplayCheckResult::HashMismatch) => {
-                            self.replay_cache.cancel(permit);
-                            return self.emit_signed_ack(
-                                &meta,
-                                AckStatus::Invalid,
-                                AckSubcode::ReplayMismatch,
-                                Vec::new(),
-                                now_unix,
-                            );
-                        }
-                        Err(_) => {
-                            self.replay_cache.cancel(permit);
-                            return InboundAction::SilentDrop;
-                        }
-                    }
                 }
-
-                match opened.payload {
-                    PayloadV2::Info(info) => {
-                        if matches!(*info, InfoMessageV2::Query) {
-                            let snap = self.build_local_snapshot(Some(meta.nonce), now_unix);
-                            let sealed = seal_envelope(SealEnvelopeParams {
-                                cluster_id: self.identity.cluster_id,
-                                sender_node: &self.identity.local_node,
-                                sender_cert_der: &self.identity.leaf_cert_der,
-                                sender_key: &self.identity.ed25519_key,
-                                target: EnvelopeTarget::UnencryptedNode(&sender),
-                                allow_artifact_compression: false,
-                                issued_at: now_unix,
-                                ttl_secs: Purpose::Info.default_ttl_secs(),
-                                nonce: None,
-                                payload: &PayloadV2::Info(Box::new(InfoMessageV2::Snapshot(
-                                    Box::new(snap),
-                                ))),
-                            });
-                            self.replay_cache.finish(
-                                permit,
-                                CachedOutcome {
-                                    status: AckStatus::Ok,
-                                    subcode: AckSubcode::None,
-                                    detail_cbor: Vec::new(),
-                                },
-                            );
-                            return match sealed {
-                                Ok(s) => InboundAction::ReplyBytes(s.encoded),
-                                Err(_) => InboundAction::SilentDrop,
-                            };
-                        }
-                        self.replay_cache.cancel(permit);
-                        InboundAction::SilentDrop
+                Err(e) => {
+                    drop(rc);
+                    if let Some((status, subcode)) = e.suggested_ack
+                        && expected_purpose.ack_allowed()
+                        && self.sender_limiter.allow_overloaded_ack(&sender)
+                    {
+                        return self.emit_signed_ack(&meta, status, subcode, Vec::new(), now_unix);
                     }
-                    PayloadV2::StateSync(msg) => {
-                        if !self.store.trust_state().allows_inbound_state_sync(false) {
-                            self.replay_cache.cancel(permit);
-                            return InboundAction::SilentDrop;
-                        }
-                        let StateSyncMessageV2::Request(req) = *msg else {
-                            self.replay_cache.cancel(permit);
-                            return InboundAction::SilentDrop;
-                        };
-                        let rev_res = if req.rev_max_entries == 0 {
-                            Ok((Vec::new(), false))
-                        } else {
-                            self.store
-                                .revocations()
-                                .page_after(req.rev_after_digest, req.rev_max_entries as usize)
-                        };
-                        let iss_res = if req.iss_max_entries == 0 {
-                            Ok((Vec::new(), false))
-                        } else {
-                            self.store
-                                .issuances()
-                                .page_after(req.iss_after_digest, req.iss_max_entries as usize)
-                        };
-                        let (Ok((rev_entries, rev_has_more)), Ok((iss_events, iss_has_more))) =
-                            (rev_res, iss_res)
-                        else {
-                            self.replay_cache.cancel(permit);
-                            return InboundAction::SilentDrop;
-                        };
-                        let bundle = StateSyncBundleV2 {
-                            in_reply_to: meta.nonce,
-                            rev_total: self.store.revocations().len() as u64,
-                            rev_set_hash: self.store.revocations().set_hash(),
-                            rev_has_more,
-                            rev_entries,
-                            iss_total: self.store.issuances().len() as u64,
-                            iss_set_hash: self.store.issuances().set_hash(),
-                            iss_has_more,
-                            iss_events,
-                            issuer_epoch: self
-                                .store
-                                .issuer_epochs()
-                                .current_active()
-                                .ok()
-                                .flatten()
-                                .cloned(),
-                            cert_epoch: self.store.latest_cert_epoch().cloned(),
-                            revocation_checkpoint: self.store.latest_checkpoint().cloned(),
-                        };
-                        let sealed = seal_envelope(SealEnvelopeParams {
-                            cluster_id: self.identity.cluster_id,
-                            sender_node: &self.identity.local_node,
-                            sender_cert_der: &self.identity.leaf_cert_der,
-                            sender_key: &self.identity.ed25519_key,
+                    return InboundAction::SilentDrop;
+                }
+            }
+        };
+
+        // Decrypt/decompress/decode under shared identity read lock (concurrent across queues).
+        let opened = {
+            let id = self.identity.read().unwrap_or_else(|e| e.into_inner());
+            let hpke_keys = id.hpke_keys();
+            let res = open_verified(
+                verified,
+                &permit,
+                expected_purpose.hpke_required().then_some(&hpke_keys),
+                now_unix,
+            );
+            drop(id);
+            match res {
+                Ok(o) => o,
+                Err(e) => {
+                    let mut rc = self.replay_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((status, subcode)) = e.suggested_ack
+                        && status != AckStatus::Overloaded
+                    {
+                        rc.finish(
+                            permit,
+                            CachedOutcome {
+                                status,
+                                subcode,
+                                detail_cbor: Vec::new(),
+                            },
+                        );
+                    } else {
+                        rc.cancel(permit);
+                    }
+                    drop(rc);
+                    if let Some((status, subcode)) = e.suggested_ack
+                        && expected_purpose.ack_allowed()
+                        && self.sender_limiter.allow_overloaded_ack(&sender)
+                    {
+                        return self.emit_signed_ack(&meta, status, subcode, Vec::new(), now_unix);
+                    }
+                    return InboundAction::SilentDrop;
+                }
+            }
+        };
+
+        self.peers
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe_cert(
+                sender.clone(),
+                opened.envelope.sender_cert_der.clone(),
+                opened.sender_cert.clone(),
+                now_unix,
+            );
+
+        // Confirm any newly enrolled certificate on its first valid signed envelope (§7.1).
+        let sender_cert_sha = sha256(&opened.envelope.sender_cert_der);
+        let mut persistent_reserved = false;
+
+        if expected_purpose.ack_allowed() {
+            let check = {
+                let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = s.confirm_enrollment_by_cert_sha256(sender_cert_sha, now_unix);
+                s.check_or_insert_replay(
+                    &sender,
+                    expected_purpose.code(),
+                    meta.nonce,
+                    meta.request_hash,
+                    opened.envelope.expires_at,
+                )
+            };
+            match check {
+                Ok(ReplayCheckResult::New) | Ok(ReplayCheckResult::Incomplete) => {
+                    persistent_reserved = true;
+                }
+                Ok(ReplayCheckResult::Duplicate(outcome)) => {
+                    self.replay_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .finish(
+                            permit,
+                            CachedOutcome {
+                                status: outcome.status,
+                                subcode: outcome.subcode,
+                                detail_cbor: outcome.detail_cbor.clone(),
+                            },
+                        );
+                    return self.emit_signed_ack(
+                        &meta,
+                        outcome.status,
+                        outcome.subcode,
+                        outcome.detail_cbor,
+                        now_unix,
+                    );
+                }
+                Ok(ReplayCheckResult::HashMismatch) => {
+                    self.replay_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .cancel(permit);
+                    return self.emit_signed_ack(
+                        &meta,
+                        AckStatus::Invalid,
+                        AckSubcode::ReplayMismatch,
+                        Vec::new(),
+                        now_unix,
+                    );
+                }
+                Err(_) => {
+                    self.replay_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .cancel(permit);
+                    return self.emit_signed_ack(
+                        &meta,
+                        AckStatus::Overloaded,
+                        AckSubcode::None,
+                        Vec::new(),
+                        now_unix,
+                    );
+                }
+            }
+        } else {
+            let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = s.confirm_enrollment_by_cert_sha256(sender_cert_sha, now_unix);
+        }
+
+        match opened.payload {
+            PayloadV2::Info(info) => {
+                if matches!(*info, InfoMessageV2::Query) {
+                    let snap = self.build_local_snapshot(Some(meta.nonce), now_unix);
+                    let sealed = {
+                        let id = self.identity.read().unwrap_or_else(|e| e.into_inner());
+                        seal_envelope(SealEnvelopeParams {
+                            cluster_id: id.cluster_id,
+                            sender_node: &id.local_node,
+                            sender_cert_der: &id.leaf_cert_der,
+                            sender_key: &id.ed25519_key,
                             target: EnvelopeTarget::UnencryptedNode(&sender),
                             allow_artifact_compression: false,
                             issued_at: now_unix,
-                            ttl_secs: Purpose::StateSync.default_ttl_secs(),
+                            ttl_secs: Purpose::Info.default_ttl_secs(),
                             nonce: None,
-                            payload: &PayloadV2::StateSync(Box::new(StateSyncMessageV2::Bundle(
-                                Box::new(bundle),
-                            ))),
-                        });
-                        self.replay_cache.finish(
+                            payload: &PayloadV2::Info(Box::new(InfoMessageV2::Snapshot(Box::new(
+                                snap,
+                            )))),
+                        })
+                    };
+                    self.replay_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .finish(
                             permit,
                             CachedOutcome {
                                 status: AckStatus::Ok,
@@ -755,221 +903,406 @@ impl V2DaemonRuntime {
                                 detail_cbor: Vec::new(),
                             },
                         );
-                        match sealed {
-                            Ok(s) => InboundAction::ReplyBytes(s.encoded),
-                            Err(_) => InboundAction::SilentDrop,
+                    return match sealed {
+                        Ok(s) => InboundAction::ReplyBytes(s.encoded),
+                        Err(_) => InboundAction::SilentDrop,
+                    };
+                }
+                self.replay_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .cancel(permit);
+                InboundAction::SilentDrop
+            }
+            PayloadV2::StateSync(msg) => {
+                let StateSyncMessageV2::Request(req) = *msg else {
+                    self.replay_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .cancel(permit);
+                    return InboundAction::SilentDrop;
+                };
+                let bundle_res = {
+                    let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                    if !s.trust_state().allows_inbound_state_sync(false) {
+                        Err(())
+                    } else {
+                        // Prune expired scope = 3 revocations before serving pages (outside RecoverySyncOnly).
+                        if s.trust_state() != DaemonTrustState::RecoverySyncOnly {
+                            let _ = s.prune_expired_revocations(now_unix);
+                        }
+                        let rev_res = if req.rev_max_entries == 0 {
+                            Ok((Vec::new(), false))
+                        } else {
+                            s.revocations()
+                                .page_after(req.rev_after_digest, req.rev_max_entries as usize)
+                        };
+                        let iss_res = if req.iss_max_entries == 0 {
+                            Ok((Vec::new(), false))
+                        } else {
+                            s.issuances()
+                                .page_after(req.iss_after_digest, req.iss_max_entries as usize)
+                        };
+                        match (rev_res, iss_res) {
+                            (Ok((rev_entries, rev_has_more)), Ok((iss_events, iss_has_more))) => {
+                                Ok(StateSyncBundleV2 {
+                                    in_reply_to: meta.nonce,
+                                    rev_total: s.revocations().len() as u64,
+                                    rev_set_hash: s.revocations().set_hash(),
+                                    rev_has_more,
+                                    rev_entries,
+                                    iss_total: s.issuances().len() as u64,
+                                    iss_set_hash: s.issuances().set_hash(),
+                                    iss_has_more,
+                                    iss_events,
+                                    issuer_epoch: s
+                                        .issuer_epochs()
+                                        .current_active()
+                                        .ok()
+                                        .flatten()
+                                        .cloned(),
+                                    cert_epoch: s.latest_cert_epoch().cloned(),
+                                    revocation_checkpoint: s.latest_checkpoint().cloned(),
+                                })
+                            }
+                            _ => Err(()),
                         }
                     }
-                    PayloadV2::Deliver(deliver) => {
-                        let local = self.identity.local_node.clone();
-                        let res = self.store.apply_inbound_deliver(
-                            &sender,
-                            &local,
-                            &deliver,
-                            opened.envelope.issued_at,
-                            now_unix,
-                        );
-                        let (status, subcode) = match res {
-                            Ok(DeliverApplyOutcome::Applied) => {
-                                if let Some(ref notify) = self.sse_notifier {
-                                    let agent = deliver
-                                        .to_mailbox_id
-                                        .as_str()
-                                        .strip_prefix('~')
-                                        .and_then(|r| r.split('/').next())
-                                        .unwrap_or(deliver.to_mailbox_id.as_str());
-                                    let kind = match deliver.kind {
-                                        DeliverKind::Ask => "ask",
-                                        DeliverKind::Reply => "reply",
-                                        DeliverKind::Receipt => "receipt",
-                                    };
-                                    let msg = serde_json::json!({
-                                        "event": kind,
-                                        "request_id": deliver.request_id.as_str(),
-                                        "sender_node": sender.as_str(),
-                                        "trust": "untrusted_peer",
-                                    })
-                                    .to_string();
-                                    notify(agent, &msg);
-                                }
-                                (AckStatus::Ok, AckSubcode::None)
-                            }
-                            Ok(DeliverApplyOutcome::Duplicate) => {
-                                (AckStatus::Duplicate, AckSubcode::None)
-                            }
-                            Ok(DeliverApplyOutcome::IdConflict) => {
-                                (AckStatus::Invalid, AckSubcode::IdConflict)
-                            }
-                            Ok(DeliverApplyOutcome::Expired)
-                            | Ok(DeliverApplyOutcome::AlreadyAnswered)
-                            | Ok(DeliverApplyOutcome::Closed) => {
-                                (AckStatus::Rejected, AckSubcode::RequestClosed)
-                            }
-                            Ok(DeliverApplyOutcome::NotFound)
-                            | Ok(DeliverApplyOutcome::UnauthorizedParticipant) => {
-                                (AckStatus::Rejected, AckSubcode::MailboxNotFound)
-                            }
-                            Err(_) => (AckStatus::Rejected, AckSubcode::RequestClosed),
-                        };
-                        self.finish_and_persist_ack(
-                            permit,
-                            &meta,
-                            status,
-                            subcode,
-                            Vec::new(),
-                            now_unix,
-                        )
-                    }
-                    PayloadV2::Progress(prog) => {
-                        let local = self.identity.local_node.clone();
-                        let res = self
-                            .store
-                            .apply_inbound_progress(&sender, &local, &prog, now_unix);
-                        let (status, subcode) = match res {
-                            Ok(ProgressApplyOutcome::Accepted) => (AckStatus::Ok, AckSubcode::None),
-                            Ok(ProgressApplyOutcome::Duplicate)
-                            | Ok(ProgressApplyOutcome::SuppressedDuplicate) => {
-                                (AckStatus::Duplicate, AckSubcode::None)
-                            }
-                            Ok(ProgressApplyOutcome::StaleSeq) => {
-                                (AckStatus::Invalid, AckSubcode::None)
-                            }
-                            Ok(ProgressApplyOutcome::Expired)
-                            | Ok(ProgressApplyOutcome::Closed) => {
-                                (AckStatus::Rejected, AckSubcode::RequestClosed)
-                            }
-                            Ok(ProgressApplyOutcome::NotFound)
-                            | Ok(ProgressApplyOutcome::UnauthorizedParticipant) => {
-                                (AckStatus::Rejected, AckSubcode::MailboxNotFound)
-                            }
-                            Err(_) => (AckStatus::Rejected, AckSubcode::RequestClosed),
-                        };
-                        self.finish_and_persist_ack(
-                            permit,
-                            &meta,
-                            status,
-                            subcode,
-                            Vec::new(),
-                            now_unix,
-                        )
-                    }
-                    PayloadV2::Artifact(art) => {
-                        let local = self.identity.local_node.clone();
-                        // Either asker or target may attach an artifact (§8.5):
-                        // locate the consultation whether local_node or sender_node initiated it.
-                        let asker = if self
-                            .store
-                            .get_consultation(&local, &art.request_id)
-                            .ok()
-                            .flatten()
-                            .is_some()
-                        {
-                            local.clone()
-                        } else {
-                            sender.clone()
-                        };
-                        let res = stage_and_commit_artifact(
-                            &mut self.store,
-                            &self.artifact_cfg,
-                            &sender,
-                            &asker,
-                            &art,
-                            now_unix,
-                        );
-                        let (status, subcode, detail) = match res {
-                            Ok(ArtifactStoreOutcome::Committed(d)) => (
-                                AckStatus::Ok,
-                                AckSubcode::None,
-                                d.encode().unwrap_or_default(),
-                            ),
-                            Ok(ArtifactStoreOutcome::Duplicate(d)) => (
-                                AckStatus::Duplicate,
-                                AckSubcode::None,
-                                d.encode().unwrap_or_default(),
-                            ),
-                            Ok(ArtifactStoreOutcome::IdConflict) => {
-                                (AckStatus::Invalid, AckSubcode::IdConflict, Vec::new())
-                            }
-                            Ok(ArtifactStoreOutcome::InProgress)
-                            | Err(V2StoreError::QuotaExceeded) => {
-                                (AckStatus::Overloaded, AckSubcode::QuotaExceeded, Vec::new())
-                            }
-                            Err(V2StoreError::UnauthorizedOrClosed) => {
-                                (AckStatus::Rejected, AckSubcode::RequestClosed, Vec::new())
-                            }
-                            Err(_) => (AckStatus::Rejected, AckSubcode::None, Vec::new()),
-                        };
-                        self.finish_and_persist_ack(
-                            permit, &meta, status, subcode, detail, now_unix,
-                        )
-                    }
-                    PayloadV2::CaRenew(req) => {
-                        let (status, subcode, detail) =
-                            self.handle_ca_renew(&sender, &opened.sender_cert, &req, now_unix);
-                        self.finish_and_persist_ack(
-                            permit, &meta, status, subcode, detail, now_unix,
-                        )
-                    }
-                    PayloadV2::CaRenewCommit(commit) => {
-                        let sender_cert_sha = sha256(&opened.envelope.sender_cert_der);
-                        let (status, subcode) = if sender_cert_sha != commit.new_cert_sha256 {
-                            (AckStatus::Invalid, AckSubcode::IdConflict)
-                        } else {
-                            match self.store.record_issuer_renewal_commit(
-                                &sender,
-                                commit.renewal_id,
-                                sender_cert_sha,
-                                now_unix,
-                            ) {
-                                Ok(_) => (AckStatus::Ok, AckSubcode::None),
-                                Err(_) => (AckStatus::Rejected, AckSubcode::IdConflict),
-                            }
-                        };
-                        self.finish_and_persist_ack(
-                            permit,
-                            &meta,
-                            status,
-                            subcode,
-                            Vec::new(),
-                            now_unix,
-                        )
-                    }
+                };
+                let Ok(bundle) = bundle_res else {
+                    self.replay_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .cancel(permit);
+                    return InboundAction::SilentDrop;
+                };
+                let sealed = {
+                    let id = self.identity.read().unwrap_or_else(|e| e.into_inner());
+                    seal_envelope(SealEnvelopeParams {
+                        cluster_id: id.cluster_id,
+                        sender_node: &id.local_node,
+                        sender_cert_der: &id.leaf_cert_der,
+                        sender_key: &id.ed25519_key,
+                        target: EnvelopeTarget::UnencryptedNode(&sender),
+                        allow_artifact_compression: false,
+                        issued_at: now_unix,
+                        ttl_secs: Purpose::StateSync.default_ttl_secs(),
+                        nonce: None,
+                        payload: &PayloadV2::StateSync(Box::new(StateSyncMessageV2::Bundle(
+                            Box::new(bundle),
+                        ))),
+                    })
+                };
+                self.replay_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .finish(
+                        permit,
+                        CachedOutcome {
+                            status: AckStatus::Ok,
+                            subcode: AckSubcode::None,
+                            detail_cbor: Vec::new(),
+                        },
+                    );
+                match sealed {
+                    Ok(s) => InboundAction::ReplyBytes(s.encoded),
+                    Err(_) => InboundAction::SilentDrop,
                 }
+            }
+            PayloadV2::Deliver(deliver) => {
+                let local = self
+                    .identity
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .local_node
+                    .clone();
+                let allowed_mailboxes = self.allowed_local_mailboxes();
+                let res = self
+                    .store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .apply_inbound_deliver(
+                        &sender,
+                        &local,
+                        &deliver,
+                        &allowed_mailboxes,
+                        opened.envelope.issued_at,
+                        now_unix,
+                    );
+                let (status, subcode) = match res {
+                    Ok(DeliverApplyOutcome::Applied) => {
+                        if let Some(ref notify) =
+                            *self.sse_notifier.read().unwrap_or_else(|e| e.into_inner())
+                        {
+                            let agent = deliver
+                                .to_mailbox_id
+                                .as_str()
+                                .strip_prefix('~')
+                                .and_then(|r| r.split('/').next())
+                                .unwrap_or(deliver.to_mailbox_id.as_str());
+                            let kind = match deliver.kind {
+                                DeliverKind::Ask => "ask",
+                                DeliverKind::Reply => "reply",
+                                DeliverKind::Receipt => "receipt",
+                            };
+                            let msg = serde_json::json!({
+                                "event": kind,
+                                "request_id": deliver.request_id.as_str(),
+                                "sender_node": sender.as_str(),
+                                "trust": "untrusted_peer",
+                            })
+                            .to_string();
+                            notify(agent, &msg);
+                        }
+                        (AckStatus::Ok, AckSubcode::None)
+                    }
+                    Ok(DeliverApplyOutcome::Duplicate) => (AckStatus::Duplicate, AckSubcode::None),
+                    Ok(DeliverApplyOutcome::IdConflict) => {
+                        (AckStatus::Invalid, AckSubcode::IdConflict)
+                    }
+                    Ok(DeliverApplyOutcome::Expired)
+                    | Ok(DeliverApplyOutcome::AlreadyAnswered)
+                    | Ok(DeliverApplyOutcome::Closed) => {
+                        (AckStatus::Rejected, AckSubcode::RequestClosed)
+                    }
+                    Ok(DeliverApplyOutcome::MailboxNotFound)
+                    | Ok(DeliverApplyOutcome::NotFound)
+                    | Ok(DeliverApplyOutcome::UnauthorizedParticipant) => {
+                        (AckStatus::Rejected, AckSubcode::MailboxNotFound)
+                    }
+                    Ok(DeliverApplyOutcome::QuotaExceeded) => {
+                        (AckStatus::Rejected, AckSubcode::QuotaExceeded)
+                    }
+                    Err(_) => (AckStatus::Overloaded, AckSubcode::None),
+                };
+                self.finish_and_persist_ack(
+                    permit,
+                    persistent_reserved,
+                    &meta,
+                    status,
+                    subcode,
+                    Vec::new(),
+                    now_unix,
+                )
+            }
+            PayloadV2::Progress(prog) => {
+                let local = self
+                    .identity
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .local_node
+                    .clone();
+                let res = self
+                    .store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .apply_inbound_progress(&sender, &local, &prog, now_unix);
+                let (status, subcode) = match res {
+                    Ok(ProgressApplyOutcome::Accepted) => (AckStatus::Ok, AckSubcode::None),
+                    Ok(ProgressApplyOutcome::Duplicate)
+                    | Ok(ProgressApplyOutcome::SuppressedDuplicate) => {
+                        (AckStatus::Duplicate, AckSubcode::None)
+                    }
+                    Ok(ProgressApplyOutcome::StaleSeq) => (AckStatus::Invalid, AckSubcode::None),
+                    Ok(ProgressApplyOutcome::Expired) | Ok(ProgressApplyOutcome::Closed) => {
+                        (AckStatus::Rejected, AckSubcode::RequestClosed)
+                    }
+                    Ok(ProgressApplyOutcome::NotFound)
+                    | Ok(ProgressApplyOutcome::UnauthorizedParticipant) => {
+                        (AckStatus::Rejected, AckSubcode::MailboxNotFound)
+                    }
+                    Err(_) => (AckStatus::Overloaded, AckSubcode::None),
+                };
+                self.finish_and_persist_ack(
+                    permit,
+                    persistent_reserved,
+                    &meta,
+                    status,
+                    subcode,
+                    Vec::new(),
+                    now_unix,
+                )
+            }
+            PayloadV2::Artifact(art) => {
+                let local = self
+                    .identity
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .local_node
+                    .clone();
+                let res = {
+                    let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                    let asker = if s
+                        .get_consultation(&local, &art.request_id)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        local.clone()
+                    } else {
+                        sender.clone()
+                    };
+                    stage_and_commit_artifact(
+                        &mut s,
+                        &self.artifact_cfg,
+                        &sender,
+                        &asker,
+                        &art,
+                        now_unix,
+                    )
+                };
+                let (status, subcode, detail) = match res {
+                    Ok(ArtifactStoreOutcome::Committed(d)) => (
+                        AckStatus::Ok,
+                        AckSubcode::None,
+                        d.encode().unwrap_or_default(),
+                    ),
+                    Ok(ArtifactStoreOutcome::Duplicate(d)) => (
+                        AckStatus::Duplicate,
+                        AckSubcode::None,
+                        d.encode().unwrap_or_default(),
+                    ),
+                    Ok(ArtifactStoreOutcome::IdConflict) => {
+                        (AckStatus::Rejected, AckSubcode::IdConflict, Vec::new())
+                    }
+                    Err(V2StoreError::QuotaExceeded) => {
+                        (AckStatus::Rejected, AckSubcode::QuotaExceeded, Vec::new())
+                    }
+                    Err(V2StoreError::UnauthorizedOrClosed) => {
+                        (AckStatus::Rejected, AckSubcode::RequestClosed, Vec::new())
+                    }
+                    Ok(ArtifactStoreOutcome::InProgress)
+                    | Err(V2StoreError::Database(_))
+                    | Err(V2StoreError::Io(_)) => {
+                        (AckStatus::Overloaded, AckSubcode::None, Vec::new())
+                    }
+                    Err(_) => (AckStatus::Rejected, AckSubcode::None, Vec::new()),
+                };
+                self.finish_and_persist_ack(
+                    permit,
+                    persistent_reserved,
+                    &meta,
+                    status,
+                    subcode,
+                    detail,
+                    now_unix,
+                )
+            }
+            PayloadV2::CaRenew(req) => {
+                let (status, subcode, detail) =
+                    self.handle_ca_renew(&sender, &opened.sender_cert, &req, now_unix);
+                self.finish_and_persist_ack(
+                    permit,
+                    persistent_reserved,
+                    &meta,
+                    status,
+                    subcode,
+                    detail,
+                    now_unix,
+                )
+            }
+            PayloadV2::CaRenewCommit(commit) => {
+                let (status, subcode, detail) = if sender_cert_sha != commit.new_cert_sha256 {
+                    (AckStatus::Invalid, AckSubcode::IdConflict, Vec::new())
+                } else {
+                    let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                    if !s.can_issue() {
+                        let detail = latest_issuer_epoch_cbor(&s);
+                        (AckStatus::Rejected, AckSubcode::NotActiveIssuer, detail)
+                    } else {
+                        match s.record_issuer_renewal_commit(
+                            &sender,
+                            commit.renewal_id,
+                            sender_cert_sha,
+                            now_unix,
+                        ) {
+                            Ok(_) => (AckStatus::Ok, AckSubcode::None, Vec::new()),
+                            Err(V2StoreError::Database(_)) => {
+                                (AckStatus::Overloaded, AckSubcode::None, Vec::new())
+                            }
+                            Err(_) => (AckStatus::Rejected, AckSubcode::IdConflict, Vec::new()),
+                        }
+                    }
+                };
+                self.finish_and_persist_ack(
+                    permit,
+                    persistent_reserved,
+                    &meta,
+                    status,
+                    subcode,
+                    detail,
+                    now_unix,
+                )
             }
         }
     }
 
     fn handle_ca_renew(
-        &mut self,
+        &self,
         sender: &NodeName,
         old_leaf: &VerifiedLeafCert,
         req: &un_agent_link_protocol::payloads::RenewRequestV2,
         now_unix: u64,
     ) -> (AckStatus, AckSubcode, Vec<u8>) {
-        if !self.store.can_issue() {
-            return (AckStatus::Rejected, AckSubcode::NotActiveIssuer, Vec::new());
-        }
-        let Some(ref ca_key) = self.identity.ca_key else {
-            return (AckStatus::Rejected, AckSubcode::NotActiveIssuer, Vec::new());
+        let (cluster_id, local_node, ca_cert_der, ca_key_seed) = {
+            let id = self.identity.read().unwrap_or_else(|e| e.into_inner());
+            (
+                id.cluster_id,
+                id.local_node.clone(),
+                id.ca_cert_der.clone(),
+                id.ca_key.as_ref().map(|k| *k.seed_bytes()),
+            )
         };
-        if req.verify_pop(self.identity.cluster_id, sender).is_err() {
+        let Some(ca_seed) = ca_key_seed else {
+            let s = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            return (
+                AckStatus::Rejected,
+                AckSubcode::NotActiveIssuer,
+                latest_issuer_epoch_cbor(&s),
+            );
+        };
+        let ca_key = Ed25519Keypair::from_seed(ca_seed);
+
+        if req.verify_pop(cluster_id, sender).is_err() {
             return (AckStatus::Invalid, AckSubcode::None, Vec::new());
         }
-        let Ok(Some(issuer_epoch)) = self
-            .store
-            .issuer_epochs()
-            .current_active()
-            .map(|o| o.cloned())
-        else {
+
+        let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.can_issue() {
+            return (
+                AckStatus::Rejected,
+                AckSubcode::NotActiveIssuer,
+                latest_issuer_epoch_cbor(&s),
+            );
+        }
+
+        // Check existing renewal by (sender, old_cert_serial) BEFORE minting a new cert serial!
+        match s.lookup_issuer_renewal(sender, old_leaf.serial) {
+            Ok(Some(existing)) => {
+                if existing.renewal_id == req.renewal_id
+                    && existing.new_ed25519_pubkey == req.new_ed25519_pubkey
+                    && existing.new_enc_x25519_pub == req.new_enc_x25519_pub
+                {
+                    return (
+                        AckStatus::Duplicate,
+                        AckSubcode::None,
+                        existing.response_cbor,
+                    );
+                }
+                return (AckStatus::Invalid, AckSubcode::IdConflict, Vec::new());
+            }
+            Ok(None) => {}
+            Err(_) => return (AckStatus::Overloaded, AckSubcode::None, Vec::new()),
+        }
+
+        let Ok(Some(issuer_epoch)) = s.issuer_epochs().current_active().map(|o| o.cloned()) else {
             return (AckStatus::Rejected, AckSubcode::NotActiveIssuer, Vec::new());
         };
-        let Some(cert_epoch) = self.store.latest_cert_epoch().cloned() else {
+        let Some(cert_epoch) = s.latest_cert_epoch().cloned() else {
             return (AckStatus::Rejected, AckSubcode::NotActiveIssuer, Vec::new());
         };
-        let Ok(new_serial) =
-            generate_unique_serial(self.store.revocations(), self.store.issuances())
-        else {
-            return (AckStatus::Rejected, AckSubcode::None, Vec::new());
+        let Ok(new_serial) = generate_unique_serial(s.revocations(), s.issuances()) else {
+            return (AckStatus::Overloaded, AckSubcode::None, Vec::new());
         };
         let Some(next_seq) = old_leaf.ext.cert_seq.checked_add(1) else {
             return (AckStatus::Invalid, AckSubcode::None, Vec::new());
@@ -980,8 +1313,8 @@ impl V2DaemonRuntime {
             initial_pubkey_sha256: old_leaf.ext.initial_pubkey_sha256,
         };
         let Ok(new_cert_der) = issue_leaf_cert(LeafIssueParams {
-            ca_cert_der: &self.identity.ca_cert_der,
-            ca_key,
+            ca_cert_der: &ca_cert_der,
+            ca_key: &ca_key,
             node_name: sender,
             leaf_ed25519_pub: &req.new_ed25519_pubkey,
             ext: &ext,
@@ -991,15 +1324,13 @@ impl V2DaemonRuntime {
         }) else {
             return (AckStatus::Rejected, AckSubcode::None, Vec::new());
         };
-        let Ok(new_leaf) =
-            verify_leaf_cert(&self.identity.ca_cert_der, &new_cert_der, sender, now_unix)
-        else {
+        let Ok(new_leaf) = verify_leaf_cert(&ca_cert_der, &new_cert_der, sender, now_unix) else {
             return (AckStatus::Rejected, AckSubcode::None, Vec::new());
         };
         let new_cert_sha = sha256(&new_cert_der);
         let Ok(iss_ev) = IssuanceEventV2::sign(
-            ca_key,
-            self.identity.cluster_id,
+            &ca_key,
+            cluster_id,
             sender.clone(),
             old_leaf.ext.initial_pubkey_sha256,
             pubkey_sha256(&req.new_ed25519_pubkey),
@@ -1007,15 +1338,15 @@ impl V2DaemonRuntime {
             next_seq,
             IssuanceKind::Renew,
             new_leaf.not_after,
-            self.identity.local_node.clone(),
+            local_node,
             issuer_epoch.issuer_epoch,
             now_unix,
         ) else {
             return (AckStatus::Rejected, AckSubcode::None, Vec::new());
         };
         let Ok(resp) = RenewResponseV2::sign(
-            ca_key,
-            self.identity.cluster_id,
+            &ca_key,
+            cluster_id,
             sender.clone(),
             req.renewal_id,
             req.new_ed25519_pubkey,
@@ -1029,13 +1360,15 @@ impl V2DaemonRuntime {
             return (AckStatus::Rejected, AckSubcode::None, Vec::new());
         };
         // Persist IssuanceEventV2 + renewal record BEFORE emitting RenewResponseV2 (§7.4).
-        match self.store.record_issuer_renewal(
+        match s.record_issuer_renewal(
             sender,
             old_leaf.serial,
             old_leaf.not_after,
             req.renewal_id,
             iss_ev,
             new_cert_sha,
+            req.new_ed25519_pubkey,
+            req.new_enc_x25519_pub,
             &resp_cbor,
             now_unix,
         ) {
@@ -1046,79 +1379,126 @@ impl V2DaemonRuntime {
             Err(V2StoreError::RenewalConflict) => {
                 (AckStatus::Invalid, AckSubcode::IdConflict, Vec::new())
             }
+            Err(V2StoreError::Database(_)) | Err(V2StoreError::Io(_)) => {
+                (AckStatus::Overloaded, AckSubcode::None, Vec::new())
+            }
             Err(_) => (AckStatus::Rejected, AckSubcode::None, Vec::new()),
         }
     }
 
-    /// Process overdue committed renewals (`+60s`) and expired uncommitted renewals (`+3600s`).
-    pub fn process_due_renewal_revocations(
-        &mut self,
-        now_unix: u64,
-    ) -> Result<usize, V2StoreError> {
-        let Some(ref ca_key) = self.identity.ca_key else {
+    /// Process overdue committed renewals (`+60s`, revoking `old_cert_serial`) and expired
+    /// uncommitted renewals (`+3600s`, revoking the uncommitted `new_cert_serial`).
+    pub fn process_due_renewal_revocations(&self, now_unix: u64) -> Result<usize, V2StoreError> {
+        let (cluster_id, local_node, ca_key_seed) = {
+            let id = self.identity.read().unwrap_or_else(|e| e.into_inner());
+            (
+                id.cluster_id,
+                id.local_node.clone(),
+                id.ca_key.as_ref().map(|k| *k.seed_bytes()),
+            )
+        };
+        let Some(ca_seed) = ca_key_seed else {
             return Ok(0);
         };
-        let due = self.store.due_renewal_revocations(now_unix)?;
+        let ca_key = Ed25519Keypair::from_seed(ca_seed);
+        let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        let due = s.due_renewal_revocations(now_unix)?;
         let mut count = 0usize;
         for item in due {
+            let reason = if item.target_is_new_serial {
+                "uncommitted renewal certificate expired"
+            } else {
+                "renewed predecessor certificate"
+            };
             let entry = RevocationEntryV2::sign(
-                ca_key,
-                self.identity.cluster_id,
-                un_agent_link_protocol::state::RevocationScope::Certificate,
+                &ca_key,
+                cluster_id,
+                RevocationScope::Certificate,
                 item.node_name.clone(),
                 None,
-                Some(item.old_cert_serial),
-                self.identity.local_node.clone(),
+                Some(item.target_cert_serial),
+                local_node.clone(),
                 now_unix,
-                "renewed predecessor certificate".to_owned(),
-                item.old_cert_not_after,
+                reason.to_owned(),
+                item.target_cert_not_after,
             )?;
-            self.store
-                .mark_renewal_revoked(&item.node_name, item.old_cert_serial, entry)?;
+            s.mark_renewal_revoked(
+                &item.node_name,
+                item.old_cert_serial,
+                item.target_is_new_serial,
+                entry,
+            )?;
             count += 1;
         }
         Ok(count)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_and_persist_ack(
-        &mut self,
-        permit: un_agent_link_protocol::envelope::ReplayPermit,
-        meta: &un_agent_link_protocol::error::VerifiedEnvelopeMeta,
+        &self,
+        permit: ReplayPermit,
+        persistent_reserved: bool,
+        meta: &VerifiedEnvelopeMeta,
         status: AckStatus,
         subcode: AckSubcode,
         detail_cbor: Vec<u8>,
         now_unix: u64,
     ) -> InboundAction {
-        let action = self.emit_signed_ack(meta, status, subcode, detail_cbor.clone(), now_unix);
-        if let InboundAction::ReplyBytes(ref ack_bytes) = action {
-            let _ = self
-                .store
-                .store_replay_ack(&meta.sender_node, meta.nonce, ack_bytes);
+        if status == AckStatus::Overloaded {
+            if persistent_reserved {
+                let _ = self
+                    .store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .cancel_replay(&meta.sender_node, meta.purpose.code(), meta.nonce);
+            }
+            self.replay_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancel(permit);
+            return self.emit_signed_ack(meta, status, subcode, detail_cbor, now_unix);
         }
-        self.replay_cache.finish(
-            permit,
-            CachedOutcome {
+
+        if persistent_reserved {
+            let outcome = PersistedReplayOutcome {
                 status,
                 subcode,
-                detail_cbor,
-            },
-        );
-        action
+                detail_cbor: detail_cbor.clone(),
+            };
+            let _ = self
+                .store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .store_replay_outcome(&meta.sender_node, meta.purpose.code(), meta.nonce, &outcome);
+        }
+        self.replay_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish(
+                permit,
+                CachedOutcome {
+                    status,
+                    subcode,
+                    detail_cbor: detail_cbor.clone(),
+                },
+            );
+        self.emit_signed_ack(meta, status, subcode, detail_cbor, now_unix)
     }
 
     fn emit_signed_ack(
         &self,
-        meta: &un_agent_link_protocol::error::VerifiedEnvelopeMeta,
+        meta: &VerifiedEnvelopeMeta,
         status: AckStatus,
         subcode: AckSubcode,
         detail_cbor: Vec<u8>,
         now_unix: u64,
     ) -> InboundAction {
+        let id = self.identity.read().unwrap_or_else(|e| e.into_inner());
         match sign_ack(
             meta,
-            &self.identity.local_node,
-            &self.identity.leaf_cert_der,
-            &self.identity.ed25519_key,
+            &id.local_node,
+            &id.leaf_cert_der,
+            &id.ed25519_key,
             status,
             subcode,
             now_unix,
@@ -1128,6 +1508,16 @@ impl V2DaemonRuntime {
             Err(_) => InboundAction::SilentDrop,
         }
     }
+}
+
+fn latest_issuer_epoch_cbor(store: &V2Store) -> Vec<u8> {
+    store
+        .issuer_epochs()
+        .current_active()
+        .ok()
+        .flatten()
+        .and_then(|ie| ie.encode().ok())
+        .unwrap_or_default()
 }
 
 /// Handles to the 4 separated inbound worker tasks. Dropping or calling `abort_all` stops them.
@@ -1149,31 +1539,27 @@ impl Drop for WorkerHandles {
     }
 }
 
-fn dispatch_inbound_item(runtime: &Arc<Mutex<V2DaemonRuntime>>, item: InboundItem, now_unix: u64) {
-    match item {
+fn dispatch_inbound_item(runtime: Arc<V2DaemonRuntime>, item: InboundItem, now_unix: u64) {
+    tokio::task::spawn_blocking(move || match item {
         InboundItem::Publication(pub_item) => {
             if pub_item.key.purpose() == Purpose::Info {
-                let mut rt = runtime.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = rt.handle_inbound_info_put(&pub_item.payload, now_unix);
+                let _ = runtime.handle_inbound_info_put(&pub_item.payload, now_unix);
             }
         }
         InboundItem::Query(query) => {
             let purpose = query.key.purpose();
-            let action = {
-                let mut rt = runtime.lock().unwrap_or_else(|e| e.into_inner());
-                rt.handle_inbound_query(purpose, &query.payload, now_unix)
-            };
+            let action = runtime.handle_inbound_query(purpose, &query.payload, now_unix);
             if let InboundAction::ReplyBytes(bytes) = action {
                 let _ = query.reply.send(bytes);
             }
         }
-    }
+    });
 }
 
 /// Spawn 4 isolated inbound worker tasks bound to an `InMemoryNode` (works without `zenoh` feature).
 pub fn spawn_in_memory_workers(
     node: Arc<InMemoryNode>,
-    runtime: Arc<Mutex<V2DaemonRuntime>>,
+    runtime: Arc<V2DaemonRuntime>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 ) -> WorkerHandles {
     let mut tasks = Vec::with_capacity(4);
@@ -1181,7 +1567,7 @@ pub fn spawn_in_memory_workers(
         let (n, r, c) = (node.clone(), runtime.clone(), clock.clone());
         tasks.push(tokio::spawn(async move {
             while let Some(item) = n.recv_control().await {
-                dispatch_inbound_item(&r, item.item, c());
+                dispatch_inbound_item(r.clone(), item.item, c());
             }
         }));
     }
@@ -1189,7 +1575,7 @@ pub fn spawn_in_memory_workers(
         let (n, r, c) = (node.clone(), runtime.clone(), clock.clone());
         tasks.push(tokio::spawn(async move {
             while let Some(item) = n.recv_deliver().await {
-                dispatch_inbound_item(&r, item.item, c());
+                dispatch_inbound_item(r.clone(), item.item, c());
             }
         }));
     }
@@ -1197,7 +1583,7 @@ pub fn spawn_in_memory_workers(
         let (n, r, c) = (node.clone(), runtime.clone(), clock.clone());
         tasks.push(tokio::spawn(async move {
             while let Some(item) = n.recv_artifact().await {
-                dispatch_inbound_item(&r, item.item, c());
+                dispatch_inbound_item(r.clone(), item.item, c());
             }
         }));
     }
@@ -1205,7 +1591,7 @@ pub fn spawn_in_memory_workers(
         let (n, r, c) = (node, runtime, clock);
         tasks.push(tokio::spawn(async move {
             while let Some(item) = n.recv_admin_and_sync().await {
-                dispatch_inbound_item(&r, item.item, c());
+                dispatch_inbound_item(r.clone(), item.item, c());
             }
         }));
     }
@@ -1216,7 +1602,7 @@ pub fn spawn_in_memory_workers(
 #[cfg(feature = "zenoh")]
 pub fn spawn_zenoh_workers(
     receivers: un_agent_link_zenoh::InboundReceivers,
-    runtime: Arc<Mutex<V2DaemonRuntime>>,
+    runtime: Arc<V2DaemonRuntime>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 ) -> WorkerHandles {
     let rx = Arc::new(receivers);
@@ -1225,7 +1611,7 @@ pub fn spawn_zenoh_workers(
         let (n, r, c) = (rx.clone(), runtime.clone(), clock.clone());
         tasks.push(tokio::spawn(async move {
             while let Some(item) = n.recv_control().await {
-                dispatch_inbound_item(&r, item.item, c());
+                dispatch_inbound_item(r.clone(), item.item, c());
             }
         }));
     }
@@ -1233,7 +1619,7 @@ pub fn spawn_zenoh_workers(
         let (n, r, c) = (rx.clone(), runtime.clone(), clock.clone());
         tasks.push(tokio::spawn(async move {
             while let Some(item) = n.recv_deliver().await {
-                dispatch_inbound_item(&r, item.item, c());
+                dispatch_inbound_item(r.clone(), item.item, c());
             }
         }));
     }
@@ -1241,7 +1627,7 @@ pub fn spawn_zenoh_workers(
         let (n, r, c) = (rx.clone(), runtime.clone(), clock.clone());
         tasks.push(tokio::spawn(async move {
             while let Some(item) = n.recv_artifact().await {
-                dispatch_inbound_item(&r, item.item, c());
+                dispatch_inbound_item(r.clone(), item.item, c());
             }
         }));
     }
@@ -1249,7 +1635,7 @@ pub fn spawn_zenoh_workers(
         let (n, r, c) = (rx, runtime, clock);
         tasks.push(tokio::spawn(async move {
             while let Some(item) = n.recv_admin_and_sync().await {
-                dispatch_inbound_item(&r, item.item, c());
+                dispatch_inbound_item(r.clone(), item.item, c());
             }
         }));
     }

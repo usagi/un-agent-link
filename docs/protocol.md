@@ -599,7 +599,7 @@ RenewCommitV2 = {
 - **Persisted state machines**:
   - Node: `Prepared -> ResponseVerified -> CredentialsInstalled -> TransportReloaded -> CommitPending -> Committed` (plus persisted `applied_cert_epoch`).
   - Issuer: `IssuedPending -> CommitRecorded -> OldSerialRevocationScheduled(revoke_due_at) -> OldSerialRevoked`.
-- If `revoke_due_at` (`commit + 60 s`) is missed due to restart, resume on startup and emit `RevocationEntryV2(scope = 3, cert_serial = old_serial, cert_not_after = old_not_after)`. Uncommitted renewals exceeding pending TTL (`3_600 s`) are also scheduled for `scope = 3` revocation unless committed.
+- If `revoke_due_at` (`commit + 60 s`) is missed due to restart, resume on startup and emit `RevocationEntryV2(scope = 3, cert_serial = old_serial, cert_not_after = old_not_after)`. Uncommitted renewals exceeding pending TTL (`3_600 s`) are also scheduled for `scope = 3` revocation targeting the **uncommitted `new_cert_serial`** (using its `not_after`) so the predecessor remains usable until a replacement renewal succeeds.
 - **Auto-renewal threshold**: `validity_secs <= 14d` → `remaining <= validity_secs / 2`; otherwise `remaining <= min(30d, validity_secs / 3)`. Backoff persists outside TLS reload state.
 - **Dedicated `reissue <node>` flow**: Uses a separate recovery invite bound to `(node_name, old_cert_serial?, next_cert_seq, preserved_initial_pubkey_sha256)`. Preserves lineage (avoiding false conflict alerts), requires old-key PoP if available or explicit operator attestation + `scope = 2` revocation of all known old keys if lost.
 

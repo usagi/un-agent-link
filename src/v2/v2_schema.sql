@@ -9,11 +9,17 @@ CREATE TABLE daemon_meta (
     trust_state TEXT NOT NULL CHECK(trust_state IN ('healthy', 'bootstrap_sync_required', 'recovery_sync_only', 'restored_hold')),
     standby_until_promoted INTEGER NOT NULL DEFAULT 0 CHECK(standby_until_promoted IN (0, 1)),
     snapshot_generation INTEGER NOT NULL DEFAULT 1 CHECK(snapshot_generation >= 1),
+    floor_generation INTEGER NOT NULL DEFAULT 0 CHECK(floor_generation >= 0),
     revocation_floor INTEGER NOT NULL DEFAULT 0 CHECK(revocation_floor >= 0),
     issuance_floor INTEGER NOT NULL DEFAULT 0 CHECK(issuance_floor >= 0),
     revocation_set_hash BLOB NOT NULL CHECK(length(revocation_set_hash) = 32),
     issuance_set_hash BLOB NOT NULL CHECK(length(issuance_set_hash) = 32),
     applied_cert_epoch INTEGER NOT NULL DEFAULT 0 CHECK(applied_cert_epoch >= 0),
+    recovery_expected_rev_hash BLOB CHECK(recovery_expected_rev_hash IS NULL OR length(recovery_expected_rev_hash) = 32),
+    recovery_expected_iss_hash BLOB CHECK(recovery_expected_iss_hash IS NULL OR length(recovery_expected_iss_hash) = 32),
+    recovery_reason TEXT,
+    recovery_sync_verified INTEGER NOT NULL DEFAULT 0 CHECK(recovery_sync_verified IN (0, 1)),
+    restored_sync_verified INTEGER NOT NULL DEFAULT 0 CHECK(restored_sync_verified IN (0, 1)),
     reload_backoff_json TEXT
 ) STRICT;
 
@@ -60,12 +66,14 @@ CREATE TABLE revocation_checkpoints (
 
 CREATE TABLE replay_cache (
     sender_node TEXT NOT NULL,
-    nonce BLOB NOT NULL CHECK(length(nonce) = 16),
     purpose INTEGER NOT NULL,
+    nonce BLOB NOT NULL CHECK(length(nonce) = 16),
     request_hash BLOB NOT NULL CHECK(length(request_hash) = 32),
     expires_at INTEGER NOT NULL,
-    ack_cbor BLOB,
-    PRIMARY KEY(sender_node, nonce)
+    ack_status INTEGER,
+    ack_subcode INTEGER,
+    ack_detail_cbor BLOB,
+    PRIMARY KEY(sender_node, purpose, nonce)
 ) STRICT;
 
 CREATE INDEX replay_cache_expires ON replay_cache(expires_at);
@@ -135,8 +143,11 @@ CREATE TABLE issuer_renewals (
     renewal_id BLOB NOT NULL CHECK(length(renewal_id) = 16),
     new_cert_serial BLOB NOT NULL CHECK(length(new_cert_serial) = 16),
     new_cert_sha256 BLOB NOT NULL CHECK(length(new_cert_sha256) = 32),
+    new_ed25519_pubkey BLOB NOT NULL CHECK(length(new_ed25519_pubkey) = 32),
+    new_enc_x25519_pub BLOB NOT NULL CHECK(length(new_enc_x25519_pub) = 32),
     old_cert_not_after INTEGER NOT NULL,
-    state TEXT NOT NULL CHECK(state IN ('issued_pending', 'commit_recorded', 'old_serial_revocation_scheduled', 'old_serial_revoked')),
+    new_cert_not_after INTEGER NOT NULL CHECK(new_cert_not_after > 0),
+    state TEXT NOT NULL CHECK(state IN ('issued_pending', 'commit_recorded', 'old_serial_revocation_scheduled', 'old_serial_revoked', 'new_serial_revoked')),
     issued_at INTEGER NOT NULL,
     revoke_due_at INTEGER,
     response_cbor BLOB NOT NULL,
@@ -151,6 +162,45 @@ CREATE TABLE node_renewal_state (
     new_cert_sha256 BLOB CHECK(new_cert_sha256 IS NULL OR length(new_cert_sha256) = 32),
     updated_at INTEGER NOT NULL
 ) STRICT;
+
+CREATE TABLE invites (
+    invite_id BLOB PRIMARY KEY CHECK(length(invite_id) = 16),
+    normalized_code TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    max_uses INTEGER NOT NULL CHECK(max_uses >= 1),
+    used_count INTEGER NOT NULL DEFAULT 0 CHECK(used_count >= 0),
+    created_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE invite_enrollments (
+    invite_id BLOB NOT NULL,
+    joiner_node TEXT NOT NULL,
+    joiner_ed25519_pub BLOB NOT NULL CHECK(length(joiner_ed25519_pub) = 32),
+    joiner_enc_x25519_pub BLOB NOT NULL CHECK(length(joiner_enc_x25519_pub) = 32),
+    cert_serial BLOB NOT NULL CHECK(length(cert_serial) = 16),
+    cert_sha256 BLOB NOT NULL CHECK(length(cert_sha256) = 32),
+    state TEXT NOT NULL CHECK(state IN ('reserved', 'issued', 'confirmed')),
+    node_cert_der BLOB NOT NULL,
+    bundle_cbor BLOB NOT NULL,
+    created_at INTEGER NOT NULL,
+    confirmed_at INTEGER,
+    PRIMARY KEY(invite_id, joiner_node, joiner_ed25519_pub, joiner_enc_x25519_pub),
+    FOREIGN KEY(invite_id) REFERENCES invites(invite_id)
+) STRICT;
+
+CREATE INDEX invite_enrollments_cert_sha ON invite_enrollments(cert_sha256);
+
+CREATE TABLE approve_enrollments (
+    request_id BLOB PRIMARY KEY CHECK(length(request_id) = 16),
+    joiner_node TEXT NOT NULL,
+    cert_serial BLOB NOT NULL CHECK(length(cert_serial) = 16),
+    cert_sha256 BLOB NOT NULL CHECK(length(cert_sha256) = 32),
+    state TEXT NOT NULL CHECK(state IN ('issued', 'confirmed')),
+    created_at INTEGER NOT NULL,
+    confirmed_at INTEGER
+) STRICT;
+
+CREATE INDEX approve_enrollments_cert_sha ON approve_enrollments(cert_sha256);
 
 CREATE TABLE artifacts (
     sender_node TEXT NOT NULL,
