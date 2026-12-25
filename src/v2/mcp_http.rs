@@ -448,6 +448,63 @@ impl McpHttpHandle {
         }
     }
 
+    /// Return a reusable `SseNotifier` callback bound to this HTTP server's active sessions.
+    pub fn sse_notifier(&self) -> crate::v2::runtime::SseNotifier {
+        let shared = self.shared.clone();
+        Arc::new(move |agent: &str, event_json: &str| {
+            if let Ok(reg) = shared.sessions.lock() {
+                for sess in reg.sessions.values() {
+                    if sess.agent == agent && sess.active_streams > 0 {
+                        let _ = sess.sse_tx.try_send(event_json.to_owned());
+                    }
+                }
+            }
+        })
+    }
+
+    /// Snapshot active leased conversation slots as `SessionClaimV2` records for `InfoSnapshotV2`.
+    pub fn active_session_claims(
+        &self,
+        now_unix: u64,
+    ) -> Vec<un_agent_link_protocol::payloads::SessionClaimV2> {
+        let mut out = Vec::new();
+        if let Ok(reg) = self.shared.sessions.lock() {
+            for sess in reg.sessions.values() {
+                let delivery_mode = if sess.active_streams > 0 {
+                    un_agent_link_protocol::DeliveryMode::Auto
+                } else {
+                    un_agent_link_protocol::DeliveryMode::InboxOnly
+                };
+                let expires_at = sess
+                    .last_activity_at
+                    .saturating_add(self.shared.cfg.idle_timeout_secs)
+                    .max(now_unix.saturating_add(60));
+                for slot in sess.slots.values() {
+                    out.push(un_agent_link_protocol::payloads::SessionClaimV2 {
+                        mailbox_id: slot.mailbox_id.clone(),
+                        banner: slot.banner.clone().unwrap_or_default(),
+                        expires_at,
+                        delivery_mode,
+                    });
+                    if out.len() >= 64 {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Count currently active MCP HTTP sessions.
+    pub fn active_session_count(&self) -> usize {
+        self.shared
+            .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sessions
+            .len()
+    }
+
     pub fn shutdown(&mut self) {
         let _ = self.shutdown_tx.send(true);
         let removed = {

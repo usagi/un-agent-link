@@ -531,11 +531,31 @@ pub struct InviteJoinerParams<'a> {
     pub now_unix: u64,
 }
 
+/// Verified enrollment outcome paired with the signed leaf cert DER and cluster ID
+/// needed to persist a joined node profile on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrolledNodeArtifacts {
+    pub verified: VerifiedEnrollment,
+    pub cluster_id: ClusterId,
+    pub leaf_cert_der: Vec<u8>,
+}
+
 /// Run the joiner side of RFC 9382 SPAKE2 invite onboarding over an async TCP stream (§7.1, §7.3).
 pub async fn run_invite_joiner_tcp<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     p: InviteJoinerParams<'_>,
 ) -> Result<VerifiedEnrollment, OnboardingTransportError> {
+    Ok(run_invite_joiner_tcp_with_artifacts(stream, p)
+        .await?
+        .verified)
+}
+
+/// Run the joiner side of SPAKE2 invite onboarding and return the enrolled leaf certificate
+/// DER and `ClusterId` alongside `VerifiedEnrollment`.
+pub async fn run_invite_joiner_tcp_with_artifacts<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    p: InviteJoinerParams<'_>,
+) -> Result<EnrolledNodeArtifacts, OnboardingTransportError> {
     write_frame(
         stream,
         &OnboardingFrame::InviteInfoReq {
@@ -606,7 +626,11 @@ pub async fn run_invite_joiner_tcp<S: AsyncRead + AsyncWrite + Unpin>(
             "EnrollCommitAck hash mismatch",
         ));
     }
-    Ok(verified)
+    Ok(EnrolledNodeArtifacts {
+        verified,
+        cluster_id: validated_info.cluster_id,
+        leaf_cert_der: bundle.node_cert_der,
+    })
 }
 
 /// RAII guard guaranteeing `waiter.abort_active()` runs on any error or early drop

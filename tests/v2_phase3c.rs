@@ -1926,7 +1926,7 @@ fn peer_directory_accepts_first_zero_generation_snapshot_after_observe_cert() {
 fn state_sync_rejects_skip_and_cursor_discontinuity_convergence() {
     let dir = tempfile::tempdir().unwrap();
     let ca = generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400).unwrap();
-    let id_a = make_identity(&ca, "alpha", 1, true);
+    let id_a = make_identity(&ca, "alpha", 250, true);
     let rt_a = make_runtime(&dir, "alpha", id_a, DaemonTrustState::Healthy);
     {
         let mut s = rt_a.store.lock().unwrap();

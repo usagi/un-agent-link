@@ -3,7 +3,9 @@
 //! daemon runtime dispatcher, TCP onboarding, live TLS reload, and CLI contract.
 
 pub mod artifact_journal;
+pub mod cli;
 pub mod cli_contract;
+pub mod daemon;
 pub mod floor;
 pub mod mcp_dialects;
 pub mod mcp_http;
@@ -23,9 +25,19 @@ pub use artifact_journal::{
     stage_and_commit_artifact_shared, stage_and_commit_artifact_with_outbox_shared,
     stage_artifact_up_to_rename,
 };
+pub use cli::run_v2_cli;
 pub use cli_contract::{
     CLI_CONTRACT_VERSION, DoctorV2Report, QueueMetricsSummary, TransportDiagSummary,
     WorkerJsonError, WorkerJsonResponse, build_doctor_v2_report,
+};
+#[cfg(feature = "zenoh")]
+pub use daemon::start_v2_daemon;
+pub use daemon::{
+    DEFAULT_CA_BACKUP_ITERATIONS, V2_CONFIG_VERSION, V2_X25519_VERSION, V2DaemonError,
+    V2DaemonHandle, V2DaemonOptions, V2InitOptions, V2InitSummary, V2NodeConfig, V2ProfileDir,
+    decode_pem, default_v2_dir, encode_pem, export_v2_ca_backup, import_v2_ca_backup,
+    init_v2_cluster, load_v2_identity_and_store, load_x25519_keys, revoke_v2_target,
+    save_enrolled_v2_node, save_x25519_keys, start_v2_daemon_with_in_memory,
 };
 pub use floor::{
     ExternalFloorMarker, FLOOR_MARKER_VERSION, FloorError, FloorMatch, MAX_FLOOR_DIGESTS,
@@ -41,10 +53,10 @@ pub use mcp_http::{
     McpHttpServer, OutboundMcpEvent, system_now_unix,
 };
 pub use onboarding::{
-    ApproveAdminParams, InviteIssuerParams, InviteJoinerParams, ONBOARDING_IO_TIMEOUT,
-    OnboardingTransportError, SAS_CONFIRM_TIMEOUT, read_frame, read_frame_after_wait,
-    run_approve_admin_tcp, run_approve_waiter_tcp, run_invite_issuer_tcp, run_invite_joiner_tcp,
-    write_frame,
+    ApproveAdminParams, EnrolledNodeArtifacts, InviteIssuerParams, InviteJoinerParams,
+    ONBOARDING_IO_TIMEOUT, OnboardingTransportError, SAS_CONFIRM_TIMEOUT, read_frame,
+    read_frame_after_wait, run_approve_admin_tcp, run_approve_waiter_tcp, run_invite_issuer_tcp,
+    run_invite_joiner_tcp, run_invite_joiner_tcp_with_artifacts, write_frame,
 };
 pub use outbox_worker::{
     OutboxDispatchStats, OutboxWorkerConfig, OutboxWorkerHandle, V2OutboundTransport,

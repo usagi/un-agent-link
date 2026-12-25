@@ -271,6 +271,9 @@ fn run(args: &[&str]) -> Result<(), String> {
     } else {
         args
     };
+    if let ["v2", rest @ ..] = args {
+        return un_agent_link::v2::run_v2_cli(rest);
+    }
     #[cfg(all(feature = "zenoh", any(unix, windows)))]
     if let Some(first) = args.first().copied()
         && matches!(
@@ -346,6 +349,7 @@ un-agent-link artifact send NODE REQUEST_ID FILE [--dir DIR] | artifact list [RE
         );
         #[cfg(all(feature = "gui", target_os = "linux"))]
         println!("un-agent-link --export-desktop NEW_DIR");
+        println!("un-agent-link v2 init|invite|join|start|doctor|token|mcp|revoke|ca [OPTIONS]");
         println!("{USAGE}");
         println!("un-agent-link --rehearse ({})", i18n::tr("rehearse"));
         return Ok(());
@@ -1254,6 +1258,8 @@ fn main() -> ExitCode {
                 ] | ["start" | "daemon", ..]
             ) {
                 eprintln!("{err}");
+            } else if matches!(args.as_slice(), ["v2", ..]) && args.contains(&"--json") {
+                println!("{err}");
             } else {
                 println!("{}", json!({"error":err}));
             }

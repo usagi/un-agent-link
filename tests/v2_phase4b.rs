@@ -1,0 +1,1185 @@
+//! Phase 4B end-to-end tests:
+//! - Full two-node `V2Daemon` over `InMemoryBus` with real loopback `McpHttpServer`
+//!   (token auth, `initialize`, SSE stream, `announce` discovery, `ask` -> `inbox` -> `reply`
+//!   -> `result`, `artifact_send` -> `artifact_list` -> `artifact_get`)
+//! - Persisted `previous_x25519` grace key surviving daemon reload + automatic
+//!   `BootstrapSyncRequired -> Healthy` convergence via `sync_peers_once`
+//! - Real Zenoh mTLS two-node `V2Daemon` loopback E2E (`#[cfg(feature = "zenoh")]`)
+//! - Subprocess `un-agent-link v2 ... --json` CLI contract across `init`, `doctor`,
+//!   `token`, `mcp`, `revoke`, and `ca export|import`
+
+use serde_json::{Value, json};
+use std::fs;
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use un_agent_link::v2::{
+    CLI_CONTRACT_VERSION, OutboxWorkerConfig, TokenStore, V2DaemonOptions, V2InitOptions,
+    V2NodeConfig, V2ProfileDir, V2Store, decode_pem, encode_pem, init_v2_cluster,
+    load_v2_identity_and_store, save_x25519_keys, start_v2_daemon_with_in_memory,
+};
+use un_agent_link_protocol::cert::{LeafExtV2, LeafIssueParams, issue_leaf_cert};
+use un_agent_link_protocol::crypto::{Ed25519Keypair, X25519Secret};
+use un_agent_link_protocol::envelope::{
+    EnvelopeTarget, PayloadV2, SealEnvelopeParams, VerifyEnvelopeContext, open_verified,
+    seal_envelope, verify_envelope,
+};
+use un_agent_link_protocol::identity::{MailboxId, NodeName, pubkey_sha256};
+use un_agent_link_protocol::payloads::{DeliverKind, DeliverV2};
+use un_agent_link_protocol::state::{
+    DaemonTrustState, IssuanceEventV2, IssuanceKind, RevocationEntryV2, RevocationScope,
+    generate_unique_serial,
+};
+use un_agent_link_protocol::{HPKE_KEY_GRACE_SECS, Purpose};
+use un_agent_link_zenoh::{
+    InMemoryBus, InboundQueuesConfig, OutboundSchedulerConfig, PreAuthRateLimitConfig,
+};
+
+fn node(name: &str) -> NodeName {
+    NodeName::parse(name).unwrap()
+}
+
+fn mb(name: &str) -> MailboxId {
+    MailboxId::parse(name).unwrap()
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn now_unix() -> u64 {
+    un_agent_link::v2::system_now_unix()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enroll_peer_under_admin_ca(
+    admin_dir: &Path,
+    peer_dir: &Path,
+    peer_name: &str,
+    trust_state: DaemonTrustState,
+    mcp_port: u16,
+    listen: Vec<String>,
+    connect: Vec<String>,
+    now: u64,
+) {
+    let (_admin_cfg, admin_id, mut admin_store) =
+        load_v2_identity_and_store(admin_dir, now).unwrap();
+    let ca_key = admin_id.ca_key.expect("admin ca key");
+    let ca_der = admin_id.ca_cert_der;
+    let cluster_id = admin_id.cluster_id;
+
+    let peer_ed = Ed25519Keypair::generate().unwrap();
+    let peer_x = X25519Secret::generate().unwrap();
+    let init_pk = pubkey_sha256(&peer_ed.public_bytes());
+    let ext = LeafExtV2 {
+        cert_seq: 0,
+        enc_x25519_pub: peer_x.public_bytes(),
+        initial_pubkey_sha256: init_pk,
+    };
+    let peer_ser =
+        generate_unique_serial(admin_store.revocations(), admin_store.issuances()).unwrap();
+    let not_after = now + 90 * 86_400;
+    let peer_node = node(peer_name);
+    let peer_leaf_der = issue_leaf_cert(LeafIssueParams {
+        ca_cert_der: &ca_der,
+        ca_key: &ca_key,
+        node_name: &peer_node,
+        leaf_ed25519_pub: &peer_ed.public_bytes(),
+        ext: &ext,
+        serial: peer_ser,
+        not_before_unix: now - 60,
+        not_after_unix: not_after,
+    })
+    .unwrap();
+    let peer_iss = IssuanceEventV2::sign(
+        &ca_key,
+        cluster_id,
+        peer_node.clone(),
+        init_pk,
+        init_pk,
+        peer_ser,
+        0,
+        IssuanceKind::Enroll,
+        not_after,
+        admin_id.local_node.clone(),
+        1,
+        now,
+    )
+    .unwrap();
+    admin_store.insert_issuance(peer_iss.clone()).unwrap();
+    let cert_epoch = admin_store.latest_cert_epoch().cloned().unwrap();
+    let issuer_epoch = admin_store
+        .issuer_epochs()
+        .current_active()
+        .unwrap()
+        .unwrap()
+        .clone();
+    let all_iss = {
+        let mut out = Vec::new();
+        let mut cur = None;
+        while let Ok((page, more)) = admin_store.issuances().page_after(cur, 64) {
+            for ev in page {
+                cur = ev.entry_digest().ok();
+                out.push(ev);
+            }
+            if !more {
+                break;
+            }
+        }
+        out
+    };
+    drop(admin_store);
+
+    let pdir = V2ProfileDir::new(peer_dir);
+    fs::create_dir_all(pdir.root()).unwrap();
+    fs::create_dir_all(pdir.artifacts_dir()).unwrap();
+    fs::write(pdir.ca_cert_path(), encode_pem("CERTIFICATE", &ca_der)).unwrap();
+    fs::write(
+        pdir.node_cert_path(),
+        encode_pem("CERTIFICATE", &peer_leaf_der),
+    )
+    .unwrap();
+    fs::write(
+        pdir.node_key_path(),
+        encode_pem("PRIVATE KEY", &peer_ed.to_pkcs8_der()),
+    )
+    .unwrap();
+    save_x25519_keys(&pdir.x25519_path(), &peer_x, None).unwrap();
+
+    let mut peer_store = V2Store::open(
+        pdir.db_path(),
+        pdir.floor_path(),
+        cluster_id,
+        peer_node.clone(),
+        admin_id.ca_pub,
+        trust_state,
+    )
+    .unwrap();
+    if trust_state == DaemonTrustState::Healthy {
+        for ev in all_iss {
+            peer_store.insert_issuance(ev).unwrap();
+        }
+        peer_store.insert_cert_epoch(cert_epoch).unwrap();
+        peer_store
+            .insert_issuer_epoch(issuer_epoch.clone())
+            .unwrap();
+        peer_store.mark_initialized().unwrap();
+    } else {
+        peer_store.insert_issuance(peer_iss).unwrap();
+    }
+    drop(peer_store);
+
+    let cfg = V2NodeConfig {
+        version: un_agent_link::v2::V2_CONFIG_VERSION,
+        profile: "default".to_owned(),
+        cluster_id_hex: cluster_id.to_hex(),
+        node_name: peer_name.to_owned(),
+        description: format!("{peer_name} node"),
+        tags: vec!["lab".to_owned()],
+        fixed_mailboxes: vec!["codex".to_owned(), "claude".to_owned()],
+        listen,
+        connect,
+        multicast: false,
+        multicast_address: None,
+        mcp_http_enabled: true,
+        mcp_http_bind: "127.0.0.1".to_owned(),
+        mcp_http_port: mcp_port,
+        mcp_http_sse_enabled: true,
+        allowed_export_dir: None,
+        is_admin: false,
+    };
+    cfg.save(&pdir.config_path()).unwrap();
+}
+
+struct HttpResp {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl HttpResp {
+    fn header(&self, name: &str) -> Option<&str> {
+        let lower = name.to_ascii_lowercase();
+        self.headers
+            .iter()
+            .find(|(k, _)| k.to_ascii_lowercase() == lower)
+            .map(|(_, v)| v.as_str())
+    }
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap_or_else(|e| panic!("bad json {}: {e}", self.body))
+    }
+}
+
+async fn send_post(
+    port: u16,
+    path: &str,
+    token: &str,
+    sid: Option<&str>,
+    body: &Value,
+) -> HttpResp {
+    let body_str = serde_json::to_string(body).unwrap();
+    let sid_hdr = sid
+        .map(|s| format!("Mcp-Session-Id: {s}\r\n"))
+        .unwrap_or_default();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n{sid_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",
+        body_str.len()
+    );
+    let mut sock = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    sock.write_all(req.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    sock.read_to_end(&mut buf).await.unwrap();
+    let text = String::from_utf8_lossy(&buf);
+    let (head, rest) = text.split_once("\r\n\r\n").expect("http separator");
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let headers = lines
+        .filter_map(|l| {
+            l.split_once(':')
+                .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+        })
+        .collect();
+    HttpResp {
+        status,
+        headers,
+        body: rest.to_owned(),
+    }
+}
+
+async fn init_mcp_session(port: u16, path: &str, token: &str) -> String {
+    let resp = send_post(
+        port,
+        path,
+        token,
+        None,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25" }
+        }),
+    )
+    .await;
+    assert_eq!(resp.status, 200, "init failed: {}", resp.body);
+    let sid = resp.header("mcp-session-id").unwrap().to_owned();
+    let _ = send_post(
+        port,
+        path,
+        token,
+        Some(&sid),
+        &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+    )
+    .await;
+    sid
+}
+
+async fn call_tool(
+    port: u16,
+    path: &str,
+    token: &str,
+    sid: &str,
+    name: &str,
+    args: Value,
+) -> Value {
+    let resp = send_post(
+        port,
+        path,
+        token,
+        Some(sid),
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        }),
+    )
+    .await;
+    assert_eq!(resp.status, 200, "tool {name} failed: {}", resp.body);
+    resp.json()["result"].clone()
+}
+
+#[tokio::test]
+async fn two_node_v2_daemon_mcp_http_end_to_end_ask_reply_artifact_and_sse() {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let beta_dir = dir.path().join("beta");
+    let now = now_unix();
+
+    let alpha_port = free_port();
+    let beta_port = free_port();
+    let mut alpha_opts = V2InitOptions::with_node(node("alpha"));
+    alpha_opts.multicast = false;
+    alpha_opts.mcp_http_port = alpha_port;
+    let init_a = init_v2_cluster(&alpha_dir, alpha_opts, now).unwrap();
+    let cluster_id = un_agent_link_protocol::identity::ClusterId(
+        <[u8; 16]>::try_from(
+            (0..32)
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&init_a.cluster_id_hex[i..i + 2], 16).unwrap())
+                .collect::<Vec<u8>>(),
+        )
+        .unwrap(),
+    );
+    enroll_peer_under_admin_ca(
+        &alpha_dir,
+        &beta_dir,
+        "beta",
+        DaemonTrustState::Healthy,
+        beta_port,
+        vec![],
+        vec![],
+        now,
+    );
+
+    let (_, tok_a) = TokenStore::open(V2ProfileDir::new(&alpha_dir).tokens_path())
+        .unwrap()
+        .issue_token("default", "claude", alpha_port, now)
+        .unwrap();
+    let (_, tok_b) = TokenStore::open(V2ProfileDir::new(&beta_dir).tokens_path())
+        .unwrap()
+        .issue_token("default", "claude", beta_port, now)
+        .unwrap();
+
+    let bus = InMemoryBus::new(cluster_id);
+    let alpha_net = Arc::new(
+        bus.register_node(
+            node("alpha"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let beta_net = Arc::new(
+        bus.register_node(
+            node("beta"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+
+    let d_opts = V2DaemonOptions {
+        info_publish_interval: Duration::from_secs(60),
+        sync_interval: Duration::from_secs(60),
+        maintenance_interval: Duration::from_secs(60),
+        outbox_cfg: OutboxWorkerConfig {
+            poll_interval: Duration::from_millis(30),
+            rpc_timeout: Duration::from_secs(2),
+            ..OutboxWorkerConfig::default()
+        },
+        clock: Arc::new(now_unix),
+    };
+    let alpha_d = start_v2_daemon_with_in_memory(&alpha_dir, alpha_net, d_opts.clone())
+        .await
+        .unwrap();
+    let beta_d = start_v2_daemon_with_in_memory(&beta_dir, beta_net, d_opts)
+        .await
+        .unwrap();
+
+    let sid_a = init_mcp_session(alpha_port, "/mcp/claude", tok_a.as_str()).await;
+    let sid_b = init_mcp_session(beta_port, "/mcp/claude", tok_b.as_str()).await;
+
+    // Attach live SSE stream on beta before sending ask.
+    let mut sse = TcpStream::connect(("127.0.0.1", beta_port)).await.unwrap();
+    sse.write_all(
+        format!(
+            "GET /mcp/claude HTTP/1.1\r\nHost: 127.0.0.1:{beta_port}\r\nAuthorization: Bearer {}\r\nMcp-Session-Id: {sid_b}\r\n\r\n",
+            tok_b.as_str()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut sse_head = [0u8; 256];
+    let n = sse.read(&mut sse_head).await.unwrap();
+    assert!(String::from_utf8_lossy(&sse_head[..n]).starts_with("HTTP/1.1 200 OK"));
+
+    let ann_a = call_tool(
+        alpha_port,
+        "/mcp/claude",
+        tok_a.as_str(),
+        &sid_a,
+        "announce",
+        json!({ "banner": "alpha-lead" }),
+    )
+    .await;
+    let ann_b = call_tool(
+        beta_port,
+        "/mcp/claude",
+        tok_b.as_str(),
+        &sid_b,
+        "announce",
+        json!({ "banner": "beta-worker" }),
+    )
+    .await;
+    let beta_mb = ann_b["structuredContent"]["mailbox_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(ann_a["isError"], false);
+
+    // Publish Info snapshots and discover peers -> alpha sees beta's live announced session.
+    alpha_d.publish_info_and_discover_once().await;
+    beta_d.publish_info_and_discover_once().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    alpha_d.publish_info_and_discover_once().await;
+    {
+        let rt = alpha_d.runtime();
+        let peers = rt.peers.read().unwrap();
+        let snap = peers
+            .get(&node("beta"))
+            .and_then(|p| p.snapshot.as_ref())
+            .expect("alpha should discover beta snapshot");
+        assert!(
+            snap.active_sessions
+                .iter()
+                .any(|s| s.banner == "beta-worker")
+        );
+    }
+
+    // Alpha sends MCP ask -> beta receives SSE notification + sees ask in inbox.
+    let ask_res = call_tool(
+        alpha_port,
+        "/mcp/claude",
+        tok_a.as_str(),
+        &sid_a,
+        "ask",
+        json!({
+            "target_node": "beta",
+            "to_mailbox": beta_mb,
+            "body": "hello via full v2 daemon"
+        }),
+    )
+    .await;
+    assert_eq!(ask_res["isError"], false, "{ask_res}");
+    let req_id = ask_res["structuredContent"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut sse_event = [0u8; 1024];
+    let got_sse = tokio::time::timeout(Duration::from_secs(3), sse.read(&mut sse_event)).await;
+    assert!(
+        matches!(got_sse, Ok(Ok(len)) if len > 0),
+        "expected SSE event on beta"
+    );
+
+    let inbox_res = call_tool(
+        beta_port,
+        "/mcp/claude",
+        tok_b.as_str(),
+        &sid_b,
+        "inbox",
+        json!({}),
+    )
+    .await;
+    let items = inbox_res["structuredContent"]["inbox"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["body"], "hello via full v2 daemon");
+
+    // Beta replies via MCP -> alpha observes exact answer via MCP result.
+    let reply_res = call_tool(
+        beta_port,
+        "/mcp/claude",
+        tok_b.as_str(),
+        &sid_b,
+        "reply",
+        json!({
+            "asker_node": "alpha",
+            "request_id": req_id,
+            "body": "reply from full v2 daemon"
+        }),
+    )
+    .await;
+    assert_eq!(reply_res["isError"], false, "{reply_res}");
+
+    let mut answered = false;
+    for _ in 0..40 {
+        let res = call_tool(
+            alpha_port,
+            "/mcp/claude",
+            tok_a.as_str(),
+            &sid_a,
+            "result",
+            json!({ "asker_node": "alpha", "request_id": req_id }),
+        )
+        .await;
+        if res["structuredContent"]["answer"] == "reply from full v2 daemon" {
+            answered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(answered, "alpha should receive beta's reply via MCP result");
+
+    // Alpha sends artifact via MCP -> beta lists and fetches exact bytes via MCP.
+    let sample_data = "v2-daemon-artifact-content";
+    let b64 = un_agent_link::v2::encode_pem("TMP", sample_data.as_bytes())
+        .lines()
+        .filter(|l| !l.starts_with("-----"))
+        .collect::<String>();
+    let send_art = call_tool(
+        alpha_port,
+        "/mcp/claude",
+        tok_a.as_str(),
+        &sid_a,
+        "artifact_send",
+        json!({
+            "request_id": req_id,
+            "safe_filename": "note.txt",
+            "content_base64": b64,
+        }),
+    )
+    .await;
+    assert_eq!(send_art["isError"], false, "{send_art}");
+
+    let mut got_art = false;
+    for _ in 0..40 {
+        let list = call_tool(
+            beta_port,
+            "/mcp/claude",
+            tok_b.as_str(),
+            &sid_b,
+            "artifact_list",
+            json!({ "asker_node": "alpha", "request_id": req_id }),
+        )
+        .await;
+        if list["structuredContent"]["artifacts"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+        {
+            let fetched = call_tool(
+                beta_port,
+                "/mcp/claude",
+                tok_b.as_str(),
+                &sid_b,
+                "artifact_get",
+                json!({
+                    "asker_node": "alpha",
+                    "request_id": req_id,
+                    "safe_filename": "note.txt",
+                    "offset": 0,
+                    "length": 1024
+                }),
+            )
+            .await;
+            assert_eq!(fetched["isError"], false, "{fetched}");
+            let got_b64 = fetched["structuredContent"]["content_base64"]
+                .as_str()
+                .unwrap();
+            let got_pem = format!("-----BEGIN TMP-----\n{got_b64}\n-----END TMP-----\n");
+            let decoded = decode_pem(got_pem.as_bytes(), "TMP").unwrap();
+            assert_eq!(decoded, sample_data.as_bytes());
+            got_art = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(got_art, "beta should receive artifact via MCP");
+
+    drop(sse);
+    alpha_d.shutdown().await;
+    beta_d.shutdown().await;
+}
+
+#[tokio::test]
+async fn v2_daemon_persists_previous_x25519_across_restart_and_auto_syncs_bootstrap() {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let gamma_dir = dir.path().join("gamma");
+    let now = now_unix();
+
+    let mut a_opts = V2InitOptions::with_node(node("alpha"));
+    a_opts.mcp_http_enabled = false;
+    a_opts.multicast = false;
+    let init_a = init_v2_cluster(&alpha_dir, a_opts, now).unwrap();
+    let cluster_id = un_agent_link_protocol::identity::ClusterId(
+        <[u8; 16]>::try_from(
+            (0..32)
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&init_a.cluster_id_hex[i..i + 2], 16).unwrap())
+                .collect::<Vec<u8>>(),
+        )
+        .unwrap(),
+    );
+
+    // 1. Rotate alpha's X25519 key saving previous key, reload from disk, decrypt old-key envelope.
+    let (_cfg, old_id, _s) = load_v2_identity_and_store(&alpha_dir, now).unwrap();
+    let old_x_pub = old_id.active_x25519.public_bytes();
+    let old_leaf_der = old_id.leaf_cert_der.clone();
+    let old_x_secret = X25519Secret::from_bytes(*old_id.active_x25519.to_bytes());
+    let new_x_secret = X25519Secret::generate().unwrap();
+    let grace_until = now + HPKE_KEY_GRACE_SECS;
+    save_x25519_keys(
+        &V2ProfileDir::new(&alpha_dir).x25519_path(),
+        &new_x_secret,
+        Some(&(old_x_secret, grace_until)),
+    )
+    .unwrap();
+
+    let (_cfg2, reloaded_id, reloaded_store) =
+        load_v2_identity_and_store(&alpha_dir, now + 10).unwrap();
+    assert!(reloaded_id.previous_x25519.is_some());
+    let recip = un_agent_link_protocol::cert::VerifiedRecipient::select(
+        &reloaded_id.ca_cert_der,
+        &old_leaf_der,
+        &node("alpha"),
+        reloaded_store.revocations(),
+        reloaded_store.issuances(),
+        now + 10,
+    )
+    .unwrap();
+    assert_eq!(recip.enc_x25519_pub(), &old_x_pub);
+    let sealed = seal_envelope(SealEnvelopeParams {
+        cluster_id,
+        sender_node: &node("alpha"),
+        sender_cert_der: &reloaded_id.leaf_cert_der,
+        sender_key: &reloaded_id.ed25519_key,
+        target: EnvelopeTarget::Encrypted(&recip),
+        allow_artifact_compression: false,
+        issued_at: now + 10,
+        ttl_secs: 60,
+        nonce: None,
+        payload: &PayloadV2::Deliver(DeliverV2 {
+            kind: DeliverKind::Ask,
+            transfer_id: [0x55; 16],
+            request_id: un_agent_link_protocol::identity::RequestId::parse(
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            )
+            .unwrap(),
+            from_mailbox_id: mb("codex"),
+            to_mailbox_id: mb("claude"),
+            body_utf8: "encrypted to previous x25519".to_owned(),
+            consultation_expires_at: now + 120,
+            from_banner: None,
+        }),
+    })
+    .unwrap();
+    let v_ctx = VerifyEnvelopeContext {
+        expected_purpose: Purpose::Deliver,
+        expected_cluster: cluster_id,
+        local_node: &node("alpha"),
+        ca_cert_der: &reloaded_id.ca_cert_der,
+        revocations: reloaded_store.revocations(),
+        issuances: reloaded_store.issuances(),
+        trust_state: DaemonTrustState::Healthy,
+        now_unix: now + 10,
+    };
+    let verified = verify_envelope(&sealed.encoded, &v_ctx).unwrap();
+    let mut rc = un_agent_link_protocol::envelope::ReplayCache::new(64);
+    let permit = match rc.begin_verified(&verified, now + 10).unwrap() {
+        un_agent_link_protocol::envelope::ReplayDecision::Proceed(p) => p,
+        _ => panic!("expected proceed"),
+    };
+    let hpke_keys = reloaded_id.hpke_keys();
+    let opened = open_verified(verified, &permit, Some(&hpke_keys), now + 10).unwrap();
+    assert!(matches!(opened.payload, PayloadV2::Deliver(_)));
+    drop(reloaded_store);
+
+    // 2. Add a revocation on alpha, enroll gamma in BootstrapSyncRequired, auto-sync to Healthy!
+    {
+        let (_c, id, mut st) = load_v2_identity_and_store(&alpha_dir, now).unwrap();
+        let rev = RevocationEntryV2::sign(
+            id.ca_key.as_ref().unwrap(),
+            cluster_id,
+            RevocationScope::Node,
+            node("decomm"),
+            None,
+            None,
+            node("alpha"),
+            now,
+            "retired node".to_owned(),
+            0,
+        )
+        .unwrap();
+        st.insert_revocation(rev, now).unwrap();
+    }
+    enroll_peer_under_admin_ca(
+        &alpha_dir,
+        &gamma_dir,
+        "gamma",
+        DaemonTrustState::BootstrapSyncRequired,
+        free_port(),
+        vec![],
+        vec![],
+        now,
+    );
+    let bus = InMemoryBus::new(cluster_id);
+    let a_net = Arc::new(
+        bus.register_node(
+            node("alpha"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let g_net = Arc::new(
+        bus.register_node(
+            node("gamma"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let clk = Arc::new(AtomicU64::new(now + 20));
+    let c1 = clk.clone();
+    let c2 = clk.clone();
+    let a_d = start_v2_daemon_with_in_memory(
+        &alpha_dir,
+        a_net,
+        V2DaemonOptions {
+            info_publish_interval: Duration::from_secs(60),
+            sync_interval: Duration::from_secs(60),
+            maintenance_interval: Duration::from_secs(60),
+            outbox_cfg: OutboxWorkerConfig::default(),
+            clock: Arc::new(move || c1.load(Ordering::Relaxed)),
+        },
+    )
+    .await
+    .unwrap();
+    let g_d = start_v2_daemon_with_in_memory(
+        &gamma_dir,
+        g_net,
+        V2DaemonOptions {
+            info_publish_interval: Duration::from_secs(60),
+            sync_interval: Duration::from_secs(60),
+            maintenance_interval: Duration::from_secs(60),
+            outbox_cfg: OutboxWorkerConfig::default(),
+            clock: Arc::new(move || c2.load(Ordering::Relaxed)),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        g_d.runtime().store.lock().unwrap().trust_state(),
+        DaemonTrustState::BootstrapSyncRequired
+    );
+    g_d.sync_peers_once().await;
+    assert_eq!(
+        g_d.runtime().store.lock().unwrap().trust_state(),
+        DaemonTrustState::Healthy
+    );
+    assert_eq!(g_d.runtime().store.lock().unwrap().revocations().len(), 1);
+
+    a_d.shutdown().await;
+    g_d.shutdown().await;
+}
+
+#[cfg(feature = "zenoh")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_zenoh_mtls_two_node_v2_daemon_loopback_e2e() {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let beta_dir = dir.path().join("beta");
+    let now = now_unix();
+
+    let alpha_tls_port = free_port();
+    let alpha_mcp_port = free_port();
+    let beta_mcp_port = free_port();
+    let alpha_ep = format!("tls/127.0.0.1:{alpha_tls_port}");
+
+    let mut a_opts = V2InitOptions::with_node(node("alpha"));
+    a_opts.listen = vec![alpha_ep.clone()];
+    a_opts.multicast = false;
+    a_opts.mcp_http_port = alpha_mcp_port;
+    init_v2_cluster(&alpha_dir, a_opts, now).unwrap();
+
+    let beta_tls_port = free_port();
+    let beta_ep = format!("tls/127.0.0.1:{beta_tls_port}");
+    enroll_peer_under_admin_ca(
+        &alpha_dir,
+        &beta_dir,
+        "beta",
+        DaemonTrustState::Healthy,
+        beta_mcp_port,
+        vec![beta_ep],
+        vec![alpha_ep],
+        now,
+    );
+
+    let (_, tok_a) = TokenStore::open(V2ProfileDir::new(&alpha_dir).tokens_path())
+        .unwrap()
+        .issue_token("default", "claude", alpha_mcp_port, now)
+        .unwrap();
+    let (_, tok_b) = TokenStore::open(V2ProfileDir::new(&beta_dir).tokens_path())
+        .unwrap()
+        .issue_token("default", "claude", beta_mcp_port, now)
+        .unwrap();
+
+    let d_opts = V2DaemonOptions {
+        info_publish_interval: Duration::from_secs(60),
+        sync_interval: Duration::from_secs(60),
+        maintenance_interval: Duration::from_secs(60),
+        outbox_cfg: OutboxWorkerConfig {
+            poll_interval: Duration::from_millis(50),
+            rpc_timeout: Duration::from_secs(3),
+            ..OutboxWorkerConfig::default()
+        },
+        clock: Arc::new(now_unix),
+    };
+    let alpha_d = un_agent_link::v2::start_v2_daemon(&alpha_dir, d_opts.clone())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let beta_d = un_agent_link::v2::start_v2_daemon(&beta_dir, d_opts)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    assert!(alpha_d.doctor_report().transport.is_some());
+    assert!(beta_d.doctor_report().transport.is_some());
+
+    let sid_a = init_mcp_session(alpha_mcp_port, "/mcp/claude", tok_a.as_str()).await;
+    let sid_b = init_mcp_session(beta_mcp_port, "/mcp/claude", tok_b.as_str()).await;
+    let ann_b = call_tool(
+        beta_mcp_port,
+        "/mcp/claude",
+        tok_b.as_str(),
+        &sid_b,
+        "announce",
+        json!({ "banner": "zenoh-beta" }),
+    )
+    .await;
+    let beta_mb = ann_b["structuredContent"]["mailbox_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Beta initiates ask over real Zenoh mTLS loopback (beta connects to alpha's listener).
+    let ann_a = call_tool(
+        alpha_mcp_port,
+        "/mcp/claude",
+        tok_a.as_str(),
+        &sid_a,
+        "announce",
+        json!({ "banner": "zenoh-alpha" }),
+    )
+    .await;
+    let alpha_mb = ann_a["structuredContent"]["mailbox_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _ = beta_mb;
+
+    alpha_d.publish_info_and_discover_once().await;
+    beta_d.publish_info_and_discover_once().await;
+    let ask_res = call_tool(
+        beta_mcp_port,
+        "/mcp/claude",
+        tok_b.as_str(),
+        &sid_b,
+        "ask",
+        json!({
+            "target_node": "alpha",
+            "to_mailbox": alpha_mb,
+            "body": "hello over real zenoh mtls"
+        }),
+    )
+    .await;
+    let req_id = ask_res["structuredContent"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut got_ask = false;
+    for _ in 0..50 {
+        let inbox = call_tool(
+            alpha_mcp_port,
+            "/mcp/claude",
+            tok_a.as_str(),
+            &sid_a,
+            "inbox",
+            json!({}),
+        )
+        .await;
+        if inbox["structuredContent"]["inbox"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+        {
+            got_ask = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(got_ask, "alpha should receive ask over real Zenoh mTLS");
+
+    call_tool(
+        alpha_mcp_port,
+        "/mcp/claude",
+        tok_a.as_str(),
+        &sid_a,
+        "reply",
+        json!({
+            "asker_node": "beta",
+            "request_id": req_id,
+            "body": "ack over real zenoh mtls"
+        }),
+    )
+    .await;
+
+    let mut got_reply = false;
+    for _ in 0..50 {
+        let res = call_tool(
+            beta_mcp_port,
+            "/mcp/claude",
+            tok_b.as_str(),
+            &sid_b,
+            "result",
+            json!({ "asker_node": "alpha", "request_id": req_id }),
+        )
+        .await;
+        if res["structuredContent"]["answer"] == "ack over real zenoh mtls" {
+            got_reply = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(got_reply, "beta should receive reply over real Zenoh mTLS");
+
+    beta_d.shutdown().await;
+    alpha_d.shutdown().await;
+}
+
+#[test]
+fn v2_cli_subprocess_init_doctor_token_mcp_dialect_revoke_and_ca_backup() {
+    let bin = env!("CARGO_BIN_EXE_un-agent-link");
+    let dir = tempfile::tempdir().unwrap();
+    let prof = dir.path().join("admin");
+    let restored = dir.path().join("restored");
+    let mcp_cfg = dir.path().join("claude-settings.json");
+    let backup = dir.path().join("ca-backup.ual2");
+
+    let run = |args: &[&str], env_pair: Option<(&str, &str)>| -> (bool, Value) {
+        let mut cmd = Command::new(bin);
+        cmd.args(args);
+        if let Some((k, v)) = env_pair {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let val: Value = serde_json::from_str(stdout.trim())
+            .unwrap_or_else(|e| panic!("non-json stdout for {args:?}: {stdout} ({e})"));
+        (out.status.success(), val)
+    };
+
+    // 1. v2 init
+    let (ok, init_v) = run(
+        &[
+            "v2",
+            "init",
+            "--dir",
+            prof.to_str().unwrap(),
+            "--name",
+            "admin-node",
+            "--mcp-port",
+            "47891",
+            "--json",
+        ],
+        None,
+    );
+    assert!(ok, "{init_v}");
+    assert_eq!(init_v["schema_version"], CLI_CONTRACT_VERSION);
+    assert_eq!(init_v["ok"], true);
+    assert_eq!(init_v["data"]["node_name"], "admin-node");
+
+    // 2. v2 doctor
+    let (ok, doc_v) = run(
+        &["v2", "doctor", "--dir", prof.to_str().unwrap(), "--json"],
+        None,
+    );
+    assert!(ok, "{doc_v}");
+    assert_eq!(doc_v["data"]["trust_state"], "healthy");
+    assert_eq!(doc_v["data"]["can_issue"], true);
+
+    // 3. v2 token issue + list (list must never leak raw token)
+    let (ok, tok_v) = run(
+        &[
+            "v2",
+            "token",
+            "issue",
+            "--dir",
+            prof.to_str().unwrap(),
+            "--agent",
+            "claude-code",
+            "--json",
+        ],
+        None,
+    );
+    assert!(ok, "{tok_v}");
+    let raw_tok = tok_v["data"]["token"].as_str().unwrap().to_owned();
+    let (ok, list_v) = run(
+        &[
+            "v2",
+            "token",
+            "list",
+            "--dir",
+            prof.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert!(ok, "{list_v}");
+    assert!(!list_v.to_string().contains(&raw_tok));
+
+    // 4. v2 mcp claude-code diff | apply | remove
+    let (ok, diff_v) = run(
+        &[
+            "v2",
+            "mcp",
+            "claude-code",
+            "diff",
+            mcp_cfg.to_str().unwrap(),
+            "--dir",
+            prof.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert!(ok, "{diff_v}");
+    assert_eq!(diff_v["data"]["change"], "added");
+    let (ok, apply_v) = run(
+        &[
+            "v2",
+            "mcp",
+            "claude-code",
+            "apply",
+            mcp_cfg.to_str().unwrap(),
+            "--dir",
+            prof.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert!(ok, "{apply_v}");
+    assert!(mcp_cfg.exists());
+    let (ok, rm_v) = run(
+        &[
+            "v2",
+            "mcp",
+            "claude-code",
+            "remove",
+            mcp_cfg.to_str().unwrap(),
+            "--dir",
+            prof.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert!(ok, "{rm_v}");
+    assert_eq!(rm_v["data"]["change"], "removed");
+
+    // 5. v2 revoke
+    let (ok, rev_v) = run(
+        &[
+            "v2",
+            "revoke",
+            "retired-peer",
+            "--dir",
+            prof.to_str().unwrap(),
+            "--reason",
+            "decommissioned",
+            "--json",
+        ],
+        None,
+    );
+    assert!(ok, "{rev_v}");
+    assert_eq!(rev_v["data"]["revocation_count"], 1);
+
+    // 6. v2 ca export (reject short passphrase, succeed on 16-char, reject overwrite)
+    let (ok, short_v) = run(
+        &[
+            "v2",
+            "ca",
+            "export",
+            backup.to_str().unwrap(),
+            "--dir",
+            prof.to_str().unwrap(),
+            "--passphrase-env",
+            "TEST_UAL_PASS",
+            "--json",
+        ],
+        Some(("TEST_UAL_PASS", "short")),
+    );
+    assert!(!ok);
+    assert_eq!(short_v["ok"], false);
+
+    let (ok, exp_v) = run(
+        &[
+            "v2",
+            "ca",
+            "export",
+            backup.to_str().unwrap(),
+            "--dir",
+            prof.to_str().unwrap(),
+            "--passphrase-env",
+            "TEST_UAL_PASS",
+            "--json",
+        ],
+        Some(("TEST_UAL_PASS", "correct-horse-battery-staple")),
+    );
+    assert!(ok, "{exp_v}");
+    assert_eq!(exp_v["data"]["revocations"], 1);
+
+    let (ok, ovw_v) = run(
+        &[
+            "v2",
+            "ca",
+            "export",
+            backup.to_str().unwrap(),
+            "--dir",
+            prof.to_str().unwrap(),
+            "--passphrase-env",
+            "TEST_UAL_PASS",
+            "--json",
+        ],
+        Some(("TEST_UAL_PASS", "correct-horse-battery-staple")),
+    );
+    assert!(!ok);
+    assert_eq!(ovw_v["ok"], false);
+
+    // 7. v2 ca import enters restored_hold standby with can_issue: false
+    let (ok, imp_v) = run(
+        &[
+            "v2",
+            "ca",
+            "import",
+            backup.to_str().unwrap(),
+            "--dir",
+            restored.to_str().unwrap(),
+            "--name",
+            "admin-restored",
+            "--passphrase-env",
+            "TEST_UAL_PASS",
+            "--json",
+        ],
+        Some(("TEST_UAL_PASS", "correct-horse-battery-staple")),
+    );
+    assert!(ok, "{imp_v}");
+    assert_eq!(imp_v["data"]["trust_state"], "restored_hold");
+    assert_eq!(imp_v["data"]["can_issue"], false);
+}

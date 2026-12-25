@@ -1,0 +1,829 @@
+//! Isolated `un-agent-link v2 ...` CLI command surface returning versioned
+//! `WorkerJsonResponse` payloads (`CLI_CONTRACT_VERSION = 2`) when `--json` is requested.
+
+#![forbid(unsafe_code)]
+
+use crate::v2::cli_contract::{WorkerJsonResponse, build_doctor_v2_report};
+use crate::v2::daemon::{
+    DEFAULT_CA_BACKUP_ITERATIONS, V2InitOptions, V2NodeConfig, V2ProfileDir, decode_pem,
+    default_v2_dir, export_v2_ca_backup, import_v2_ca_backup, init_v2_cluster,
+    load_v2_identity_and_store, revoke_v2_target, save_enrolled_v2_node,
+};
+use crate::v2::mcp_dialects::{
+    ClientDialect, EditOp, EditOptions, TransportSpec, edit_client_config,
+};
+use crate::v2::mcp_http::system_now_unix;
+use crate::v2::onboarding::{
+    InviteIssuerParams, InviteJoinerParams, run_invite_issuer_tcp,
+    run_invite_joiner_tcp_with_artifacts,
+};
+use crate::v2::tokens::TokenStore;
+use serde_json::{Value, json};
+use std::env;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::net::{TcpListener, TcpStream};
+use un_agent_link_protocol::crypto::{Ed25519Keypair, X25519Secret, random_bytes};
+use un_agent_link_protocol::identity::{NodeName, to_lower_hex};
+use un_agent_link_protocol::onboarding::{InviteAttemptLimiter, InviteMode, normalize_invite_code};
+use un_agent_link_protocol::state::RevocationScope;
+use zeroize::Zeroizing;
+
+fn print_ok(cmd: &str, data: Value, as_json: bool) {
+    if as_json {
+        let resp = WorkerJsonResponse::ok(cmd, data);
+        println!(
+            "{}",
+            serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_owned())
+        );
+    } else {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&data).unwrap_or_else(|_| data.to_string())
+        );
+    }
+}
+
+fn format_err(cmd: &str, code: &str, msg: String, as_json: bool) -> String {
+    if as_json {
+        let resp: WorkerJsonResponse<Value> = WorkerJsonResponse::err(cmd, code, msg);
+        serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_owned())
+    } else {
+        msg
+    }
+}
+
+fn resolve_dir(dir: Option<PathBuf>) -> Result<PathBuf, String> {
+    match dir {
+        Some(d) => Ok(d),
+        None => default_v2_dir().map_err(|e| e.to_string()),
+    }
+}
+
+fn parse_node_name(raw: Option<String>) -> Result<NodeName, String> {
+    let s = raw.unwrap_or_else(|| "node".to_owned());
+    NodeName::parse(&s).map_err(|e| format!("invalid node name '{s}': {e}"))
+}
+
+fn parse_dialect(raw: &str) -> Result<ClientDialect, String> {
+    match raw {
+        "claude-code" | "claude_code" => Ok(ClientDialect::ClaudeCode),
+        "codex" => Ok(ClientDialect::Codex),
+        "antigravity" => Ok(ClientDialect::Antigravity),
+        "cursor" => Ok(ClientDialect::Cursor),
+        "claude-desktop" | "claude_desktop" => Ok(ClientDialect::ClaudeDesktop),
+        other => Err(format!(
+            "unknown MCP dialect '{other}'; expected claude-code|codex|antigravity|cursor|claude-desktop"
+        )),
+    }
+}
+
+fn parse_scope(raw: Option<&str>) -> Result<RevocationScope, String> {
+    match raw.unwrap_or("node") {
+        "node" => Ok(RevocationScope::Node),
+        "pubkey" => Ok(RevocationScope::Pubkey),
+        "cert" | "certificate" => Ok(RevocationScope::Certificate),
+        other => Err(format!(
+            "unknown revocation scope '{other}'; expected node|pubkey|cert"
+        )),
+    }
+}
+
+fn read_passphrase(
+    passphrase_env: Option<&str>,
+    prompt: &str,
+) -> Result<Zeroizing<String>, String> {
+    if let Some(var) = passphrase_env {
+        env::var(var)
+            .map(Zeroizing::new)
+            .map_err(|_| format!("environment variable not set: {var}"))
+    } else {
+        rpassword::prompt_password(prompt)
+            .map(Zeroizing::new)
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn parse_hex32(hex: &str) -> Result<[u8; 32], String> {
+    if hex.len() != 64 {
+        return Err("expected 64 hex characters for --ca-pin".to_owned());
+    }
+    let bytes = hex.as_bytes();
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = match bytes[i * 2] {
+            b'0'..=b'9' => bytes[i * 2] - b'0',
+            b'a'..=b'f' => bytes[i * 2] - b'a' + 10,
+            b'A'..=b'F' => bytes[i * 2] - b'A' + 10,
+            _ => return Err("invalid hex digit in --ca-pin".to_owned()),
+        };
+        let lo = match bytes[i * 2 + 1] {
+            b'0'..=b'9' => bytes[i * 2 + 1] - b'0',
+            b'a'..=b'f' => bytes[i * 2 + 1] - b'a' + 10,
+            b'A'..=b'F' => bytes[i * 2 + 1] - b'A' + 10,
+            _ => return Err("invalid hex digit in --ca-pin".to_owned()),
+        };
+        *slot = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+#[derive(Default)]
+struct CliFlags {
+    dir: Option<PathBuf>,
+    name: Option<String>,
+    description: Option<String>,
+    tags: Vec<String>,
+    listen: Vec<String>,
+    connect: Vec<String>,
+    no_multicast: bool,
+    mcp_port: Option<u16>,
+    bind: Option<SocketAddr>,
+    host: Option<SocketAddr>,
+    minutes: u64,
+    uses: u32,
+    ca_pin: Option<String>,
+    profile: String,
+    agent: Option<String>,
+    port: Option<u16>,
+    token_id: Option<String>,
+    grace_secs: u64,
+    url: Option<String>,
+    bearer_env: Option<String>,
+    allow_git_tracked: bool,
+    scope: Option<String>,
+    reason: Option<String>,
+    passphrase_env: Option<String>,
+    iterations: u32,
+    as_json: bool,
+    positional: Vec<String>,
+}
+
+fn parse_flags(args: &[&str]) -> Result<CliFlags, String> {
+    let mut f = CliFlags {
+        minutes: 10,
+        uses: 1,
+        profile: "default".to_owned(),
+        grace_secs: 300,
+        iterations: DEFAULT_CA_BACKUP_ITERATIONS,
+        ..CliFlags::default()
+    };
+    let mut rest = args;
+    while let Some((&arg, tail)) = rest.split_first() {
+        match arg {
+            "--dir" => {
+                let (&v, t) = tail.split_first().ok_or("missing value for --dir")?;
+                f.dir = Some(PathBuf::from(v));
+                rest = t;
+            }
+            "--name" => {
+                let (&v, t) = tail.split_first().ok_or("missing value for --name")?;
+                f.name = Some(v.to_owned());
+                rest = t;
+            }
+            "--description" => {
+                let (&v, t) = tail
+                    .split_first()
+                    .ok_or("missing value for --description")?;
+                f.description = Some(v.to_owned());
+                rest = t;
+            }
+            "--tag" => {
+                let (&v, t) = tail.split_first().ok_or("missing value for --tag")?;
+                f.tags.push(v.to_owned());
+                rest = t;
+            }
+            "--listen" => {
+                let (&v, t) = tail.split_first().ok_or("missing value for --listen")?;
+                f.listen.push(v.to_owned());
+                rest = t;
+            }
+            "--connect" => {
+                let (&v, t) = tail.split_first().ok_or("missing value for --connect")?;
+                f.connect.push(v.to_owned());
+                rest = t;
+            }
+            "--no-multicast" => {
+                f.no_multicast = true;
+                rest = tail;
+            }
+            "--mcp-port" => {
+                let (&v, t) = tail.split_first().ok_or("missing value for --mcp-port")?;
+                f.mcp_port = Some(v.parse().map_err(|_| "invalid --mcp-port")?);
+                rest = t;
+            }
+            "--bind" => {
+                let (&v, t) = tail.split_first().ok_or("missing value for --bind")?;
+                f.bind = Some(v.parse().map_err(|_| "invalid --bind IP:PORT")?);
+                rest = t;
+            }
+            "--host" => {
+                let (&v, t) = tail.split_first().ok_or("missing value for --host")?;
+                f.host = Some(v.parse().map_err(|_| "invalid --host IP:PORT")?);
+                rest = t;
+            }
+            "--minutes" => {
+                let (&v, t) = tail.split_first().ok_or("missing value for --minutes")?;
+                f.minutes = v.parse().map_err(|_| "invalid --minutes")?;
+                rest = t;
+            }
+            "--uses" => {
+                let (&v, t) = tail.split_first().ok_or("missing value for --uses")?;
+                f.uses = v.parse().map_err(|_| "invalid --uses")?;
+                rest = t;
+            }
+            "--ca-pin" => {
+                let (&v, t) = tail.split_first().ok_or("missing value for --ca-pin")?;
+                f.ca_pin = Some(v.to_owned());
+                rest = t;
+            }
+            "--profile" => {
+                let (&v, t) = tail.split_first().ok_or("missing value for --profile")?;
+                f.profile = v.to_owned();
+                rest = t;
+            }
+            "--agent" => {
+                let (&v, t) = tail.split_first().ok_or("missing value for --agent")?;
+                f.agent = Some(v.to_owned());
+                rest = t;
+            }
+            "--port" => {
+                let (&v, t) = tail.split_first().ok_or("missing value for --port")?;
+                f.port = Some(v.parse().map_err(|_| "invalid --port")?);
+                rest = t;
+            }
+            "--token-id" => {
+                let (&v, t) = tail.split_first().ok_or("missing value for --token-id")?;
+                f.token_id = Some(v.to_owned());
+                rest = t;
+            }
+            "--grace-secs" => {
+                let (&v, t) = tail.split_first().ok_or("missing value for --grace-secs")?;
+                f.grace_secs = v.parse().map_err(|_| "invalid --grace-secs")?;
+                rest = t;
+            }
+            "--url" => {
+                let (&v, t) = tail.split_first().ok_or("missing value for --url")?;
+                f.url = Some(v.to_owned());
+                rest = t;
+            }
+            "--bearer-env" => {
+                let (&v, t) = tail.split_first().ok_or("missing value for --bearer-env")?;
+                f.bearer_env = Some(v.to_owned());
+                rest = t;
+            }
+            "--allow-git-tracked" => {
+                f.allow_git_tracked = true;
+                rest = tail;
+            }
+            "--scope" => {
+                let (&v, t) = tail.split_first().ok_or("missing value for --scope")?;
+                f.scope = Some(v.to_owned());
+                rest = t;
+            }
+            "--reason" => {
+                let (&v, t) = tail.split_first().ok_or("missing value for --reason")?;
+                f.reason = Some(v.to_owned());
+                rest = t;
+            }
+            "--passphrase-env" => {
+                let (&v, t) = tail
+                    .split_first()
+                    .ok_or("missing value for --passphrase-env")?;
+                f.passphrase_env = Some(v.to_owned());
+                rest = t;
+            }
+            "--iterations" => {
+                let (&v, t) = tail.split_first().ok_or("missing value for --iterations")?;
+                f.iterations = v.parse().map_err(|_| "invalid --iterations")?;
+                rest = t;
+            }
+            "--json" => {
+                f.as_json = true;
+                rest = tail;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown v2 option: {other}"));
+            }
+            pos => {
+                f.positional.push(pos.to_owned());
+                rest = tail;
+            }
+        }
+    }
+    Ok(f)
+}
+
+fn v2_usage() -> &'static str {
+    "un-agent-link v2 init|invite|join|start|doctor|token|mcp|revoke|ca [OPTIONS]\n\
+  v2 init [--dir DIR] [--name NODE] [--description TEXT] [--tag TAG ...] [--listen EP ...] [--connect EP ...] [--no-multicast] [--mcp-port PORT] [--json]\n\
+  v2 invite [--dir DIR] [--bind IP:PORT] [--minutes N] [--uses N] [--json]\n\
+  v2 join CODE --host IP:PORT [--dir DIR] [--name NODE] [--ca-pin HEX] [--listen EP ...] [--connect EP ...] [--no-multicast] [--mcp-port PORT] [--json]\n\
+  v2 start [--dir DIR] [--json]\n\
+  v2 doctor [--dir DIR] [--json]\n\
+  v2 token issue|rotate|revoke|list [--dir DIR] [--profile PROFILE] [--agent AGENT] [--port PORT] [--token-id ID] [--grace-secs N] [--json]\n\
+  v2 mcp APP diff|apply|remove FILE [--dir DIR] [--profile PROFILE] [--agent AGENT] [--url URL] [--bearer-env VAR] [--allow-git-tracked] [--json]\n\
+  v2 revoke NODE [--dir DIR] [--scope node|pubkey|cert] [--reason TEXT] [--json]\n\
+  v2 ca export FILE [--dir DIR] [--passphrase-env VAR] [--iterations N] [--json]\n\
+  v2 ca import FILE [--dir DIR] [--name NODE] [--passphrase-env VAR] [--json]"
+}
+
+fn build_rt() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+/// Entrypoint for all isolated `un-agent-link v2 ...` CLI commands.
+pub fn run_v2_cli(args: &[&str]) -> Result<(), String> {
+    let Some((&sub, rest)) = args.split_first() else {
+        return Err(v2_usage().to_owned());
+    };
+    if matches!(sub, "--help" | "-h" | "help") {
+        println!("{}", v2_usage());
+        return Ok(());
+    }
+    let flags = parse_flags(rest)?;
+    let cmd_name = format!("v2 {sub}");
+    let res = dispatch_v2(&cmd_name, sub, flags);
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String> {
+    let as_json = flags.as_json;
+    let err = |code: &str, msg: String| format_err(cmd_name, code, msg, as_json);
+    let now = system_now_unix();
+
+    match sub {
+        "init" => {
+            let dir = resolve_dir(flags.dir).map_err(|e| err("invalid_dir", e))?;
+            let node = parse_node_name(flags.name).map_err(|e| err("invalid_node", e))?;
+            let mut opts = V2InitOptions::with_node(node);
+            opts.profile = flags.profile;
+            if let Some(desc) = flags.description {
+                opts.description = desc;
+            }
+            opts.tags = flags.tags;
+            opts.listen = flags.listen;
+            opts.connect = flags.connect;
+            opts.multicast = !flags.no_multicast;
+            if let Some(p) = flags.mcp_port {
+                opts.mcp_http_port = p;
+            }
+            let summary =
+                init_v2_cluster(&dir, opts, now).map_err(|e| err("init_failed", e.to_string()))?;
+            let val =
+                serde_json::to_value(summary).map_err(|e| err("encode_failed", e.to_string()))?;
+            print_ok(cmd_name, val, as_json);
+            Ok(())
+        }
+        "invite" => {
+            let dir = resolve_dir(flags.dir).map_err(|e| err("invalid_dir", e))?;
+            let pdir = V2ProfileDir::new(&dir);
+            let (cfg, id, store) = load_v2_identity_and_store(&dir, now)
+                .map_err(|e| err("load_failed", e.to_string()))?;
+            let Some(ca_key) = id.ca_key else {
+                return Err(err(
+                    "not_admin",
+                    "CA private key is required to create invites".to_owned(),
+                ));
+            };
+            let ca_pem =
+                std::fs::read(pdir.ca_cert_path()).map_err(|e| err("io_error", e.to_string()))?;
+            let ca_der =
+                decode_pem(&ca_pem, "CERTIFICATE").map_err(|e| err("bad_ca", e.to_string()))?;
+            let invite_id = random_bytes::<16>().map_err(|e| err("rng_failed", e.to_string()))?;
+            let raw_num = u32::from_be_bytes(
+                random_bytes::<4>().map_err(|e| err("rng_failed", e.to_string()))?,
+            ) % 1_000_000;
+            let raw_code = format!("{raw_num:06}");
+            let code =
+                normalize_invite_code(&raw_code).map_err(|e| err("code_failed", e.to_string()))?;
+            let max_uses = flags.uses.max(1);
+            let expires_at = now.saturating_add(flags.minutes.max(1).saturating_mul(60));
+            let shared_store = Arc::new(Mutex::new(store));
+            shared_store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .create_invite(invite_id, &code, expires_at, u64::from(max_uses), now)
+                .map_err(|e| err("store_error", e.to_string()))?;
+            let bind_addr = flags
+                .bind
+                .unwrap_or_else(|| "0.0.0.0:0".parse().expect("valid SocketAddr"));
+            let rt = build_rt().map_err(|e| err("runtime_error", e))?;
+            let joined = rt
+                .block_on(async move {
+                    let listener = TcpListener::bind(bind_addr)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    let addr = listener.local_addr().map_err(|e| e.to_string())?;
+                    print_ok(
+                        "v2 invite",
+                        json!({
+                            "invite_id_hex": to_lower_hex(&invite_id),
+                            "invite_code": code,
+                            "listen": addr.to_string(),
+                            "expires_at": expires_at,
+                            "max_uses": max_uses,
+                        }),
+                        as_json,
+                    );
+                    let limiter = Arc::new(Mutex::new(InviteAttemptLimiter::new(invite_id, 5)));
+                    let mut accepted = Vec::new();
+                    for _ in 0..max_uses {
+                        let (mut sock, _) = listener.accept().await.map_err(|e| e.to_string())?;
+                        let name = run_invite_issuer_tcp(
+                            &mut sock,
+                            shared_store.clone(),
+                            limiter.clone(),
+                            InviteIssuerParams {
+                                invite_id,
+                                ca_cert_der: &ca_der,
+                                ca_pem: &ca_pem,
+                                ca_key: &ca_key,
+                                cluster_description: &cfg.description,
+                                now_unix: system_now_unix(),
+                            },
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                        accepted.push(name.as_str().to_owned());
+                    }
+                    Ok::<Vec<String>, String>(accepted)
+                })
+                .map_err(|e| err("invite_failed", e))?;
+            print_ok(cmd_name, json!({ "joined": joined }), as_json);
+            Ok(())
+        }
+        "join" => {
+            let Some(code) = flags.positional.first() else {
+                return Err(err("missing_code", "expected invite code".to_owned()));
+            };
+            let Some(host) = flags.host else {
+                return Err(err("missing_host", "--host IP:PORT is required".to_owned()));
+            };
+            let dir = resolve_dir(flags.dir).map_err(|e| err("invalid_dir", e))?;
+            let node = parse_node_name(flags.name).map_err(|e| err("invalid_node", e))?;
+            let ca_pin = match flags.ca_pin.as_deref() {
+                Some(h) => Some(parse_hex32(h).map_err(|e| err("invalid_ca_pin", e))?),
+                None => None,
+            };
+            let ed_key =
+                Ed25519Keypair::generate().map_err(|e| err("keygen_failed", e.to_string()))?;
+            let x_key =
+                X25519Secret::generate().map_err(|e| err("keygen_failed", e.to_string()))?;
+            let x_pub = x_key.public_bytes();
+            let node_c = node.clone();
+            let code_c = code.clone();
+            let rt = build_rt().map_err(|e| err("runtime_error", e))?;
+            let enrolled = rt
+                .block_on(async move {
+                    let mut sock = TcpStream::connect(host).await.map_err(|e| e.to_string())?;
+                    run_invite_joiner_tcp_with_artifacts(
+                        &mut sock,
+                        InviteJoinerParams {
+                            invite_id: None,
+                            mode: InviteMode::SingleUse {
+                                ca_pubkey_hash: ca_pin,
+                            },
+                            code: &code_c,
+                            joiner_node: node_c,
+                            joiner_ed_key: &ed_key,
+                            joiner_enc_x25519_pub: x_pub,
+                            now_unix: now,
+                        },
+                    )
+                    .await
+                    .map_err(|e| e.to_string())
+                    .map(|e| (e, ed_key, x_key))
+                })
+                .map_err(|e| err("join_failed", e))?;
+            let mut opts = V2InitOptions::with_node(node);
+            opts.profile = flags.profile;
+            if let Some(desc) = flags.description {
+                opts.description = desc;
+            }
+            opts.tags = flags.tags;
+            opts.listen = flags.listen;
+            opts.connect = flags.connect;
+            opts.multicast = !flags.no_multicast;
+            if let Some(p) = flags.mcp_port {
+                opts.mcp_http_port = p;
+            }
+            let summary = save_enrolled_v2_node(&dir, &enrolled.0, &enrolled.1, &enrolled.2, opts)
+                .map_err(|e| err("save_failed", e.to_string()))?;
+            let val =
+                serde_json::to_value(summary).map_err(|e| err("encode_failed", e.to_string()))?;
+            print_ok(cmd_name, val, as_json);
+            Ok(())
+        }
+        "start" => {
+            #[cfg(feature = "zenoh")]
+            {
+                let dir = resolve_dir(flags.dir).map_err(|e| err("invalid_dir", e))?;
+                let rt = build_rt().map_err(|e| err("runtime_error", e))?;
+                rt.block_on(async move {
+                    let handle = crate::v2::daemon::start_v2_daemon(
+                        &dir,
+                        crate::v2::daemon::V2DaemonOptions::default(),
+                    )
+                    .await
+                    .map_err(|e| err("start_failed", e.to_string()))?;
+                    let report = handle.doctor_report();
+                    let val = serde_json::to_value(&report)
+                        .map_err(|e| err("encode_failed", e.to_string()))?;
+                    print_ok("v2 start", val, as_json);
+                    let _ = tokio::signal::ctrl_c().await;
+                    handle.shutdown().await;
+                    Ok(())
+                })
+            }
+            #[cfg(not(feature = "zenoh"))]
+            {
+                let _ = flags;
+                Err(err(
+                    "unsupported",
+                    "v2 start requires the zenoh feature".to_owned(),
+                ))
+            }
+        }
+        "doctor" => {
+            let dir = resolve_dir(flags.dir).map_err(|e| err("invalid_dir", e))?;
+            let (cfg, _id, store) = load_v2_identity_and_store(&dir, now)
+                .map_err(|e| err("load_failed", e.to_string()))?;
+            let mcp_addr = if cfg.mcp_http_enabled {
+                cfg.mcp_bind_ip()
+                    .ok()
+                    .map(|ip| SocketAddr::new(ip, cfg.mcp_http_port))
+            } else {
+                None
+            };
+            let report = build_doctor_v2_report(&store, mcp_addr, None);
+            let val =
+                serde_json::to_value(report).map_err(|e| err("encode_failed", e.to_string()))?;
+            print_ok(cmd_name, val, as_json);
+            Ok(())
+        }
+        "token" => {
+            let dir = resolve_dir(flags.dir).map_err(|e| err("invalid_dir", e))?;
+            let pdir = V2ProfileDir::new(&dir);
+            let action = flags
+                .positional
+                .first()
+                .map(String::as_str)
+                .ok_or_else(|| {
+                    err(
+                        "missing_action",
+                        "expected issue|rotate|revoke|list".to_owned(),
+                    )
+                })?;
+            let mut tokens = TokenStore::open(pdir.tokens_path())
+                .map_err(|e| err("token_store_error", e.to_string()))?;
+            match action {
+                "issue" => {
+                    let agent = flags
+                        .agent
+                        .as_deref()
+                        .ok_or_else(|| err("missing_agent", "--agent is required".to_owned()))?;
+                    let port = match flags.port {
+                        Some(p) => p,
+                        None => V2NodeConfig::load(&pdir.config_path())
+                            .map(|c| c.mcp_http_port)
+                            .map_err(|e| err("config_error", e.to_string()))?,
+                    };
+                    let (rec, raw_tok) = tokens
+                        .issue_token(&flags.profile, agent, port, now)
+                        .map_err(|e| err("issue_failed", e.to_string()))?;
+                    print_ok(
+                        cmd_name,
+                        json!({
+                            "token_id": rec.token_id,
+                            "token_family_id": rec.token_family_id,
+                            "profile": rec.profile,
+                            "agent": rec.agent,
+                            "bound_port": rec.bound_port,
+                            "status": "active",
+                            "token": raw_tok.as_str(),
+                        }),
+                        as_json,
+                    );
+                    Ok(())
+                }
+                "rotate" => {
+                    let agent = flags
+                        .agent
+                        .as_deref()
+                        .ok_or_else(|| err("missing_agent", "--agent is required".to_owned()))?;
+                    let port = match flags.port {
+                        Some(p) => p,
+                        None => V2NodeConfig::load(&pdir.config_path())
+                            .map(|c| c.mcp_http_port)
+                            .map_err(|e| err("config_error", e.to_string()))?,
+                    };
+                    let (auth, new_tok) = tokens
+                        .prepare_rotation(&flags.profile, agent, port, flags.grace_secs, now)
+                        .map_err(|e| err("rotate_failed", e.to_string()))?;
+                    tokens
+                        .activate_dual_accepted(&flags.profile, agent, now)
+                        .map_err(|e| err("rotate_failed", e.to_string()))?;
+                    print_ok(
+                        cmd_name,
+                        json!({
+                            "token_id": auth.token_id,
+                            "token_family_id": auth.token_family_id,
+                            "profile": auth.profile,
+                            "agent": auth.agent,
+                            "bound_port": auth.bound_port,
+                            "phase": "dual_accepted",
+                            "token": new_tok.as_str(),
+                        }),
+                        as_json,
+                    );
+                    Ok(())
+                }
+                "revoke" => {
+                    let revoked = if let Some(tid) = flags.token_id.as_deref() {
+                        tokens
+                            .emergency_revoke_token(tid, now)
+                            .map_err(|e| err("revoke_failed", e.to_string()))?
+                    } else if let Some(agent) = flags.agent.as_deref() {
+                        tokens
+                            .emergency_revoke_agent(&flags.profile, agent, now)
+                            .map_err(|e| err("revoke_failed", e.to_string()))?
+                    } else {
+                        return Err(err(
+                            "missing_target",
+                            "specify --token-id or --agent".to_owned(),
+                        ));
+                    };
+                    print_ok(cmd_name, json!({ "revoked_token_ids": revoked }), as_json);
+                    Ok(())
+                }
+                "list" => {
+                    let items: Vec<Value> = tokens
+                        .records()
+                        .iter()
+                        .map(|r| {
+                            json!({
+                                "token_id": r.token_id,
+                                "token_family_id": r.token_family_id,
+                                "profile": r.profile,
+                                "agent": r.agent,
+                                "bound_port": r.bound_port,
+                                "status": format!("{:?}", r.status),
+                                "created_at": r.created_at,
+                                "retired_at": r.retired_at,
+                            })
+                        })
+                        .collect();
+                    print_ok(cmd_name, json!({ "tokens": items }), as_json);
+                    Ok(())
+                }
+                other => Err(err(
+                    "unknown_action",
+                    format!("unknown token action '{other}'"),
+                )),
+            }
+        }
+        "mcp" => {
+            if flags.positional.len() != 3 {
+                return Err(err(
+                    "invalid_args",
+                    "expected: v2 mcp APP diff|apply|remove FILE".to_owned(),
+                ));
+            }
+            let dialect = parse_dialect(&flags.positional[0]).map_err(|e| err("invalid_app", e))?;
+            let op = match flags.positional[1].as_str() {
+                "diff" => EditOp::Diff,
+                "apply" => EditOp::Apply,
+                "remove" => EditOp::Remove,
+                other => return Err(err("invalid_op", format!("unknown mcp op '{other}'"))),
+            };
+            let file = Path::new(&flags.positional[2]);
+            let dir = resolve_dir(flags.dir).map_err(|e| err("invalid_dir", e))?;
+            let pdir = V2ProfileDir::new(&dir);
+            let cfg = V2NodeConfig::load(&pdir.config_path())
+                .map_err(|e| err("config_error", e.to_string()))?;
+            let agent = flags.agent.as_deref().unwrap_or(dialect.as_str());
+            let token_store = TokenStore::open(pdir.tokens_path()).ok();
+            let spec = if dialect == ClientDialect::ClaudeDesktop {
+                TransportSpec::Stdio {
+                    command: "un-agent-link".to_owned(),
+                    args: vec![
+                        "--dir".to_owned(),
+                        dir.display().to_string(),
+                        "mcp".to_owned(),
+                    ],
+                }
+            } else {
+                let url = flags.url.clone().unwrap_or_else(|| {
+                    format!(
+                        "http://{}:{}/mcp/{agent}",
+                        cfg.mcp_http_bind, cfg.mcp_http_port
+                    )
+                });
+                let (bearer_token, bearer_token_env_var) = if let Some(var) = flags.bearer_env {
+                    (None, Some(var))
+                } else {
+                    (None, Some("UN_AGENT_LINK_MCP_TOKEN".to_owned()))
+                };
+                TransportSpec::Http {
+                    url,
+                    bearer_token,
+                    bearer_token_env_var,
+                }
+            };
+            let opts = EditOptions {
+                profile: &flags.profile,
+                agent,
+                allow_plaintext_in_git: flags.allow_git_tracked,
+                token_store: token_store.as_ref(),
+            };
+            let res = edit_client_config(dialect, op, file, &spec, &opts)
+                .map_err(|e| err("mcp_edit_failed", e.to_string()))?;
+            print_ok(
+                cmd_name,
+                json!({
+                    "dialect": res.dialect.as_str(),
+                    "change": format!("{:?}", res.change).to_lowercase(),
+                    "preview": res.masked_snippet,
+                }),
+                as_json,
+            );
+            Ok(())
+        }
+        "revoke" => {
+            let Some(target_raw) = flags.positional.first() else {
+                return Err(err("missing_node", "expected target node name".to_owned()));
+            };
+            let target =
+                NodeName::parse(target_raw).map_err(|e| err("invalid_node", e.to_string()))?;
+            let scope = parse_scope(flags.scope.as_deref()).map_err(|e| err("invalid_scope", e))?;
+            let dir = resolve_dir(flags.dir).map_err(|e| err("invalid_dir", e))?;
+            let reason = flags
+                .reason
+                .unwrap_or_else(|| "revoked by admin".to_owned());
+            let out = revoke_v2_target(&dir, target, scope, reason, now)
+                .map_err(|e| err("revoke_failed", e.to_string()))?;
+            print_ok(cmd_name, out, as_json);
+            Ok(())
+        }
+        "ca" => {
+            if flags.positional.len() != 2 {
+                return Err(err(
+                    "invalid_args",
+                    "expected: v2 ca export|import FILE".to_owned(),
+                ));
+            }
+            let dir = resolve_dir(flags.dir).map_err(|e| err("invalid_dir", e))?;
+            let file = Path::new(&flags.positional[1]);
+            match flags.positional[0].as_str() {
+                "export" => {
+                    let pass =
+                        read_passphrase(flags.passphrase_env.as_deref(), "CA backup passphrase: ")
+                            .map_err(|e| err("passphrase_error", e))?;
+                    let out = export_v2_ca_backup(&dir, file, &pass, flags.iterations, now)
+                        .map_err(|e| err("ca_export_failed", e.to_string()))?;
+                    print_ok(cmd_name, out, as_json);
+                    Ok(())
+                }
+                "import" => {
+                    let node = parse_node_name(flags.name).map_err(|e| err("invalid_node", e))?;
+                    let pass =
+                        read_passphrase(flags.passphrase_env.as_deref(), "CA backup passphrase: ")
+                            .map_err(|e| err("passphrase_error", e))?;
+                    let mut opts = V2InitOptions::with_node(node);
+                    opts.profile = flags.profile;
+                    if let Some(desc) = flags.description {
+                        opts.description = desc;
+                    }
+                    opts.tags = flags.tags;
+                    opts.listen = flags.listen;
+                    opts.connect = flags.connect;
+                    opts.multicast = !flags.no_multicast;
+                    if let Some(p) = flags.mcp_port {
+                        opts.mcp_http_port = p;
+                    }
+                    let out = import_v2_ca_backup(&dir, file, &pass, opts, now)
+                        .map_err(|e| err("ca_import_failed", e.to_string()))?;
+                    print_ok(cmd_name, out, as_json);
+                    Ok(())
+                }
+                other => Err(err(
+                    "unknown_action",
+                    format!("unknown ca action '{other}'"),
+                )),
+            }
+        }
+        other => Err(err(
+            "unknown_command",
+            format!("unknown v2 command '{other}'\n{}", v2_usage()),
+        )),
+    }
+}

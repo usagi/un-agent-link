@@ -783,18 +783,35 @@ async fn outbox_worker_isolates_offline_peer_and_enforces_capacity_limits() {
     assert_eq!(art_rows.len(), 1);
     assert_eq!(art_rows[0].state, OutboxState::Pending);
 
-    // Heal partition and verify both beta's ask and re-enqueued artifact deliver.
+    // Heal partition: deliver beta's ask first, then the re-enqueued artifact.
     bus.heal(&node("alpha"), &node("beta"));
+    raw_db
+        .execute(
+            "UPDATE outbox SET next_attempt_at = ?1 WHERE kind = 'artifact'",
+            rusqlite::params![(NOW + 12) as i64],
+        )
+        .unwrap();
     clock.store(NOW + 10, Ordering::Relaxed);
     let clk_o = clock.clone();
-    let healed_stats = process_due_outbox_once(
+    let healed_ask = process_due_outbox_once(
         alpha_rt.clone(),
         alpha_net.clone(),
         &cfg,
         Arc::new(move || clk_o.load(Ordering::Relaxed)),
     )
     .await;
-    assert_eq!(healed_stats.delivered, 2);
+    assert_eq!(healed_ask.delivered, 1);
+
+    clock.store(NOW + 12, Ordering::Relaxed);
+    let clk_o = clock.clone();
+    let healed_art = process_due_outbox_once(
+        alpha_rt.clone(),
+        alpha_net.clone(),
+        &cfg,
+        Arc::new(move || clk_o.load(Ordering::Relaxed)),
+    )
+    .await;
+    assert_eq!(healed_art.delivered, 1);
     assert!(
         beta_rt
             .store
