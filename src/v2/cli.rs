@@ -20,7 +20,7 @@ use crate::v2::mcp_dialects::{
 use crate::v2::mcp_http::system_now_unix;
 use crate::v2::onboarding::{
     InviteIssuerParams, InviteJoinerParams, OnboardingTransportError, run_invite_issuer_tcp,
-    run_invite_joiner_tcp_with_hook,
+    run_invite_joiner_tcp_with_hooks,
 };
 use crate::v2::tokens::TokenStore;
 use serde_json::{Value, json};
@@ -796,8 +796,29 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                 std::fs::rename(src, dst)
             };
 
+            #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+            #[serde(rename_all = "snake_case")]
+            enum PendingJoinState {
+                Staged,
+                CommitUncertain,
+                Confirmed,
+                Rejected,
+            }
+
+            #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+            struct PendingJoinMeta {
+                version: u64,
+                state: PendingJoinState,
+                node_name: String,
+                admin_node: String,
+                invite_code_sha256: String,
+                ca_pubkey_hash_hex: String,
+                cluster_id_hex: String,
+                leaf_cert_sha256_hex: String,
+            }
+
             // Resume a previously staged enrollment without re-contacting the issuer,
-            // validating metadata, CA pin, invite hash, and full profile BEFORE moving into dir.
+            // validating typed metadata, CA hash, invite hash, and full profile BEFORE moving into dir.
             if V2ProfileDir::new(&pending_dir).is_v2_dir() {
                 let meta_path = pending_dir.join("pending-join-meta.json");
                 let meta_raw = std::fs::read(&meta_path).map_err(|e| {
@@ -806,48 +827,64 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                         format!("missing pending join metadata: {e}"),
                     )
                 })?;
-                let meta: Value = serde_json::from_slice(&meta_raw).map_err(|e| {
+                let meta: PendingJoinMeta = serde_json::from_slice(&meta_raw).map_err(|e| {
                     err(
                         "pending_join_corrupt",
                         format!("corrupt pending join metadata: {e}"),
                     )
                 })?;
-                if meta["version"].as_u64() != Some(1) {
+                if meta.version != 1 {
                     return Err(err(
                         "pending_join_corrupt",
                         "unsupported pending join metadata version".to_owned(),
                     ));
                 }
-                if meta["state"].as_str() == Some("rejected") {
-                    return Err(err(
-                        "join_rejected",
-                        "staged join was explicitly rejected by issuer".to_owned(),
-                    ));
+                match meta.state {
+                    PendingJoinState::Rejected => {
+                        return Err(err(
+                            "join_rejected",
+                            "staged join was explicitly rejected by issuer".to_owned(),
+                        ));
+                    }
+                    PendingJoinState::Staged => {
+                        return Err(err(
+                            "pending_join_uncommitted",
+                            "staged join never attempted EnrollCommit; clean pending directory or retry enrollment"
+                                .to_owned(),
+                        ));
+                    }
+                    PendingJoinState::CommitUncertain | PendingJoinState::Confirmed => {}
                 }
-                if meta["node_name"].as_str() != Some(node.as_str()) {
+                if meta.node_name != node.as_str() {
                     return Err(err(
                         "pending_join_mismatch",
                         format!(
                             "pending join belongs to node '{}', not '{}'",
-                            meta["node_name"].as_str().unwrap_or("<unknown>"),
+                            meta.node_name,
                             node.as_str()
                         ),
                     ));
                 }
-                if meta["invite_code_sha256"].as_str() != Some(code_sha_hex.as_str()) {
+                if meta.invite_code_sha256 != code_sha_hex {
                     return Err(err(
                         "pending_join_mismatch",
                         "pending join invite code does not match requested invite code".to_owned(),
                     ));
                 }
                 if let Some(ref exp_pin) = ca_pin_hex_opt
-                    && meta["ca_pubkey_hash_hex"].as_str() != Some(exp_pin.as_str())
+                    && meta.ca_pubkey_hash_hex != *exp_pin
                 {
                     return Err(err(
                         "pending_join_mismatch",
                         "pending join CA pin does not match --ca-pin".to_owned(),
                     ));
                 }
+                let expected_admin = NodeName::parse(&meta.admin_node).map_err(|_| {
+                    err(
+                        "pending_join_corrupt",
+                        "invalid admin_node in pending join metadata".to_owned(),
+                    )
+                })?;
                 {
                     let (cfg_chk, id_chk, store_chk) =
                         load_v2_identity_and_store(&pending_dir, now)
@@ -859,6 +896,13 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                         ));
                     }
                     let actual_pin_hex = to_lower_hex(&pubkey_sha256(&id_chk.ca_pub));
+                    if meta.ca_pubkey_hash_hex != actual_pin_hex {
+                        return Err(err(
+                            "pending_join_mismatch",
+                            "pending join metadata CA hash does not match staged CA certificate"
+                                .to_owned(),
+                        ));
+                    }
                     if let Some(ref exp_pin) = ca_pin_hex_opt
                         && actual_pin_hex != *exp_pin
                     {
@@ -867,17 +911,35 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                             "pending join CA key does not match --ca-pin".to_owned(),
                         ));
                     }
-                    if meta["cluster_id_hex"].as_str() != Some(id_chk.cluster_id.to_hex().as_str())
-                    {
+                    if meta.cluster_id_hex != id_chk.cluster_id.to_hex() {
                         return Err(err(
                             "pending_join_corrupt",
                             "pending join cluster_id mismatch".to_owned(),
                         ));
                     }
+                    let actual_leaf_sha_hex = to_lower_hex(&sha256(&id_chk.leaf_cert_der));
+                    if meta.leaf_cert_sha256_hex != actual_leaf_sha_hex {
+                        return Err(err(
+                            "pending_join_corrupt",
+                            "pending join leaf certificate hash mismatch".to_owned(),
+                        ));
+                    }
+                    let active_issuer_ok = match store_chk.issuer_epochs().current_active() {
+                        Ok(Some(ie)) => ie.active_issuer_node == expected_admin,
+                        _ => load_known_peers(&V2ProfileDir::new(&pending_dir).known_peers_path())
+                            .contains(&expected_admin),
+                    };
+                    if !active_issuer_ok {
+                        return Err(err(
+                            "pending_join_mismatch",
+                            "pending join admin_node does not match staged issuer metadata"
+                                .to_owned(),
+                        ));
+                    }
                     drop(store_chk);
                     drop(id_chk);
                 }
-                let _ = std::fs::remove_file(&meta_path);
+                // Keep pending-join-meta.json intact across rename so move failures remain resumable.
                 commit_dir_atomic(&pending_dir, &dir).map_err(|e| {
                     err(
                         "save_failed",
@@ -888,6 +950,7 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                         ),
                     )
                 })?;
+                let _ = std::fs::remove_file(dir.join("pending-join-meta.json"));
                 let _ = std::fs::remove_file(&pending_keys_path);
                 let (cfg_done, id_done, store_done) = load_v2_identity_and_store(&dir, now)
                     .map_err(|e| err("load_failed", e.to_string()))?;
@@ -901,6 +964,7 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                     "mcp_http_bind": cfg_done.mcp_http_bind,
                     "mcp_http_port": cfg_done.mcp_http_port,
                     "resumed": true,
+                    "resumed_state": meta.state,
                 });
                 print_ok(cmd_name, out, as_json);
                 return Ok(());
@@ -979,9 +1043,13 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
             let staging_tmp = parent.join(format!(".v2-join-{}", to_lower_hex(&stage_nonce)));
             let staged_ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let staged_ok_hook = staged_ok.clone();
+            let staged_meta: std::sync::Arc<std::sync::Mutex<Option<PendingJoinMeta>>> =
+                std::sync::Arc::new(std::sync::Mutex::new(None));
+            let staged_meta_hook = staged_meta.clone();
+            let staged_meta_attempt = staged_meta.clone();
             let staging_for_hook = staging_tmp.clone();
             let pending_for_hook = pending_dir.clone();
-            let keys_for_hook = pending_keys_path.clone();
+            let pending_for_attempt = pending_dir.clone();
             let opts_for_hook = opts.clone();
             let node_c = node.clone();
             let node_meta = node.clone();
@@ -997,7 +1065,7 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                     .await
                     .map_err(|e| JoinAttemptError::Uncertain(e.to_string()))?;
                 let mut saved_summary = None;
-                let join_res = run_invite_joiner_tcp_with_hook(
+                let join_res = run_invite_joiner_tcp_with_hooks(
                     &mut sock,
                     InviteJoinerParams {
                         invite_id: None,
@@ -1019,35 +1087,64 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                             opts_for_hook,
                         )
                         .map_err(|e| e.to_string())?;
-                        let meta_doc = json!({
-                            "version": 1,
-                            "node_name": node_meta.as_str(),
-                            "invite_code_sha256": code_sha_meta,
-                            "ca_pubkey_hash_hex": s.ca_pubkey_hash_hex,
-                            "cluster_id_hex": s.cluster_id_hex,
-                            "state": "commit_sent",
-                        });
+                        let meta_doc = PendingJoinMeta {
+                            version: 1,
+                            state: PendingJoinState::Staged,
+                            node_name: node_meta.as_str().to_owned(),
+                            admin_node: enrolled.admin_node.as_str().to_owned(),
+                            invite_code_sha256: code_sha_meta,
+                            ca_pubkey_hash_hex: s.ca_pubkey_hash_hex.clone(),
+                            cluster_id_hex: s.cluster_id_hex.clone(),
+                            leaf_cert_sha256_hex: to_lower_hex(&sha256(&enrolled.leaf_cert_der)),
+                        };
+                        let meta_val =
+                            serde_json::to_value(&meta_doc).map_err(|e| e.to_string())?;
                         write_private_json_atomic(
                             &staging_for_hook.join("pending-join-meta.json"),
-                            &meta_doc,
+                            &meta_val,
                         )?;
-                        // Atomically rename completed profile into pending_dir BEFORE removing keys.
+                        // Atomically rename completed profile into pending_dir BEFORE any commit send.
                         std::fs::rename(&staging_for_hook, &pending_for_hook)
                             .map_err(|e| e.to_string())?;
+                        *staged_meta_hook.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(meta_doc);
                         staged_ok_hook.store(true, std::sync::atomic::Ordering::Release);
-                        let _ = std::fs::remove_file(&keys_for_hook);
                         saved_summary = Some(s);
                         Ok(())
+                    },
+                    || {
+                        let mut g = staged_meta_attempt
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Some(ref mut meta) = *g {
+                            meta.state = PendingJoinState::CommitUncertain;
+                            if let Ok(val) = serde_json::to_value(&*meta) {
+                                let _ = write_private_json_atomic(
+                                    &pending_for_attempt.join("pending-join-meta.json"),
+                                    &val,
+                                );
+                            }
+                        }
                     },
                 )
                 .await;
                 if let Err(e) = join_res {
+                    // Once credentials are staged (or on transient/unauthenticated errors),
+                    // NEVER wipe pending_dir or pending_keys_path.
+                    if staged_ok_hook.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err(JoinAttemptError::Uncertain(e.to_string()));
+                    }
                     return match e {
-                        OnboardingTransportError::RemoteError { code, message }
-                            if code != OnboardingErrorCode::Internal =>
-                        {
-                            Err(JoinAttemptError::ExplicitRejection(message))
-                        }
+                        OnboardingTransportError::RemoteError {
+                            code:
+                                OnboardingErrorCode::Expired
+                                | OnboardingErrorCode::AuthFailed
+                                | OnboardingErrorCode::NameUnavailable
+                                | OnboardingErrorCode::AttemptsExhausted
+                                | OnboardingErrorCode::SasMismatch
+                                | OnboardingErrorCode::Conflict,
+                            message,
+                        } => Err(JoinAttemptError::ExplicitRejection(message)),
                         other => Err(JoinAttemptError::Uncertain(other.to_string())),
                     };
                 }
@@ -1066,7 +1163,7 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                 Err(JoinAttemptError::Uncertain(e)) => {
                     let _ = std::fs::remove_dir_all(&staging_tmp);
                     if staged_ok.load(std::sync::atomic::Ordering::Acquire) {
-                        // Preserve pending_dir after EnrollCommit may have already succeeded on the issuer!
+                        // Preserve pending_dir & metadata after EnrollCommit may have reached issuer!
                         return Err(err(
                             "join_commit_uncertain",
                             format!(
@@ -1078,7 +1175,16 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                     return Err(err("join_failed", e));
                 }
             };
-            let _ = std::fs::remove_file(pending_dir.join("pending-join-meta.json"));
+            if let Some(mut meta) = staged_meta.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                meta.state = PendingJoinState::Confirmed;
+                if let Ok(val) = serde_json::to_value(&meta) {
+                    let _ = write_private_json_atomic(
+                        &pending_dir.join("pending-join-meta.json"),
+                        &val,
+                    );
+                }
+            }
+            // Keep pending-join-meta.json intact across final rename so move failures remain resumable.
             if let Err(e) = commit_dir_atomic(&pending_dir, &dir) {
                 return Err(err(
                     "save_failed",
@@ -1089,6 +1195,7 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                     ),
                 ));
             }
+            let _ = std::fs::remove_file(dir.join("pending-join-meta.json"));
             let _ = std::fs::remove_file(&pending_keys_path);
             summary.dir = dir.display().to_string();
             let val =

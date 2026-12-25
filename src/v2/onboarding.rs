@@ -610,6 +610,23 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
     F: FnOnce(&EnrolledNodeArtifacts) -> Result<(), String>,
 {
+    run_invite_joiner_tcp_with_hooks(stream, p, before_commit, || {}).await
+}
+
+/// Variant of `run_invite_joiner_tcp_with_hook` that additionally invokes `on_commit_attempted`
+/// as soon as `EnrollCommit` transmission completes or errors so callers can distinguish
+/// pre-send staged credentials from uncertain commit attempts.
+pub async fn run_invite_joiner_tcp_with_hooks<S, F, C>(
+    stream: &mut S,
+    p: InviteJoinerParams<'_>,
+    before_commit: F,
+    on_commit_attempted: C,
+) -> Result<EnrolledNodeArtifacts, OnboardingTransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(&EnrolledNodeArtifacts) -> Result<(), String>,
+    C: FnOnce(),
+{
     write_frame(
         stream,
         &OnboardingFrame::InviteInfoReq {
@@ -682,7 +699,9 @@ where
     })?;
 
     let commit = Spake2Joiner::build_enroll_commit(&keys, &bundle.node_cert_der);
-    write_frame(stream, &commit, ONBOARDING_IO_TIMEOUT).await?;
+    let write_res = write_frame(stream, &commit, ONBOARDING_IO_TIMEOUT).await;
+    on_commit_attempted();
+    write_res?;
     let ack = read_frame(stream, OnboardingFrameStage::PreAuth, ONBOARDING_IO_TIMEOUT).await?;
     let expected_sha = sha256(&bundle.node_cert_der);
     if !matches!(ack, OnboardingFrame::EnrollCommitAck { cert_sha256 } if cert_sha256 == expected_sha)
@@ -824,13 +843,13 @@ pub struct ApproveAdminParams<'a> {
     pub ca_key: &'a Ed25519Keypair,
     pub cluster_description: &'a str,
     pub now_unix: u64,
-    pub readiness_check: Option<crate::v2::runtime::IssuerReadinessCheck>,
+    pub readiness_check: crate::v2::runtime::IssuerReadinessCheck,
     pub clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
 }
 
-/// Run the admin side of 3-stage committed X25519 + dual SAS approval over TCP (§7.2).
-/// Never holds the `V2Store` lock across network I/O or operator SAS confirmation.
-pub async fn run_approve_admin_tcp<S, F, Fut>(
+/// Offline / test-only variant of `run_approve_admin_tcp_with_hook` with a no-op ACL hook.
+/// Live daemons MUST use `run_approve_admin_tcp_with_hook` so pre-ACK ACL reload is enforced.
+pub async fn run_approve_admin_tcp_offline<S, F, Fut>(
     stream: &mut S,
     store: Arc<Mutex<V2Store>>,
     p: ApproveAdminParams<'_>,
@@ -917,11 +936,7 @@ where
             },
             Ok(None) => {
                 let issue_now = p.clock.as_ref().map_or(p.now_unix, |c| c());
-                if !s.can_issue()
-                    || p.readiness_check
-                        .as_ref()
-                        .is_some_and(|check| !check(&s, issue_now))
-                {
+                if !s.can_issue() || !(p.readiness_check)(&s, issue_now) {
                     Err((
                         OnboardingErrorCode::NotActiveIssuer,
                         "issuer unavailable".to_owned(),

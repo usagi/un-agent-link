@@ -5758,8 +5758,10 @@ fn build_admin_ipc_handler(
                     let conn_sem = Arc::new(tokio::sync::Semaphore::new(8));
                     let mut join_set: tokio::task::JoinSet<InviteChildOutcome> =
                         tokio::task::JoinSet::new();
-                    let mut accepted = Vec::new();
-                    let mut acl_reload_failures: Vec<String> = Vec::new();
+                    let mut accepted: Vec<String> = Vec::new();
+                    let mut acl_reload_failures: BTreeMap<String, String> = BTreeMap::new();
+                    let in_flight_reloads: Arc<Mutex<BTreeSet<String>>> =
+                        Arc::new(Mutex::new(BTreeSet::new()));
                     let Some(deadline) =
                         tokio::time::Instant::now().checked_add(Duration::from_secs(minutes * 60))
                     else {
@@ -5781,11 +5783,15 @@ fn build_admin_ipc_handler(
                             done = join_set.join_next(), if !join_set.is_empty() => {
                                 match done {
                                     Some(Ok(InviteChildOutcome::Joined(name))) => {
-                                        accepted.push(name.as_str().to_owned());
+                                        let name_s = name.as_str().to_owned();
+                                        acl_reload_failures.remove(&name_s);
+                                        if !accepted.contains(&name_s) {
+                                            accepted.push(name_s);
+                                        }
                                     }
                                     Some(Ok(InviteChildOutcome::AclReloadFailed { node, error })) => {
-                                        let msg = format!("{node}: {error}");
-                                        acl_reload_failures.push(msg);
+                                        let name_s = node.as_str().to_owned();
+                                        acl_reload_failures.insert(name_s, error.clone());
                                         let _ = sink
                                             .send(&AdminIpcResponse::event(
                                                 "acl_reload_failed",
@@ -5824,6 +5830,7 @@ fn build_admin_ipc_handler(
                                         let bp_c = bootstrap_peers.clone();
                                         let clk_c = clock.clone();
                                         let dw_c = diagnostic_warnings.clone();
+                                        let ifr_c = in_flight_reloads.clone();
                                         #[cfg(feature = "zenoh")]
                                         let mgr_c = zenoh_mgr.clone();
                                         join_set.spawn(async move {
@@ -5874,7 +5881,11 @@ fn build_admin_ipc_handler(
                                                     async move {
                                                     #[cfg(feature = "zenoh")]
                                                     if let Some(ref mgr) = mgr_c {
-                                                        if let Err(e) = run_live_reload_detached(
+                                                        ifr_c
+                                                            .lock()
+                                                            .unwrap_or_else(|e| e.into_inner())
+                                                            .insert(joined_name.as_str().to_owned());
+                                                        let reload_res = run_live_reload_detached(
                                                             mgr.clone(),
                                                             pdir_c,
                                                             rt_c,
@@ -5884,8 +5895,12 @@ fn build_admin_ipc_handler(
                                                             clk_c,
                                                             false,
                                                         )
-                                                        .await
-                                                        {
+                                                        .await;
+                                                        ifr_c
+                                                            .lock()
+                                                            .unwrap_or_else(|e| e.into_inner())
+                                                            .remove(joined_name.as_str());
+                                                        if let Err(e) = reload_res {
                                                             let msg = format!("ACL reload failed: {e}");
                                                             push_diagnostic_warning(
                                                                 &dw_c,
@@ -5898,10 +5913,10 @@ fn build_admin_ipc_handler(
                                                             return Err(msg);
                                                         }
                                                     } else {
-                                                        let _ = (&pdir_c, &rt_c, &sw_c, &rd_c, &bp_c, &dw_c, joined_name);
+                                                        let _ = (&pdir_c, &rt_c, &sw_c, &rd_c, &bp_c, &dw_c, &ifr_c, joined_name);
                                                     }
                                                     #[cfg(not(feature = "zenoh"))]
-                                                    let _ = (&pdir_c, &rt_c, &sw_c, &rd_c, &bp_c, &dw_c, joined_name, &reload_err_hook);
+                                                    let _ = (&pdir_c, &rt_c, &sw_c, &rd_c, &bp_c, &dw_c, &ifr_c, joined_name, &reload_err_hook);
                                                     Ok(())
                                                     }
                                                 },
@@ -5933,10 +5948,15 @@ fn build_admin_ipc_handler(
                     while !join_set.is_empty() {
                         match tokio::time::timeout_at(drain_deadline, join_set.join_next()).await {
                             Ok(Some(Ok(InviteChildOutcome::Joined(name)))) => {
-                                accepted.push(name.as_str().to_owned());
+                                let name_s = name.as_str().to_owned();
+                                acl_reload_failures.remove(&name_s);
+                                if !accepted.contains(&name_s) {
+                                    accepted.push(name_s);
+                                }
                             }
                             Ok(Some(Ok(InviteChildOutcome::AclReloadFailed { node, error }))) => {
-                                acl_reload_failures.push(format!("{node}: {error}"));
+                                let name_s = node.as_str().to_owned();
+                                acl_reload_failures.insert(name_s, error.clone());
                                 if !client_disconnected {
                                     let _ = sink
                                         .send(&AdminIpcResponse::event(
@@ -5955,27 +5975,53 @@ fn build_admin_ipc_handler(
                             Ok(None) | Err(_) => break,
                         }
                     }
+                    let pending_connections = join_set.len();
                     join_set.abort_all();
                     while join_set.join_next().await.is_some() {}
+                    let pending_reloads: Vec<String> = in_flight_reloads
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .cloned()
+                        .collect();
+                    for node_s in &pending_reloads {
+                        if !accepted.contains(node_s) {
+                            accepted.push(node_s.clone());
+                        }
+                    }
                     if !client_disconnected {
-                        if acl_reload_failures.is_empty() {
+                        if !acl_reload_failures.is_empty() {
+                            let details: Vec<String> = acl_reload_failures
+                                .iter()
+                                .map(|(n, e)| format!("{n}: {e}"))
+                                .collect();
+                            let _ = sink
+                                .send(&AdminIpcResponse::err(
+                                    "acl_reload_failed",
+                                    format!(
+                                        "enrollment confirmed but ACL reload failed for {} node(s): {}",
+                                        details.len(),
+                                        details.join("; ")
+                                    ),
+                                ))
+                                .await;
+                        } else if !pending_reloads.is_empty() || pending_connections > 0 {
+                            let _ = sink
+                                .send(&AdminIpcResponse::ok(json!({
+                                    "event": "completed",
+                                    "joined": accepted,
+                                    "acl_reloaded": false,
+                                    "acl_reload_pending": pending_reloads,
+                                    "pending_connections": pending_connections,
+                                })))
+                                .await;
+                        } else {
                             let _ = sink
                                 .send(&AdminIpcResponse::ok(json!({
                                     "event": "completed",
                                     "joined": accepted,
                                     "acl_reloaded": true,
                                 })))
-                                .await;
-                        } else {
-                            let _ = sink
-                                .send(&AdminIpcResponse::err(
-                                    "acl_reload_failed",
-                                    format!(
-                                        "enrollment confirmed but ACL reload failed for {} node(s): {}",
-                                        acl_reload_failures.len(),
-                                        acl_reload_failures.join("; ")
-                                    ),
-                                ))
                                 .await;
                         }
                     }

@@ -5577,7 +5577,8 @@ async fn join_staging_preserves_keys_rejects_mismatched_pin_or_code_and_resumes_
 
     let pending_dir = dir.path().join(".beta.v2-join-pending");
     assert!(pending_dir.join("pending-join-meta.json").exists());
-    assert!(!odd_keys_path.exists());
+    // Keys MUST remain preserved until final rename succeeds.
+    assert!(odd_keys_path.exists());
 
     // (c) Wrong --ca-pin MUST be rejected before moving pending_dir.
     let bad_pin = "11".repeat(32);
@@ -5653,9 +5654,11 @@ async fn join_staging_preserves_keys_rejects_mismatched_pin_or_code_and_resumes_
     let vok: Value = serde_json::from_slice(&join_ok.stdout).unwrap();
     assert!(join_ok.status.success(), "{vok}");
     assert_eq!(vok["data"]["resumed"], true, "{vok}");
+    assert_eq!(vok["data"]["resumed_state"], "commit_uncertain", "{vok}");
     assert!(V2ProfileDir::new(&beta_dir).is_v2_dir());
     assert!(!beta_dir.join("pending-join-meta.json").exists());
     assert!(!pending_dir.exists());
+    assert!(!odd_keys_path.exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -5721,7 +5724,7 @@ async fn approve_pre_ack_hook_blocks_ack_and_dual_session_commit_runs_before_clo
             ca_key: &ca_kp1,
             cluster_description: "test",
             now_unix: now,
-            readiness_check: Some(Arc::new(|_, _| false)),
+            readiness_check: Arc::new(|_, _| false),
             clock: None,
         },
         |admin_sas, _| async move {
@@ -5776,7 +5779,7 @@ async fn approve_pre_ack_hook_blocks_ack_and_dual_session_commit_runs_before_clo
             ca_key: &ca_kp2,
             cluster_description: "test",
             now_unix: now,
-            readiness_check: None,
+            readiness_check: Arc::new(|_, _| true),
             clock: None,
         },
         |admin_sas, _| async move {
@@ -7784,4 +7787,265 @@ async fn live_invite_clock_and_startup_x25519_mirror_reconciliation() {
         "live clock past readiness window must block issuance: {res:?}"
     );
     assert!(srv.await.unwrap().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn join_meta_validation_transient_error_and_move_failure_preserve_resumability() {
+    use un_agent_link::v2::write_frame;
+    use un_agent_link_protocol::onboarding::{OnboardingErrorCode, OnboardingFrame};
+
+    let now = now_unix();
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let beta_dir = dir.path().join("beta");
+    let gamma_dir = dir.path().join("gamma");
+    let mut init_opts = V2InitOptions::with_node(node("alpha"));
+    init_opts.mcp_http_enabled = false;
+    init_opts.mcp_http_port = 0;
+    init_opts.multicast = false;
+    let _ = init_v2_cluster(&alpha_dir, init_opts, now).unwrap();
+
+    // (1) Transient RateLimited error from server MUST NOT wipe pending_keys_path.
+    let bin = env!("CARGO_BIN_EXE_un-agent-link");
+    let lst = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = lst.local_addr().unwrap();
+    let mock_srv = tokio::spawn(async move {
+        let (mut sock, _) = lst.accept().await.unwrap();
+        let _ = un_agent_link::v2::read_frame(
+            &mut sock,
+            un_agent_link_protocol::onboarding::OnboardingFrameStage::PreAuth,
+            Duration::from_secs(5),
+        )
+        .await;
+        let _ = write_frame(
+            &mut sock,
+            &OnboardingFrame::Error {
+                code: OnboardingErrorCode::RateLimited,
+                message: "slow down".to_owned(),
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+    });
+    let g_keys = dir.path().join(".gamma.v2-join-keys.json");
+    let g_out = tokio::task::spawn_blocking({
+        let gamma_dir = gamma_dir.clone();
+        move || {
+            Command::new(bin)
+                .args([
+                    "v2",
+                    "join",
+                    "123456",
+                    "--host",
+                    &addr.to_string(),
+                    "--dir",
+                    gamma_dir.to_str().unwrap(),
+                    "--name",
+                    "gamma",
+                    "--no-multicast",
+                    "--json",
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    let _ = mock_srv.await;
+    let gv: Value = serde_json::from_slice(&g_out.stdout).unwrap();
+    assert!(!g_out.status.success(), "{gv}");
+    assert_eq!(gv["error"]["code"], "join_failed", "{gv}");
+    assert!(
+        g_keys.exists(),
+        "transient RateLimited error must preserve pending join keys"
+    );
+
+    // (2) Prepare a valid staged profile at .beta.v2-join-pending and test metadata validation + move failure recovery.
+    enroll_peer_under_admin_ca(
+        &alpha_dir,
+        &beta_dir,
+        "beta",
+        DaemonTrustState::BootstrapSyncRequired,
+        free_port(),
+        vec![],
+        vec![],
+        now,
+    );
+    let pending_dir = dir.path().join(".beta.v2-join-pending");
+    fs::rename(&beta_dir, &pending_dir).unwrap();
+    un_agent_link::v2::save_known_peers(
+        &V2ProfileDir::new(&pending_dir).known_peers_path(),
+        &[node("alpha")],
+    )
+    .unwrap();
+    let (_, b_id, _) = load_v2_identity_and_store(&pending_dir, now).unwrap();
+    let code = "654321";
+    let code_sha_hex = un_agent_link_protocol::identity::to_lower_hex(
+        &un_agent_link_protocol::crypto::sha256(code.as_bytes()),
+    );
+    let real_pin_hex = un_agent_link_protocol::identity::to_lower_hex(&pubkey_sha256(&b_id.ca_pub));
+    let real_leaf_hex = un_agent_link_protocol::identity::to_lower_hex(
+        &un_agent_link_protocol::crypto::sha256(&b_id.leaf_cert_der),
+    );
+    let meta_path = pending_dir.join("pending-join-meta.json");
+    let write_meta = |state: &str, ca_hash: &str| {
+        fs::write(
+            &meta_path,
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "state": state,
+                "node_name": "beta",
+                "admin_node": "alpha",
+                "invite_code_sha256": code_sha_hex,
+                "ca_pubkey_hash_hex": ca_hash,
+                "cluster_id_hex": b_id.cluster_id.to_hex(),
+                "leaf_cert_sha256_hex": real_leaf_hex,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    };
+    let run_join = || {
+        let out = Command::new(bin)
+            .args([
+                "v2",
+                "join",
+                code,
+                "--host",
+                "127.0.0.1:1",
+                "--dir",
+                beta_dir.to_str().unwrap(),
+                "--name",
+                "beta",
+                "--no-multicast",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.success(), v)
+    };
+
+    // Unknown state MUST be rejected.
+    write_meta("mystery_state", &real_pin_hex);
+    let (ok, v) = run_join();
+    assert!(!ok && v["error"]["code"] == "pending_join_corrupt", "{v}");
+
+    // `staged` (never attempted EnrollCommit) MUST be rejected.
+    write_meta("staged", &real_pin_hex);
+    let (ok, v) = run_join();
+    assert!(
+        !ok && v["error"]["code"] == "pending_join_uncommitted",
+        "{v}"
+    );
+
+    // Mismatched ca_pubkey_hash_hex MUST be rejected even without --ca-pin.
+    write_meta("confirmed", &"22".repeat(32));
+    let (ok, v) = run_join();
+    assert!(!ok && v["error"]["code"] == "pending_join_mismatch", "{v}");
+
+    // Non-empty target dir rejection MUST leave pending-join-meta.json intact.
+    write_meta("confirmed", &real_pin_hex);
+    fs::create_dir_all(beta_dir.join("blocker")).unwrap();
+    let (ok, v) = run_join();
+    assert!(!ok && v["error"]["code"] == "invalid_dir", "{v}");
+    assert!(
+        meta_path.exists(),
+        "pending-join-meta.json must remain intact after failed final move"
+    );
+
+    // Remove blocker and retry: succeeds with resumed_state = "confirmed".
+    fs::remove_dir_all(&beta_dir).unwrap();
+    let (ok, v) = run_join();
+    assert!(ok, "{v}");
+    assert_eq!(v["data"]["resumed"], true, "{v}");
+    assert_eq!(v["data"]["resumed_state"], "confirmed", "{v}");
+    assert!(!beta_dir.join("pending-join-meta.json").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invite_drain_reports_unsettled_pending_connection_instead_of_acl_reloaded_true() {
+    use un_agent_link::v2::{
+        InviteJoinerParams, call_admin_ipc_invite, run_invite_joiner_tcp_with_artifacts,
+    };
+    use un_agent_link_protocol::onboarding::{InviteMode, normalize_invite_code};
+
+    let now = now_unix();
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let mut init_opts = V2InitOptions::with_node(node("alpha"));
+    init_opts.mcp_http_enabled = false;
+    init_opts.mcp_http_port = 0;
+    init_opts.multicast = false;
+    let summary = init_v2_cluster(&alpha_dir, init_opts, now).unwrap();
+    let cluster_id = parse_cluster_id_hex(&summary.cluster_id_hex);
+    let bus = InMemoryBus::new(cluster_id);
+    let alpha_net = Arc::new(
+        bus.register_node(
+            node("alpha"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    alpha_net.set_active_issuer(true).unwrap();
+    let alpha_d = start_v2_daemon_with_in_memory(
+        &alpha_dir,
+        alpha_net,
+        V2DaemonOptions {
+            clock: Arc::new(move || now),
+            ..V2DaemonOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    let ipc_path = V2ProfileDir::new(&alpha_dir).ipc_path();
+    let (tx, rx) = tokio::sync::oneshot::channel::<(std::net::SocketAddr, String, [u8; 32])>();
+    let tx_opt = std::sync::Mutex::new(Some(tx));
+    let inv_task = tokio::task::spawn_blocking(move || {
+        call_admin_ipc_invite(&ipc_path, "127.0.0.1:0".to_owned(), 5, 1, |ev| {
+            if ev["event"] == "listening"
+                && let Some(t) = tx_opt.lock().unwrap().take()
+            {
+                let addr = ev["listen"].as_str().unwrap().parse().unwrap();
+                let code = ev["invite_code"].as_str().unwrap().to_owned();
+                let pin_hex = ev["ca_pubkey_hash_hex"].as_str().unwrap();
+                let pin: [u8; 32] = un_agent_link::v2::floor::decode_hex_fixed(pin_hex).unwrap();
+                let _ = t.send((addr, code, pin));
+            }
+        })
+    });
+    let (addr, code, pin) = rx.await.unwrap();
+    // Hold one idle TCP socket open so drain expires with pending_connections > 0.
+    let _stalled = TcpStream::connect(addr).await.unwrap();
+    let mut join_sock = TcpStream::connect(addr).await.unwrap();
+    let j_ed = Ed25519Keypair::generate().unwrap();
+    let j_x = X25519Secret::generate().unwrap();
+    let norm = normalize_invite_code(&code).unwrap();
+    let _ = run_invite_joiner_tcp_with_artifacts(
+        &mut join_sock,
+        InviteJoinerParams {
+            invite_id: None,
+            mode: InviteMode::SingleUse {
+                ca_pubkey_hash: Some(pin),
+            },
+            code: &norm,
+            joiner_node: node("beta"),
+            joiner_ed_key: &j_ed,
+            joiner_enc_x25519_pub: j_x.public_bytes(),
+            now_unix: now,
+        },
+    )
+    .await
+    .unwrap();
+    let done = inv_task.await.unwrap().unwrap();
+    assert_eq!(done["acl_reloaded"], false, "{done}");
+    assert!(
+        done["pending_connections"].as_u64().unwrap_or(0) >= 1,
+        "expected pending_connections >= 1 when stalled socket hits drain cap: {done}"
+    );
+    drop(_stalled);
+    alpha_d.shutdown().await;
 }

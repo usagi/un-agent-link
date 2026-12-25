@@ -14,9 +14,9 @@ use tokio::net::{TcpListener, TcpStream};
 use un_agent_link::v2::{
     ApproveAdminParams, ArtifactJournalConfig, CLI_CONTRACT_VERSION, DaemonIdentity, InboundAction,
     InviteIssuerParams, InviteJoinerParams, V2DaemonRuntime, V2Store, WorkerJsonResponse,
-    build_doctor_v2_report, load_reload_backoff, run_approve_admin_tcp, run_approve_waiter_tcp,
-    run_invite_issuer_tcp, run_invite_joiner_tcp, save_reload_backoff, should_auto_renew,
-    spawn_in_memory_workers,
+    build_doctor_v2_report, load_reload_backoff, run_approve_admin_tcp_offline,
+    run_approve_waiter_tcp, run_invite_issuer_tcp, run_invite_joiner_tcp, save_reload_backoff,
+    should_auto_renew, spawn_in_memory_workers,
 };
 use un_agent_link_protocol::cert::{
     LeafExtV2, LeafIssueParams, VerifiedRecipient, generate_ca, issue_leaf_cert, verify_leaf_cert,
@@ -1094,7 +1094,7 @@ async fn tcp_onboarding_invite_and_attempt_capped_sas_approve() {
 
     let mut admin_sock = TcpStream::connect(addr2).await.unwrap();
     let ca_kp2 = Ed25519Keypair::from_seed(ca_key_bytes2);
-    let approved_name = run_approve_admin_tcp(
+    let approved_name = run_approve_admin_tcp_offline(
         &mut admin_sock,
         admin_store.clone(),
         ApproveAdminParams {
@@ -1105,7 +1105,7 @@ async fn tcp_onboarding_invite_and_attempt_capped_sas_approve() {
             ca_key: &ca_kp2,
             cluster_description: "test cluster",
             now_unix: NOW,
-            readiness_check: None,
+            readiness_check: Arc::new(|_, _| true),
             clock: None,
         },
         |admin_sas, _joiner| async move {
