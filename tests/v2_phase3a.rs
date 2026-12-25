@@ -917,6 +917,8 @@ fn two_phase_renewal_issuer_and_node_state() {
     let ca = Ed25519Keypair::generate().unwrap();
     let mut s = open_fresh(&dir, &ca, "alpha-admin", DaemonTrustState::Healthy);
     s.mark_initialized().unwrap();
+    let ep = IssuerEpochV2::sign(&ca, cluster_id(), 1, node("alpha-admin"), NOW).unwrap();
+    s.promote_active_issuer(ep).unwrap();
 
     let old_ser = serial(10);
     let new_iss = make_issuance(&ca, "node-b", 11, 1, NOW + 86_400);
@@ -1527,6 +1529,8 @@ fn uncommitted_renewal_timeout_revokes_new_cert_serial_not_old() {
     let ca = Ed25519Keypair::generate().unwrap();
     let mut s = open_fresh(&dir, &ca, "alpha-admin", DaemonTrustState::Healthy);
     s.mark_initialized().unwrap();
+    let ep = IssuerEpochV2::sign(&ca, cluster_id(), 1, node("alpha-admin"), NOW).unwrap();
+    s.promote_active_issuer(ep).unwrap();
 
     let old_ser = serial(20);
     let new_iss = make_issuance(&ca, "node-r", 21, 1, NOW + 86_400);
@@ -1667,6 +1671,8 @@ fn replacement_renewal_after_new_serial_revoked_and_deterministic_ttl() {
     let ca = Ed25519Keypair::generate().unwrap();
     let mut s = open_fresh(&dir, &ca, "alpha-admin", DaemonTrustState::Healthy);
     s.mark_initialized().unwrap();
+    let ep = IssuerEpochV2::sign(&ca, cluster_id(), 1, node("alpha-admin"), NOW).unwrap();
+    s.promote_active_issuer(ep).unwrap();
 
     let old_ser = serial(40);
     let iss1 = make_issuance(&ca, "node-r", 41, 1, NOW + 86_400);
@@ -1931,6 +1937,8 @@ fn archived_renewal_id_rejected_multipage_inbox_atomic_artifact_outbox_and_reten
     let ca = Ed25519Keypair::generate().unwrap();
     let mut s = open_fresh(&dir, &ca, "node-a", DaemonTrustState::Healthy);
     s.mark_initialized().unwrap();
+    let ep = IssuerEpochV2::sign(&ca, cluster_id(), 1, node("node-a"), NOW).unwrap();
+    s.promote_active_issuer(ep).unwrap();
 
     // 1. Archived renewal_id A stays rejected even after replacement renewal B expires & is revoked.
     let old_ser = serial(60);

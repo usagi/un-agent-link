@@ -1780,11 +1780,10 @@ impl V2DaemonRuntime {
                         let detail = latest_issuer_epoch_cbor(&s);
                         (AckStatus::Rejected, AckSubcode::NotActiveIssuer, detail)
                     } else {
-                        match s.record_issuer_renewal_commit_with_handover(
+                        match s.record_issuer_renewal_commit(
                             &sender,
                             commit.renewal_id,
                             sender_cert_sha,
-                            &opened.sender_cert,
                             now_unix,
                         ) {
                             Ok(_) => (AckStatus::Ok, AckSubcode::None, Vec::new()),
@@ -1795,6 +1794,15 @@ impl V2DaemonRuntime {
                             | Err(V2StoreError::Floor(_))
                             | Err(V2StoreError::Io(_)) => {
                                 (AckStatus::Overloaded, AckSubcode::None, Vec::new())
+                            }
+                            Err(V2StoreError::InvalidInput(_))
+                                if s.is_prior_other_issuer_renewal(
+                                    &sender,
+                                    opened.sender_cert.serial,
+                                ) =>
+                            {
+                                let detail = latest_issuer_epoch_cbor(&s);
+                                (AckStatus::Rejected, AckSubcode::NotActiveIssuer, detail)
                             }
                             Err(_) => (AckStatus::Rejected, AckSubcode::IdConflict, Vec::new()),
                         }
@@ -2023,6 +2031,18 @@ impl V2DaemonRuntime {
         let mut failed = 0usize;
         let mut errors = Vec::new();
         for item in due {
+            // Do not revoke an S2 certificate if a CA-signed predecessor revocation already
+            // proves this renewal commit succeeded (e.g., on issuer failback).
+            if item.target_is_new_serial
+                && s.has_signed_renewal_commit_revocation(
+                    &item.node_name,
+                    item.old_cert_serial,
+                    &item.renewal_id,
+                    &item.new_cert_sha256,
+                )
+            {
+                continue;
+            }
             let reason = if item.target_is_new_serial {
                 "uncommitted renewal certificate expired".to_owned()
             } else {
