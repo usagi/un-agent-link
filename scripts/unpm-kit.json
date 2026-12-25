@@ -1,13 +1,13 @@
 {
   "schema": 2,
-  "manager": "2.0.0",
+  "manager": "2.6.2",
   "archives": {
-    "un-packagemanager-2.0.0-windows-x86_64.zip": "9c89b4756b7002c9b18feefccc90aaf905dc70870238d232fd05dd59a53216e3",
-    "un-packagemanager-2.0.0-linux-x86_64.tar.gz": "522c1276c353f54a2ac725fee4105a6efee1b216b888cae293c5b1927a4f88e0"
+    "un-packagemanager-2.6.2-windows-x86_64.zip": "5b0d42aff528237434f1421f4a618fd1c07000fc1b1841e07535b465c6b9607b",
+    "un-packagemanager-2.6.2-linux-x86_64.tar.gz": "31d37e2e405cbfb2b4cc1f756bad70f618d90695bf8cbc419187d77b5dcd7dfe"
   },
   "files": {
-    "un-packagemanager.exe": "108811c4a67bd4f0109b35138fa02b6fe55bd6aa6e68286f3fb4f42499e286ab",
-    "UNPM-NOTICES.md": "95a7def3920caff8110f96096c0d2c9bd997a3addb183fb105cae6cb116e628d",
-    "un-packagemanager": "c1b5db890d405c5cd6a49d6449a90787fc24d6ebb26de3fe07f320febf2dee09"
+    "un-packagemanager.exe": "d34146d6bde751467472f17ad78c1e2fe8d4e693cf677bffa895342aac55573c",
+    "UNPM-NOTICES.md": "4b4afd14417a05674016a351a03d58a774294cd1d5ea78a36a7bd37169603c11",
+    "un-packagemanager": "bcc99e89b3bd1371b13e1bd259cbead7d7a90afb86fa01216bfccc63ae16d1ec"
   }
 }
