@@ -202,6 +202,7 @@ struct McpSession {
 struct SessionRegistry {
     sessions: BTreeMap<String, McpSession>,
     active_leases: BTreeSet<String>,
+    closing: bool,
 }
 
 impl SessionRegistry {
@@ -209,6 +210,7 @@ impl SessionRegistry {
         Self {
             sessions: BTreeMap::new(),
             active_leases: BTreeSet::new(),
+            closing: false,
         }
     }
 
@@ -454,6 +456,7 @@ impl McpHttpHandle {
                 .sessions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
+            reg.closing = true;
             let ids: Vec<String> = reg.sessions.keys().cloned().collect();
             let mut all = Vec::new();
             for id in ids {
@@ -1453,62 +1456,66 @@ async fn handle_post(
                     Err((401u16, "Unauthorized", "unauthorized"))
                 } else {
                     let mut reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
-                    let agent_count = reg
-                        .sessions
-                        .values()
-                        .filter(|s| s.agent == auth.agent)
-                        .count();
-                    if agent_count >= shared.cfg.max_sessions_per_agent {
-                        Err((429u16, "Too Many Requests", "session limit reached"))
-                    } else if let Ok(sid_bytes) = random_bytes::<16>() {
-                        let new_sid = to_lower_hex(&sid_bytes);
-                        match reg.allocate_lease(&auth.agent) {
-                            Ok(default_mb) => {
-                                let default_mb_str = default_mb.as_str().to_owned();
-                                let default_slot_id = default_mb_str
-                                    .rsplit('/')
-                                    .next()
-                                    .unwrap_or("default")
-                                    .to_owned();
-                                let mut slots = BTreeMap::new();
-                                slots.insert(
-                                    default_slot_id.clone(),
-                                    ConversationSlot {
-                                        slot_id: default_slot_id.clone(),
-                                        mailbox_id: default_mb,
-                                        thread_id: None,
-                                        banner: None,
-                                    },
-                                );
-                                let (sse_tx, sse_rx) = mpsc::channel(32);
-                                let (shutdown_tx, shutdown_rx) = watch::channel(false);
-                                reg.sessions.insert(
-                                    new_sid.clone(),
-                                    McpSession {
-                                        token_id: auth.token_id.clone(),
-                                        agent: auth.agent.clone(),
-                                        endpoint: endpoint.to_owned(),
-                                        state: LogicalSessionState::Initializing,
-                                        created_at: now,
-                                        last_activity_at: now,
-                                        active_streams: 0,
-                                        default_slot_id,
-                                        slots,
-                                        sse_tx,
-                                        sse_rx: Some(sse_rx),
-                                        shutdown_tx,
-                                        shutdown_rx,
-                                    },
-                                );
-                                if let Some(ref rt) = shared.runtime {
-                                    rt.register_local_mailbox(&default_mb_str);
-                                }
-                                Ok(new_sid)
-                            }
-                            Err(_) => Err((503, "Service Unavailable", "lease pool exhausted")),
-                        }
+                    if reg.closing || *shared.server_shutdown_rx.borrow() {
+                        Err((503u16, "Service Unavailable", "server shutting down"))
                     } else {
-                        Err((500, "Internal Server Error", "csprng failure"))
+                        let agent_count = reg
+                            .sessions
+                            .values()
+                            .filter(|s| s.agent == auth.agent)
+                            .count();
+                        if agent_count >= shared.cfg.max_sessions_per_agent {
+                            Err((429u16, "Too Many Requests", "session limit reached"))
+                        } else if let Ok(sid_bytes) = random_bytes::<16>() {
+                            let new_sid = to_lower_hex(&sid_bytes);
+                            match reg.allocate_lease(&auth.agent) {
+                                Ok(default_mb) => {
+                                    let default_mb_str = default_mb.as_str().to_owned();
+                                    let default_slot_id = default_mb_str
+                                        .rsplit('/')
+                                        .next()
+                                        .unwrap_or("default")
+                                        .to_owned();
+                                    let mut slots = BTreeMap::new();
+                                    slots.insert(
+                                        default_slot_id.clone(),
+                                        ConversationSlot {
+                                            slot_id: default_slot_id.clone(),
+                                            mailbox_id: default_mb,
+                                            thread_id: None,
+                                            banner: None,
+                                        },
+                                    );
+                                    let (sse_tx, sse_rx) = mpsc::channel(32);
+                                    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+                                    reg.sessions.insert(
+                                        new_sid.clone(),
+                                        McpSession {
+                                            token_id: auth.token_id.clone(),
+                                            agent: auth.agent.clone(),
+                                            endpoint: endpoint.to_owned(),
+                                            state: LogicalSessionState::Initializing,
+                                            created_at: now,
+                                            last_activity_at: now,
+                                            active_streams: 0,
+                                            default_slot_id,
+                                            slots,
+                                            sse_tx,
+                                            sse_rx: Some(sse_rx),
+                                            shutdown_tx,
+                                            shutdown_rx,
+                                        },
+                                    );
+                                    if let Some(ref rt) = shared.runtime {
+                                        rt.register_local_mailbox(&default_mb_str);
+                                    }
+                                    Ok(new_sid)
+                                }
+                                Err(_) => Err((503, "Service Unavailable", "lease pool exhausted")),
+                            }
+                        } else {
+                            Err((500, "Internal Server Error", "csprng failure"))
+                        }
                     }
                 }
             }
@@ -2026,6 +2033,9 @@ fn tool_announce(
     let (slot, local_node) = {
         let mut reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let slot = if new_session {
+            if reg.closing || *shared.server_shutdown_rx.borrow() {
+                return tool_err("server shutting down");
+            }
             // Re-verify session existence and slot cap BEFORE allocating a lease.
             let Some(slot_count) = reg.sessions.get(sid).map(|s| s.slots.len()) else {
                 return tool_err("session not found");
@@ -2862,4 +2872,87 @@ fn b64_decode(input: &str) -> Result<Vec<u8>, ()> {
         out.push(((c2 & 0x03) << 6) | c3);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn shutdown_rejects_initialize_with_503_and_zero_leases() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = un_agent_link_protocol::crypto::Ed25519Keypair::generate().unwrap();
+        let mut store = V2Store::open(
+            dir.path().join("ual-v2.sqlite3"),
+            dir.path().join("trust-floor.json"),
+            un_agent_link_protocol::identity::ClusterId([0x77; 16]),
+            NodeName::parse("alpha").unwrap(),
+            ca.public_bytes(),
+            un_agent_link_protocol::state::DaemonTrustState::Healthy,
+        )
+        .unwrap();
+        store.mark_initialized().unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut tokens = TokenStore::open(dir.path().join("mcp-tokens.json")).unwrap();
+        let (rec, _tok) = tokens
+            .issue_token("default", "claude", port, 1_800_000_000)
+            .unwrap();
+        let saved = SavedSessionsStore::open(dir.path().join("saved-sessions.json")).unwrap();
+        let mut cfg = McpHttpConfig::loopback_default("default", dir.path().join("artifacts"));
+        cfg.port = port;
+        let mut handle = McpHttpServer::bind(
+            cfg,
+            Arc::new(Mutex::new(store)),
+            Arc::new(Mutex::new(tokens)),
+            Arc::new(Mutex::new(saved)),
+            Arc::new(|| 1_800_000_000),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let shared = handle.shared.clone();
+        handle.shutdown();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (server_res, client_res) = tokio::join!(listener.accept(), TcpStream::connect(addr));
+        let (server_stream, _) = server_res.unwrap();
+        let mut client_stream = client_res.unwrap();
+        let auth = AuthenticatedToken {
+            profile: rec.profile,
+            agent: rec.agent,
+            token_family_id: rec.token_family_id,
+            token_id: rec.token_id,
+            bound_port: rec.bound_port,
+        };
+        let body = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+        handle_post(
+            server_stream,
+            shared.clone(),
+            &auth,
+            "/mcp/claude",
+            None,
+            body,
+            false,
+            1_800_000_000,
+        )
+        .await
+        .unwrap();
+        let mut buf = Vec::new();
+        client_stream.read_to_end(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf);
+        assert!(resp.starts_with("HTTP/1.1 503 Service Unavailable"));
+        let reg = shared.sessions.lock().unwrap();
+        assert!(reg.closing);
+        assert!(reg.sessions.is_empty());
+        assert!(reg.active_leases.is_empty());
+    }
 }

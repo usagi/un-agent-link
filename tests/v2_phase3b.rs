@@ -1813,3 +1813,32 @@ async fn sse_limit_503_recovery_dirty_revoke_flush_banner_clear_and_inbox_cursor
 
     handle.shutdown();
 }
+
+#[test]
+fn saved_sessions_slot_hint_clear_matches_restore_with_thread_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut saved = SavedSessionsStore::open(dir.path().join("saved-sessions.json")).unwrap();
+    saved
+        .record_banner(
+            "default",
+            "claude",
+            Some("slot-1"),
+            Some("thread-1"),
+            "worker-role",
+            NOW,
+        )
+        .unwrap();
+    assert_eq!(
+        saved.restore_banner("default", "claude", None, Some("slot-1"), NOW + 1),
+        Some("worker-role".to_owned())
+    );
+    assert!(
+        saved
+            .clear_banner_matching("default", "claude", Some("slot-1"), None)
+            .unwrap()
+    );
+    assert_eq!(
+        saved.restore_banner("default", "claude", None, Some("slot-1"), NOW + 2),
+        None
+    );
+}

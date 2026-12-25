@@ -134,15 +134,9 @@ impl SavedSessionsStore {
         self.file
             .entries
             .iter()
-            .filter(|e| e.profile == profile && e.agent == agent && e.expires_at > now_unix)
             .find(|e| {
-                if let Some(tid) = thread_id {
-                    e.thread_id.as_deref() == Some(tid)
-                } else if let Some(hint) = slot_hint {
-                    e.slot_hint.as_deref() == Some(hint)
-                } else {
-                    e.thread_id.is_none() && e.slot_hint.is_none()
-                }
+                e.expires_at > now_unix
+                    && entry_matches_lookup(e, profile, agent, thread_id, slot_hint)
             })
             .map(|e| e.banner.clone())
     }
@@ -167,19 +161,9 @@ impl SavedSessionsStore {
         }
         let mut candidate = self.file.clone();
         let before = candidate.entries.len();
-        candidate.entries.retain(|e| {
-            if e.profile != profile || e.agent != agent {
-                return true;
-            }
-            let matched = if let Some(tid) = thread_id {
-                e.thread_id.as_deref() == Some(tid)
-            } else if let Some(hint) = slot_hint {
-                e.thread_id.is_none() && e.slot_hint.as_deref() == Some(hint)
-            } else {
-                e.thread_id.is_none() && e.slot_hint.is_none()
-            };
-            !matched
-        });
+        candidate
+            .entries
+            .retain(|e| !entry_matches_lookup(e, profile, agent, thread_id, slot_hint));
         let removed = candidate.entries.len() < before;
         if removed {
             Self::persist_file(&self.path, &candidate)?;
@@ -319,5 +303,24 @@ impl SavedSessionsStore {
             File::open(parent)?.sync_all()?;
         }
         Ok(())
+    }
+}
+
+fn entry_matches_lookup(
+    e: &SavedSessionEntry,
+    profile: &str,
+    agent: &str,
+    thread_id: Option<&str>,
+    slot_hint: Option<&str>,
+) -> bool {
+    if e.profile != profile || e.agent != agent {
+        return false;
+    }
+    if let Some(tid) = thread_id {
+        e.thread_id.as_deref() == Some(tid)
+    } else if let Some(hint) = slot_hint {
+        e.slot_hint.as_deref() == Some(hint)
+    } else {
+        e.thread_id.is_none() && e.slot_hint.is_none()
     }
 }

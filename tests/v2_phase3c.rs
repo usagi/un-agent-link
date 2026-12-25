@@ -1868,3 +1868,220 @@ fn zstd_compressed_state_sync_multipage_and_startup_renewal_maintenance() {
         DaemonTrustState::Healthy
     );
 }
+
+#[test]
+fn peer_directory_accepts_first_zero_generation_snapshot_after_observe_cert() {
+    let ca = generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400).unwrap();
+    let peer_id = make_identity(&ca, "beta", 2, false);
+    let verified =
+        verify_leaf_cert(&ca.cert_der, &peer_id.leaf_cert_der, &node("beta"), NOW).unwrap();
+    let revs = un_agent_link_protocol::state::RevocationSet::new();
+    let snap = un_agent_link_protocol::payloads::InfoSnapshotV2 {
+        snapshot_generation: 0,
+        snapshot_seq: 0,
+        snapshot_expires_at: NOW + 120,
+        node_description: "beta initial".to_owned(),
+        tags: vec!["lab".to_owned()],
+        fixed_mailboxes: vec![mb("codex")],
+        active_sessions: Vec::new(),
+        revocation_entry_count: 0,
+        revocation_set_hash: [0u8; 32],
+        issuance_event_count: 0,
+        issuance_set_hash: [0u8; 32],
+        issuer_epoch: None,
+        cert_epoch: None,
+        in_reply_to: None,
+    };
+
+    let mut dir = un_agent_link::v2::PeerDirectory::new();
+    dir.observe_cert_checked(
+        node("beta"),
+        peer_id.leaf_cert_der.clone(),
+        verified.clone(),
+        &revs,
+        NOW,
+    );
+    assert!(dir.get(&node("beta")).unwrap().snapshot.is_none());
+    assert!(dir.update_snapshot_checked(
+        node("beta"),
+        peer_id.leaf_cert_der.clone(),
+        verified.clone(),
+        snap.clone(),
+        &revs,
+        NOW + 1,
+    ));
+    assert!(dir.get(&node("beta")).unwrap().snapshot.is_some());
+    // Duplicate (0, 0) snapshot MUST be rejected once a snapshot exists.
+    assert!(!dir.update_snapshot_checked(
+        node("beta"),
+        peer_id.leaf_cert_der,
+        verified,
+        snap,
+        &revs,
+        NOW + 2,
+    ));
+}
+
+#[test]
+fn state_sync_rejects_skip_and_cursor_discontinuity_convergence() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400).unwrap();
+    let id_a = make_identity(&ca, "alpha", 1, true);
+    let rt_a = make_runtime(&dir, "alpha", id_a, DaemonTrustState::Healthy);
+    {
+        let mut s = rt_a.store.lock().unwrap();
+        s.mark_initialized().unwrap();
+        for n in 1u8..=130 {
+            let rev = RevocationEntryV2::sign(
+                &ca.keypair,
+                cluster_id(),
+                RevocationScope::Certificate,
+                node(&format!("node-{n}")),
+                None,
+                Some(serial(n)),
+                node("alpha"),
+                NOW,
+                format!("rev-{n}"),
+                NOW + 86_400,
+            )
+            .unwrap();
+            s.insert_revocation(rev, NOW).unwrap();
+        }
+    }
+
+    let id_b = make_identity(&ca, "beta", 200, false);
+    let store_b = V2Store::open(
+        dir.path().join("b.sqlite3"),
+        dir.path().join("b-floor.json"),
+        cluster_id(),
+        node("beta"),
+        ca.keypair.public_bytes(),
+        DaemonTrustState::Healthy,
+    )
+    .unwrap();
+    {
+        let mut s = store_b;
+        s.mark_initialized().unwrap();
+        // Force RecoverySyncOnly by deleting external floor marker on reopen.
+        drop(s);
+    }
+    std::fs::remove_file(dir.path().join("b-floor.json")).unwrap();
+    let store_b = V2Store::open(
+        dir.path().join("b.sqlite3"),
+        dir.path().join("b-floor.json"),
+        cluster_id(),
+        node("beta"),
+        ca.keypair.public_bytes(),
+        DaemonTrustState::Healthy,
+    )
+    .unwrap();
+    assert_eq!(store_b.trust_state(), DaemonTrustState::RecoverySyncOnly);
+    let rt_b = V2DaemonRuntime::new(
+        store_b,
+        id_b,
+        ArtifactJournalConfig::new(dir.path().join("art-b")),
+    );
+
+    let seal_req = |req: &StateSyncReqV2, nonce: [u8; 16]| -> Vec<u8> {
+        let id = rt_b.identity.read().unwrap();
+        let target = node("alpha");
+        seal_envelope(SealEnvelopeParams {
+            cluster_id: cluster_id(),
+            sender_node: &id.local_node,
+            sender_cert_der: &id.leaf_cert_der,
+            sender_key: &id.ed25519_key,
+            target: EnvelopeTarget::UnencryptedNode(&target),
+            allow_artifact_compression: false,
+            issued_at: NOW,
+            ttl_secs: Purpose::StateSync.default_ttl_secs(),
+            nonce: Some(nonce),
+            payload: &PayloadV2::StateSync(Box::new(
+                un_agent_link_protocol::payloads::StateSyncMessageV2::Request(req.clone()),
+            )),
+        })
+        .unwrap()
+        .encoded
+    };
+
+    // 1. Skip request (rev_max_entries=0, iss_max_entries=0) with divergent hashes MUST NOT verify.
+    let (rev_h, iss_h) = {
+        let s = rt_b.store.lock().unwrap();
+        (s.revocations().set_hash(), s.issuances().set_hash())
+    };
+    let skip_req = StateSyncReqV2 {
+        rev_after_digest: None,
+        rev_max_entries: 0,
+        requester_rev_set_hash: rev_h,
+        iss_after_digest: None,
+        iss_max_entries: 0,
+        requester_iss_set_hash: iss_h,
+    };
+    let skip_nonce = [0x11; 16];
+    let skip_env = seal_req(&skip_req, skip_nonce);
+    let skip_reply = match rt_a.handle_inbound_query(Purpose::StateSync, &skip_env, NOW) {
+        InboundAction::ReplyBytes(b) => b,
+        InboundAction::SilentDrop => panic!("expected skip reply"),
+    };
+    let skip_out = rt_b
+        .apply_state_sync_reply(&skip_reply, &node("alpha"), &skip_req, skip_nonce, NOW)
+        .unwrap();
+    assert!(!skip_out.hashes_match);
+    assert!(matches!(
+        rt_b.store
+            .lock()
+            .unwrap()
+            .complete_recovery_sync(false, NOW),
+        Err(un_agent_link::v2::V2StoreError::TrustStateViolation(_))
+    ));
+
+    // 2. Cursor discontinuity (skipping from page 1 to a fabricated later cursor) MUST NOT verify.
+    let p1_req = StateSyncReqV2 {
+        rev_after_digest: None,
+        rev_max_entries: 64,
+        requester_rev_set_hash: rev_h,
+        iss_after_digest: None,
+        iss_max_entries: 32,
+        requester_iss_set_hash: iss_h,
+    };
+    let p1_nonce = [0x22; 16];
+    let p1_env = seal_req(&p1_req, p1_nonce);
+    let p1_reply = match rt_a.handle_inbound_query(Purpose::StateSync, &p1_env, NOW) {
+        InboundAction::ReplyBytes(b) => b,
+        InboundAction::SilentDrop => panic!("expected p1 reply"),
+    };
+    let p1_out = rt_b
+        .apply_state_sync_reply(&p1_reply, &node("alpha"), &p1_req, p1_nonce, NOW)
+        .unwrap();
+    assert!(p1_out.rev_has_more);
+
+    // Jump straight past all remaining entries with a bogus cursor [0xFF; 32].
+    let (rev_h2, iss_h2) = {
+        let s = rt_b.store.lock().unwrap();
+        (s.revocations().set_hash(), s.issuances().set_hash())
+    };
+    let jump_req = StateSyncReqV2 {
+        rev_after_digest: Some([0xFF; 32]),
+        rev_max_entries: 64,
+        requester_rev_set_hash: rev_h2,
+        iss_after_digest: p1_out.next_iss_cursor,
+        iss_max_entries: 0,
+        requester_iss_set_hash: iss_h2,
+    };
+    let jump_nonce = [0x33; 16];
+    let jump_env = seal_req(&jump_req, jump_nonce);
+    let jump_reply = match rt_a.handle_inbound_query(Purpose::StateSync, &jump_env, NOW) {
+        InboundAction::ReplyBytes(b) => b,
+        InboundAction::SilentDrop => panic!("expected jump reply"),
+    };
+    let jump_out = rt_b
+        .apply_state_sync_reply(&jump_reply, &node("alpha"), &jump_req, jump_nonce, NOW)
+        .unwrap();
+    assert!(!jump_out.rev_has_more);
+    assert!(matches!(
+        rt_b.store
+            .lock()
+            .unwrap()
+            .complete_recovery_sync(false, NOW),
+        Err(un_agent_link::v2::V2StoreError::TrustStateViolation(_))
+    ));
+}

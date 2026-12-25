@@ -217,7 +217,9 @@ impl PeerDirectory {
         let incoming_ord = (snapshot.snapshot_generation, snapshot.snapshot_seq);
         if let Some(existing) = self.peers.get_mut(&node) {
             let keep_new_cert = leaf_cert.ext.cert_seq >= existing.leaf_cert.ext.cert_seq;
-            if incoming_ord <= (existing.snapshot_generation, existing.snapshot_seq) {
+            if existing.snapshot.is_some()
+                && incoming_ord <= (existing.snapshot_generation, existing.snapshot_seq)
+            {
                 if keep_new_cert {
                     existing.leaf_cert_der = leaf_cert_der;
                     existing.leaf_cert = leaf_cert;
@@ -269,7 +271,9 @@ impl PeerDirectory {
         );
         let incoming_ord = (snapshot.snapshot_generation, snapshot.snapshot_seq);
         if let Some(existing) = self.peers.get_mut(&node) {
-            if incoming_ord <= (existing.snapshot_generation, existing.snapshot_seq) {
+            if existing.snapshot.is_some()
+                && incoming_ord <= (existing.snapshot_generation, existing.snapshot_seq)
+            {
                 return false;
             }
             existing.snapshot_generation = incoming_ord.0;
@@ -317,9 +321,51 @@ pub struct MaintenanceReport {
 struct SyncCycleProgress {
     rev_started_at_none: bool,
     iss_started_at_none: bool,
+    rev_scanned: bool,
+    iss_scanned: bool,
+    expected_rev_cursor: Option<[u8; 32]>,
+    expected_iss_cursor: Option<[u8; 32]>,
     total_inserted_rev: usize,
     total_inserted_iss: usize,
     had_error: bool,
+}
+
+struct ReplayPermitGuard<'a> {
+    cache: &'a Mutex<ReplayCache>,
+    permit: Option<ReplayPermit>,
+}
+
+impl<'a> ReplayPermitGuard<'a> {
+    fn new(cache: &'a Mutex<ReplayCache>, permit: ReplayPermit) -> Self {
+        Self {
+            cache,
+            permit: Some(permit),
+        }
+    }
+
+    fn as_ref(&self) -> &ReplayPermit {
+        self.permit.as_ref().expect("replay permit active")
+    }
+
+    fn finish(mut self, outcome: CachedOutcome) {
+        if let Some(permit) = self.permit.take() {
+            self.cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .finish(permit, outcome);
+        }
+    }
+}
+
+impl Drop for ReplayPermitGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(permit) = self.permit.take() {
+            self.cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cancel(permit);
+        }
+    }
 }
 
 pub type SseNotifier = Arc<dyn Fn(&str, &str) + Send + Sync>;
@@ -843,78 +889,72 @@ impl V2DaemonRuntime {
                 Err(e) => return Err(V2StoreError::Protocol(e.error)),
             }
         };
-        let opened = match open_verified(verified, &permit, None, now_unix) {
-            Ok(o) => o,
-            Err(e) => {
-                self.replay_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .cancel(permit);
-                return Err(V2StoreError::Protocol(e.error));
-            }
-        };
+        let permit_guard = ReplayPermitGuard::new(&self.replay_cache, permit);
+        let opened = open_verified(verified, permit_guard.as_ref(), None, now_unix)
+            .map_err(|e| V2StoreError::Protocol(e.error))?;
         let bundle = match opened.payload {
             PayloadV2::StateSync(msg) => match *msg {
                 StateSyncMessageV2::Bundle(b) => *b,
                 StateSyncMessageV2::Request(_) => {
-                    self.replay_cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .cancel(permit);
                     return Err(V2StoreError::InvalidInput("expected StateSyncBundleV2"));
                 }
             },
             _ => {
-                self.replay_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .cancel(permit);
                 return Err(V2StoreError::InvalidInput(
                     "unexpected payload in state_sync reply",
                 ));
             }
         };
-        let validated =
-            match bundle.validate_against_request(sent_req, expected_nonce, &ca_pub, cluster_id) {
-                Ok(v) => v,
-                Err(e) => {
-                    self.replay_cache
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .cancel(permit);
-                    return Err(V2StoreError::Protocol(e));
-                }
-            };
+        let validated = bundle
+            .validate_against_request(sent_req, expected_nonce, &ca_pub, cluster_id)
+            .map_err(V2StoreError::Protocol)?;
 
         // Persist valid CA-signed records even if bundle carried a partial error (§8.3).
         let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        let mut inserted_issuances = 0usize;
-        for ev in validated.valid_iss_events {
-            if s.insert_issuance(ev)? {
-                inserted_issuances += 1;
+        let persist_res: Result<(usize, usize), V2StoreError> = (|| {
+            let mut inserted_issuances = 0usize;
+            for ev in validated.valid_iss_events {
+                if s.insert_issuance(ev)? {
+                    inserted_issuances += 1;
+                }
             }
-        }
-        let mut inserted_revocations = 0usize;
-        for rev in validated.valid_rev_entries {
-            if s.insert_revocation(rev, now_unix)? == RevocationInsertResult::Inserted {
-                inserted_revocations += 1;
+            let mut inserted_revocations = 0usize;
+            for rev in validated.valid_rev_entries {
+                if s.insert_revocation(rev, now_unix)? == RevocationInsertResult::Inserted {
+                    inserted_revocations += 1;
+                }
             }
-        }
-        if let Some(ie) = validated.valid_issuer_epoch {
-            s.insert_issuer_epoch(ie)?;
-        }
-        if let Some(ce) = validated.valid_cert_epoch {
-            s.insert_cert_epoch(ce)?;
-        }
-        if let Some(cp) = validated.valid_checkpoint {
-            let is_newer = s.latest_checkpoint().is_none_or(|cur| {
-                cp.issued_at > cur.issued_at
-                    || (cp.issued_at == cur.issued_at && cp.entry_count >= cur.entry_count)
-            });
-            if is_newer {
-                s.insert_revocation_checkpoint(cp)?;
+            if let Some(ie) = validated.valid_issuer_epoch {
+                s.insert_issuer_epoch(ie)?;
             }
-        }
+            if let Some(ce) = validated.valid_cert_epoch {
+                s.insert_cert_epoch(ce)?;
+            }
+            if let Some(cp) = validated.valid_checkpoint {
+                let is_newer = s.latest_checkpoint().is_none_or(|cur| {
+                    cp.issued_at > cur.issued_at
+                        || (cp.issued_at == cur.issued_at && cp.entry_count >= cur.entry_count)
+                });
+                if is_newer {
+                    s.insert_revocation_checkpoint(cp)?;
+                }
+            }
+            Ok((inserted_revocations, inserted_issuances))
+        })();
+        let (inserted_revocations, inserted_issuances) = match persist_res {
+            Ok(counts) => counts,
+            Err(e) => {
+                if let Some(entry) = self
+                    .sync_cycles
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(expected_peer)
+                {
+                    entry.had_error = true;
+                }
+                return Err(e);
+            }
+        };
         let hashes_match = s.revocations().set_hash() == bundle.rev_set_hash
             && s.issuances().set_hash() == bundle.iss_set_hash;
         let pruned_hashes_match = if hashes_match {
@@ -927,20 +967,57 @@ impl V2DaemonRuntime {
         };
         let cycle_converged = {
             let mut cycles = self.sync_cycles.lock().unwrap_or_else(|e| e.into_inner());
-            let entry =
-                if sent_req.rev_after_digest.is_none() && sent_req.iss_after_digest.is_none() {
-                    let fresh = SyncCycleProgress {
-                        rev_started_at_none: true,
-                        iss_started_at_none: true,
-                        total_inserted_rev: 0,
-                        total_inserted_iss: 0,
-                        had_error: false,
-                    };
-                    cycles.insert(expected_peer.clone(), fresh);
-                    cycles.get_mut(expected_peer).expect("just inserted")
+            let restart_both = sent_req.rev_after_digest.is_none()
+                && sent_req.rev_max_entries > 0
+                && sent_req.iss_after_digest.is_none()
+                && sent_req.iss_max_entries > 0;
+            let restart_one = {
+                let cur = cycles.get(expected_peer);
+                (sent_req.rev_after_digest.is_none()
+                    && sent_req.rev_max_entries > 0
+                    && sent_req.iss_max_entries == 0
+                    && cur.is_some_and(|c| c.rev_started_at_none))
+                    || (sent_req.iss_after_digest.is_none()
+                        && sent_req.iss_max_entries > 0
+                        && sent_req.rev_max_entries == 0
+                        && cur.is_some_and(|c| c.iss_started_at_none))
+            };
+            if restart_both || restart_one {
+                cycles.insert(expected_peer.clone(), SyncCycleProgress::default());
+            }
+            let entry = cycles.entry(expected_peer.clone()).or_default();
+            if sent_req.rev_max_entries > 0 {
+                if sent_req.rev_after_digest.is_none() {
+                    entry.rev_started_at_none = true;
+                    entry.rev_scanned = !validated.rev_has_more;
+                    entry.expected_rev_cursor = validated.last_rev_digest;
+                } else if !entry.rev_started_at_none
+                    || entry.expected_rev_cursor != sent_req.rev_after_digest
+                {
+                    entry.had_error = true;
                 } else {
-                    cycles.entry(expected_peer.clone()).or_default()
-                };
+                    entry.rev_scanned = !validated.rev_has_more;
+                    if validated.last_rev_digest.is_some() {
+                        entry.expected_rev_cursor = validated.last_rev_digest;
+                    }
+                }
+            }
+            if sent_req.iss_max_entries > 0 {
+                if sent_req.iss_after_digest.is_none() {
+                    entry.iss_started_at_none = true;
+                    entry.iss_scanned = !validated.iss_has_more;
+                    entry.expected_iss_cursor = validated.last_iss_digest;
+                } else if !entry.iss_started_at_none
+                    || entry.expected_iss_cursor != sent_req.iss_after_digest
+                {
+                    entry.had_error = true;
+                } else {
+                    entry.iss_scanned = !validated.iss_has_more;
+                    if validated.last_iss_digest.is_some() {
+                        entry.expected_iss_cursor = validated.last_iss_digest;
+                    }
+                }
+            }
             entry.total_inserted_rev = entry
                 .total_inserted_rev
                 .saturating_add(inserted_revocations);
@@ -951,9 +1028,12 @@ impl V2DaemonRuntime {
             let exact_match = hashes_match
                 && !validated.rev_has_more
                 && !validated.iss_has_more
-                && validated.page_error.is_none();
+                && validated.page_error.is_none()
+                && !entry.had_error;
             let full_scan_done = entry.rev_started_at_none
                 && entry.iss_started_at_none
+                && entry.rev_scanned
+                && entry.iss_scanned
                 && !validated.rev_has_more
                 && !validated.iss_has_more
                 && !entry.had_error
@@ -969,17 +1049,11 @@ impl V2DaemonRuntime {
             s.mark_verified_sync_completed()?;
         }
         drop(s);
-        self.replay_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .finish(
-                permit,
-                CachedOutcome {
-                    status: AckStatus::Ok,
-                    subcode: AckSubcode::None,
-                    detail_cbor: Vec::new(),
-                },
-            );
+        permit_guard.finish(CachedOutcome {
+            status: AckStatus::Ok,
+            subcode: AckSubcode::None,
+            detail_cbor: Vec::new(),
+        });
         Ok(StateSyncStepOutcome {
             inserted_revocations,
             inserted_issuances,

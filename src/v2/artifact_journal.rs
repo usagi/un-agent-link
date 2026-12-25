@@ -195,11 +195,16 @@ fn reserve_artifact_row(
         if stored_sha != artifact.sha256 {
             return Ok(ReserveResult::Early(ArtifactStoreOutcome::IdConflict));
         }
+        if stored_sender != sender_node.as_str() {
+            return Ok(ReserveResult::Early(ArtifactStoreOutcome::IdConflict));
+        }
+        let req_outbound_target = outbound_target.map(NodeName::as_str);
+        if req_outbound_target.is_some() && stored_outbound_target.as_deref() != req_outbound_target
+        {
+            return Ok(ReserveResult::Early(ArtifactStoreOutcome::IdConflict));
+        }
         if state == "committed" {
-            let effective_target = outbound_target
-                .map(NodeName::as_str)
-                .or(stored_outbound_target.as_deref());
-            if let Some(target) = effective_target {
+            if let Some(target) = req_outbound_target {
                 insert_artifact_outbox_tx(
                     &tx,
                     target,
@@ -223,14 +228,12 @@ fn reserve_artifact_row(
         if state == "file_ready" {
             let stored_size = u64::try_from(stored_size_i64)
                 .map_err(|_| V2StoreError::Corrupt("negative stored artifact size"))?;
-            let effective_target =
-                stored_outbound_target.or_else(|| outbound_target.map(|t| t.as_str().to_owned()));
             return Ok(ReserveResult::ResumeFileReady {
                 stored_sender,
                 opaque_name,
                 stored_sha,
                 stored_size,
-                stored_outbound_target: effective_target,
+                stored_outbound_target,
             });
         }
         return Ok(ReserveResult::Early(ArtifactStoreOutcome::InProgress));

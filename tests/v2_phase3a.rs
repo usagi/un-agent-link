@@ -2079,3 +2079,94 @@ fn archived_renewal_id_rejected_multipage_inbox_atomic_artifact_outbox_and_reten
     let report2 = s.prune_expired_records(&art_cfg, NOW + 6_000, 100).unwrap();
     assert_eq!(report2.pruned_artifacts, 1);
 }
+
+#[test]
+fn artifact_sender_and_direction_mismatch_returns_id_conflict_without_outbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ed25519Keypair::generate().unwrap();
+    let mut s = open_fresh(&dir, &ca, "node-a", DaemonTrustState::Healthy);
+    s.mark_initialized().unwrap();
+    let art_cfg = ArtifactJournalConfig::new(dir.path().join("artifacts"));
+    let req_id = rid("0123456789abcdef0123456789abcdef");
+
+    s.create_local_ask_with_retry(AskRetryRequest {
+        profile: "default",
+        agent: "codex",
+        retry_key: None,
+        request_id: &req_id,
+        transfer_id: [0xE1; 16],
+        target_node: &node("node-b"),
+        from_mailbox_id: &mb("codex"),
+        to_mailbox_id: &mb("claude"),
+        body_utf8: "request for artifact",
+        from_banner: None,
+        ttl_secs: 60,
+        now_unix: NOW,
+    })
+    .unwrap();
+
+    let bytes = b"shared-artifact-payload".to_vec();
+    let art = ArtifactV2 {
+        request_id: req_id.clone(),
+        safe_filename: SafeFilename::parse("same.bin").unwrap(),
+        sha256: sha256(&bytes),
+        content: bytes,
+    };
+    let shared = std::sync::Mutex::new(s);
+
+    // Store inbound artifact sent by peer node-b (no outbound target).
+    assert!(matches!(
+        un_agent_link::v2::stage_and_commit_artifact_with_outbox_shared(
+            &shared,
+            &art_cfg,
+            &node("node-b"),
+            &node("node-a"),
+            &art,
+            None,
+            NOW,
+        )
+        .unwrap(),
+        ArtifactStoreOutcome::Committed(_)
+    ));
+
+    // Inbound duplicate retry from node-b returns Duplicate and creates no outbound outbox row.
+    assert!(matches!(
+        un_agent_link::v2::stage_and_commit_artifact_with_outbox_shared(
+            &shared,
+            &art_cfg,
+            &node("node-b"),
+            &node("node-a"),
+            &art,
+            None,
+            NOW + 1,
+        )
+        .unwrap(),
+        ArtifactStoreOutcome::Duplicate(_)
+    ));
+
+    // Outbound attempt by node-a with identical asker/request/file/sha MUST return IdConflict
+    // and MUST NOT enqueue an outbound artifact outbox row.
+    assert!(matches!(
+        un_agent_link::v2::stage_and_commit_artifact_with_outbox_shared(
+            &shared,
+            &art_cfg,
+            &node("node-a"),
+            &node("node-a"),
+            &art,
+            Some(&node("node-b")),
+            NOW + 2,
+        )
+        .unwrap(),
+        ArtifactStoreOutcome::IdConflict
+    ));
+
+    let s = shared.into_inner().unwrap();
+    assert_eq!(
+        s.list_outbox_for_request(&node("node-a"), &req_id)
+            .unwrap()
+            .iter()
+            .filter(|o| o.kind == un_agent_link::v2::OutboxKind::Artifact)
+            .count(),
+        0
+    );
+}
