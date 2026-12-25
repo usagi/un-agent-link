@@ -616,19 +616,155 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
             if let Some(p) = flags.mcp_port {
                 opts.mcp_http_port = p;
             }
-            let ed_key =
-                Ed25519Keypair::generate().map_err(|e| err("keygen_failed", e.to_string()))?;
-            let x_key =
-                X25519Secret::generate().map_err(|e| err("keygen_failed", e.to_string()))?;
-            let x_pub = x_key.public_bytes();
             let parent = dir
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
             std::fs::create_dir_all(parent).map_err(|e| err("save_failed", e.to_string()))?;
+            let target_name = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.is_empty())
+                .unwrap_or("profile");
+            let pending_dir = parent.join(format!(".{target_name}.v2-join-pending"));
+
+            let commit_dir_atomic = |src: &Path, dst: &Path| -> std::io::Result<()> {
+                if dst.exists() {
+                    std::fs::remove_dir(dst)?;
+                    if let Err(e) = std::fs::rename(src, dst) {
+                        let _ = std::fs::create_dir(dst);
+                        return Err(e);
+                    }
+                    return Ok(());
+                }
+                std::fs::rename(src, dst)
+            };
+
+            // Resume a previously staged enrollment without re-contacting the issuer.
+            if V2ProfileDir::new(&pending_dir).is_v2_dir() {
+                let staged_cfg = V2NodeConfig::load(&V2ProfileDir::new(&pending_dir).config_path())
+                    .map_err(|e| err("pending_join_corrupt", e.to_string()))?;
+                if staged_cfg.node_name != node.as_str() {
+                    return Err(err(
+                        "pending_join_mismatch",
+                        format!(
+                            "pending join at '{}' belongs to node '{}', not '{}'",
+                            pending_dir.display(),
+                            staged_cfg.node_name,
+                            node.as_str()
+                        ),
+                    ));
+                }
+                commit_dir_atomic(&pending_dir, &dir).map_err(|e| {
+                    err(
+                        "save_failed",
+                        format!(
+                            "failed to move pending join '{}' into '{}': {e}",
+                            pending_dir.display(),
+                            dir.display()
+                        ),
+                    )
+                })?;
+                let (cfg_done, id_done, store_done) = load_v2_identity_and_store(&dir, now)
+                    .map_err(|e| err("load_failed", e.to_string()))?;
+                let out = json!({
+                    "dir": dir.display().to_string(),
+                    "cluster_id_hex": id_done.cluster_id.to_hex(),
+                    "ca_pubkey_hash_hex": to_lower_hex(&pubkey_sha256(&id_done.ca_pub)),
+                    "node_name": id_done.local_node.as_str(),
+                    "is_admin": cfg_done.is_admin,
+                    "trust_state": format!("{:?}", store_done.trust_state()).to_lowercase(),
+                    "mcp_http_bind": cfg_done.mcp_http_bind,
+                    "mcp_http_port": cfg_done.mcp_http_port,
+                    "resumed": true,
+                });
+                print_ok(cmd_name, out, as_json);
+                return Ok(());
+            }
+
+            // Persist joiner keys under pending_dir BEFORE connecting so retries keep identical keys.
+            std::fs::create_dir_all(&pending_dir).map_err(|e| err("save_failed", e.to_string()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    std::fs::set_permissions(&pending_dir, std::fs::Permissions::from_mode(0o700));
+            }
+            let pending_keys_path = pending_dir.join("pending-keys.json");
+            let (ed_key, x_key) = if pending_keys_path.exists() {
+                let raw = Zeroizing::new(
+                    std::fs::read(&pending_keys_path)
+                        .map_err(|e| err("pending_join_corrupt", e.to_string()))?,
+                );
+                let dto: Value = serde_json::from_slice(&raw)
+                    .map_err(|e| err("pending_join_corrupt", e.to_string()))?;
+                let ed_hex = dto["ed25519_pkcs8_hex"]
+                    .as_str()
+                    .ok_or_else(|| err("pending_join_corrupt", "missing ed25519 key".to_owned()))?;
+                let x_hex = dto["x25519_secret_hex"]
+                    .as_str()
+                    .ok_or_else(|| err("pending_join_corrupt", "missing x25519 key".to_owned()))?;
+                let ed_der = Zeroizing::new(
+                    (0..ed_hex.len())
+                        .step_by(2)
+                        .map(|i| u8::from_str_radix(&ed_hex[i..i + 2], 16))
+                        .collect::<Result<Vec<u8>, _>>()
+                        .map_err(|e| err("pending_join_corrupt", e.to_string()))?,
+                );
+                let x_vec = Zeroizing::new(
+                    (0..x_hex.len())
+                        .step_by(2)
+                        .map(|i| u8::from_str_radix(&x_hex[i..i + 2], 16))
+                        .collect::<Result<Vec<u8>, _>>()
+                        .map_err(|e| err("pending_join_corrupt", e.to_string()))?,
+                );
+                let x_arr: [u8; 32] = x_vec.as_slice().try_into().map_err(|_| {
+                    err("pending_join_corrupt", "invalid x25519 key len".to_owned())
+                })?;
+                let ed = Ed25519Keypair::from_pkcs8_der(&ed_der)
+                    .map_err(|e| err("pending_join_corrupt", e.to_string()))?;
+                (ed, X25519Secret::from_bytes(x_arr))
+            } else {
+                let ed =
+                    Ed25519Keypair::generate().map_err(|e| err("keygen_failed", e.to_string()))?;
+                let x =
+                    X25519Secret::generate().map_err(|e| err("keygen_failed", e.to_string()))?;
+                let ed_der = Zeroizing::new(ed.to_pkcs8_der());
+                let x_bytes = x.to_bytes();
+                let payload = Zeroizing::new(
+                    serde_json::to_vec(&json!({
+                        "node_name": node.as_str(),
+                        "ed25519_pkcs8_hex": to_lower_hex(&ed_der),
+                        "x25519_secret_hex": to_lower_hex(&*x_bytes),
+                    }))
+                    .map_err(|e| err("save_failed", e.to_string()))?,
+                );
+                let mut tmp = tempfile::NamedTempFile::new_in(&pending_dir)
+                    .map_err(|e| err("save_failed", e.to_string()))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    tmp.as_file()
+                        .set_permissions(std::fs::Permissions::from_mode(0o600))
+                        .map_err(|e| err("save_failed", e.to_string()))?;
+                }
+                std::io::Write::write_all(&mut tmp, &payload)
+                    .map_err(|e| err("save_failed", e.to_string()))?;
+                tmp.as_file()
+                    .sync_all()
+                    .map_err(|e| err("save_failed", e.to_string()))?;
+                tmp.persist(&pending_keys_path)
+                    .map_err(|e| err("save_failed", e.error.to_string()))?;
+                (ed, x)
+            };
+            let x_pub = x_key.public_bytes();
             let stage_nonce = random_bytes::<8>().map_err(|e| err("rng_failed", e.to_string()))?;
-            let staging_dir = parent.join(format!(".v2-join-{}", to_lower_hex(&stage_nonce)));
-            let staging_for_hook = staging_dir.clone();
+            let staging_tmp = parent.join(format!(".v2-join-{}", to_lower_hex(&stage_nonce)));
+            let staged_ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let staged_ok_hook = staged_ok.clone();
+            let staging_for_hook = staging_tmp.clone();
+            let pending_for_hook = pending_dir.clone();
+            let keys_for_hook = pending_keys_path.clone();
             let opts_for_hook = opts.clone();
             let node_c = node.clone();
             let code_c = code.clone();
@@ -658,6 +794,12 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                             opts_for_hook,
                         )
                         .map_err(|e| e.to_string())?;
+                        // Replace pending_dir (holding only pending-keys.json) atomically before EnrollCommit.
+                        let _ = std::fs::remove_file(&keys_for_hook);
+                        let _ = std::fs::remove_dir(&pending_for_hook);
+                        std::fs::rename(&staging_for_hook, &pending_for_hook)
+                            .map_err(|e| e.to_string())?;
+                        staged_ok_hook.store(true, std::sync::atomic::Ordering::Release);
                         saved_summary = Some(s);
                         Ok(())
                     },
@@ -669,30 +811,29 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
             let mut summary = match summary_res {
                 Ok(s) => s,
                 Err(e) => {
-                    let _ = std::fs::remove_dir_all(&staging_dir);
+                    let _ = std::fs::remove_dir_all(&staging_tmp);
+                    if staged_ok.load(std::sync::atomic::Ordering::Acquire) {
+                        // Preserve pending_dir after EnrollCommit may have already succeeded on the issuer!
+                        return Err(err(
+                            "join_commit_uncertain",
+                            format!(
+                                "enrollment credentials preserved at '{}'; re-run `v2 join` to finalize after verifying commit: {e}",
+                                pending_dir.display()
+                            ),
+                        ));
+                    }
                     return Err(err("join_failed", e));
                 }
             };
-            let move_res = (|| -> std::io::Result<()> {
-                if dir.exists() {
-                    if std::fs::remove_dir(&dir).is_ok()
-                        && std::fs::rename(&staging_dir, &dir).is_ok()
-                    {
-                        return Ok(());
-                    }
-                    std::fs::create_dir_all(&dir)?;
-                    for entry in std::fs::read_dir(&staging_dir)? {
-                        let entry = entry?;
-                        std::fs::rename(entry.path(), dir.join(entry.file_name()))?;
-                    }
-                    let _ = std::fs::remove_dir(&staging_dir);
-                    return Ok(());
-                }
-                std::fs::rename(&staging_dir, &dir)
-            })();
-            if let Err(e) = move_res {
-                let _ = std::fs::remove_dir_all(&staging_dir);
-                return Err(err("save_failed", e.to_string()));
+            if let Err(e) = commit_dir_atomic(&pending_dir, &dir) {
+                return Err(err(
+                    "save_failed",
+                    format!(
+                        "enrollment credentials preserved at '{}'; re-run `v2 join` to finalize move into '{}': {e}",
+                        pending_dir.display(),
+                        dir.display()
+                    ),
+                ));
             }
             summary.dir = dir.display().to_string();
             let val =

@@ -46,7 +46,7 @@ use un_agent_link_protocol::envelope::{
     EnvelopeTarget, PayloadV2, SealEnvelopeParams, seal_envelope, verify_ack,
 };
 use un_agent_link_protocol::identity::{
-    ClusterId, MailboxId, NodeName, pubkey_sha256, to_lower_hex,
+    CertSerial, ClusterId, MailboxId, NodeName, pubkey_sha256, to_lower_hex,
 };
 use un_agent_link_protocol::onboarding::{InviteAttemptLimiter, normalize_invite_code};
 use un_agent_link_protocol::payloads::{
@@ -375,6 +375,9 @@ impl V2ProfileDir {
     }
     pub fn x25519_path(&self) -> PathBuf {
         self.root.join("v2-x25519.json")
+    }
+    pub fn active_identity_path(&self) -> PathBuf {
+        self.root.join("v2-identity-active.json")
     }
     pub fn known_peers_path(&self) -> PathBuf {
         self.root.join("v2-known-peers.json")
@@ -832,16 +835,12 @@ fn commit_staging_dir(
     guard: &mut StagingCleanupGuard,
 ) -> Result<(), V2DaemonError> {
     if target.exists() {
-        if fs::remove_dir(target).is_ok() && fs::rename(staging, target).is_ok() {
-            guard.disarm();
-            return Ok(());
+        // Require empty target directory and single-rename commit; never fall back to partial per-file moves.
+        fs::remove_dir(target)?;
+        if let Err(e) = fs::rename(staging, target) {
+            let _ = fs::create_dir(target);
+            return Err(V2DaemonError::Io(e));
         }
-        fs::create_dir_all(target)?;
-        for entry in fs::read_dir(staging)? {
-            let entry = entry?;
-            fs::rename(entry.path(), target.join(entry.file_name()))?;
-        }
-        let _ = fs::remove_dir(staging);
         guard.disarm();
         return Ok(());
     }
@@ -1046,12 +1045,106 @@ pub fn save_enrolled_v2_node(
     })
 }
 
-/// Load a Protocol v2 profile's configuration, verified cryptographic identity (including
-/// unexpired `previous_x25519` grace key), and `V2Store`.
-pub fn load_v2_identity_and_store(
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedActiveIdentity {
+    version: u32,
+    leaf_cert_der_hex: String,
+    ed25519_pkcs8_hex: String,
+    active_x25519_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_x25519_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    previous_x25519_until: Option<u64>,
+}
+
+const V2_ACTIVE_IDENTITY_VERSION: u32 = 1;
+
+fn write_active_identity_bundle(
+    pdir: &V2ProfileDir,
+    cert_der: &[u8],
+    ed_key: &Ed25519Keypair,
+    active_x: &X25519Secret,
+    previous_x: Option<&(X25519Secret, u64)>,
+) -> Result<(), V2DaemonError> {
+    let ed_der = Zeroizing::new(ed_key.to_pkcs8_der());
+    let active_bytes = active_x.to_bytes();
+    let (previous_x25519_hex, previous_x25519_until) = match previous_x {
+        Some((sec, until)) => {
+            let b = sec.to_bytes();
+            (Some(to_lower_hex(&*b)), Some(*until))
+        }
+        None => (None, None),
+    };
+    let dto = PersistedActiveIdentity {
+        version: V2_ACTIVE_IDENTITY_VERSION,
+        leaf_cert_der_hex: to_lower_hex(cert_der),
+        ed25519_pkcs8_hex: to_lower_hex(&ed_der),
+        active_x25519_hex: to_lower_hex(&*active_bytes),
+        previous_x25519_hex,
+        previous_x25519_until,
+    };
+    let bytes = Zeroizing::new(serde_json::to_vec_pretty(&dto).map_err(|e| {
+        V2DaemonError::InvalidConfig(format!("serialize v2-identity-active.json: {e}"))
+    })?);
+    // Single atomic rename commits cert + Ed25519 + X25519 together as the authoritative source.
+    write_private_atomic(&pdir.active_identity_path(), &bytes)?;
+
+    // Best-effort refresh of legacy split mirror files for external inspection.
+    let cert_pem = encode_pem("CERTIFICATE", cert_der);
+    let key_pem = Zeroizing::new(encode_pem("PRIVATE KEY", &ed_der));
+    let _ = write_private_atomic(&pdir.node_cert_path(), cert_pem.as_bytes());
+    let _ = write_private_atomic(&pdir.node_key_path(), key_pem.as_bytes());
+    let _ = save_x25519_keys(&pdir.x25519_path(), active_x, previous_x);
+    Ok(())
+}
+
+type LoadedActiveIdentity = (
+    Vec<u8>,
+    Ed25519Keypair,
+    X25519Secret,
+    Option<(X25519Secret, u64)>,
+    bool,
+);
+
+fn load_active_identity_bundle(
+    path: &Path,
+    now_unix: u64,
+) -> Result<LoadedActiveIdentity, V2DaemonError> {
+    let raw = Zeroizing::new(fs::read(path)?);
+    let dto: PersistedActiveIdentity = serde_json::from_slice(&raw)
+        .map_err(|e| V2DaemonError::InvalidConfig(format!("parse v2-identity-active.json: {e}")))?;
+    if dto.version != V2_ACTIVE_IDENTITY_VERSION {
+        return Err(V2DaemonError::InvalidConfig(format!(
+            "unsupported v2-identity-active version {}",
+            dto.version
+        )));
+    }
+    let cert_der = decode_hex_vec(&dto.leaf_cert_der_hex)?;
+    let ed_der = Zeroizing::new(decode_hex_vec(&dto.ed25519_pkcs8_hex)?);
+    let ed = Ed25519Keypair::from_pkcs8_der(&ed_der)?;
+    let active_bytes = Zeroizing::new(decode_hex_fixed::<32>(&dto.active_x25519_hex)?);
+    let active = X25519Secret::from_bytes(*active_bytes);
+    let (previous, had_expired) = match (dto.previous_x25519_hex, dto.previous_x25519_until) {
+        (Some(hex), Some(until)) if now_unix <= until => {
+            let pb = Zeroizing::new(decode_hex_fixed::<32>(&hex)?);
+            (Some((X25519Secret::from_bytes(*pb), until)), false)
+        }
+        (Some(_), Some(_)) => (None, true),
+        (None, None) => (None, false),
+        _ => {
+            return Err(V2DaemonError::InvalidConfig(
+                "incomplete previous_x25519 fields in v2-identity-active.json".to_owned(),
+            ));
+        }
+    };
+    Ok((cert_der, ed, active, previous, had_expired))
+}
+
+fn load_v2_identity_and_store_checked(
     dir: &Path,
     now_unix: u64,
-) -> Result<(V2NodeConfig, DaemonIdentity, V2Store), V2DaemonError> {
+) -> Result<(V2NodeConfig, DaemonIdentity, V2Store, bool), V2DaemonError> {
     let pdir = V2ProfileDir::new(dir);
     let cfg = V2NodeConfig::load(&pdir.config_path())?;
     let cluster_id = cfg.cluster_id()?;
@@ -1062,28 +1155,41 @@ pub fn load_v2_identity_and_store(
     let ca_cert_der = decode_pem(&ca_pem, "CERTIFICATE")?;
     let ca_pub = verify_ca_cert(&ca_cert_der, now_unix)?;
 
-    let leaf_pem = fs::read(pdir.node_cert_path())?;
-    let leaf_cert_der = decode_pem(&leaf_pem, "CERTIFICATE")?;
-    let verified_leaf = verify_leaf_cert(&ca_cert_der, &leaf_cert_der, &local_node, now_unix)?;
+    let (leaf_cert_der, ed25519_key, active_x25519, previous_x25519, had_expired_previous) =
+        if pdir.active_identity_path().exists() {
+            load_active_identity_bundle(&pdir.active_identity_path(), now_unix)?
+        } else {
+            let leaf_pem = fs::read(pdir.node_cert_path())?;
+            let leaf_der = decode_pem(&leaf_pem, "CERTIFICATE")?;
+            let key_pem = Zeroizing::new(fs::read(pdir.node_key_path())?);
+            let key_der = Zeroizing::new(decode_pem(&key_pem, "PRIVATE KEY")?);
+            let ed_key = Ed25519Keypair::from_pkcs8_der(&key_der)?;
+            let (act_x, prev_x, expired) = load_x25519_keys_checked(&pdir.x25519_path(), now_unix)?;
+            (leaf_der, ed_key, act_x, prev_x, expired)
+        };
 
-    let key_pem = Zeroizing::new(fs::read(pdir.node_key_path())?);
-    let key_der = Zeroizing::new(decode_pem(&key_pem, "PRIVATE KEY")?);
-    let ed25519_key = Ed25519Keypair::from_pkcs8_der(&key_der)?;
+    let verified_leaf = verify_leaf_cert(&ca_cert_der, &leaf_cert_der, &local_node, now_unix)?;
     if ed25519_key.public_bytes() != verified_leaf.ed25519_pub {
         return Err(V2DaemonError::InvalidConfig(
             "node private key does not match leaf certificate".to_owned(),
         ));
     }
-
-    let (active_x25519, previous_x25519, had_expired_previous) =
-        load_x25519_keys_checked(&pdir.x25519_path(), now_unix)?;
     if active_x25519.public_bytes() != verified_leaf.ext.enc_x25519_pub {
         return Err(V2DaemonError::InvalidConfig(
             "active X25519 private key does not match leaf certificate extension".to_owned(),
         ));
     }
+
+    let mut x25519_flush_needed = false;
     if had_expired_previous {
-        let _ = save_x25519_keys(&pdir.x25519_path(), &active_x25519, None);
+        let flush_res = if pdir.active_identity_path().exists() {
+            write_active_identity_bundle(&pdir, &leaf_cert_der, &ed25519_key, &active_x25519, None)
+        } else {
+            save_x25519_keys(&pdir.x25519_path(), &active_x25519, None)
+        };
+        if flush_res.is_err() {
+            x25519_flush_needed = true;
+        }
     }
     let ca_key = if pdir.ca_key_path().exists() {
         let ca_key_pem = Zeroizing::new(fs::read(pdir.ca_key_path())?);
@@ -1130,7 +1236,17 @@ pub fn load_v2_identity_and_store(
         fixed_mailboxes,
     };
 
-    Ok((cfg, identity, store))
+    Ok((cfg, identity, store, x25519_flush_needed))
+}
+
+/// Load a Protocol v2 profile's configuration, verified cryptographic identity (including
+/// unexpired `previous_x25519` grace key), and `V2Store`.
+pub fn load_v2_identity_and_store(
+    dir: &Path,
+    now_unix: u64,
+) -> Result<(V2NodeConfig, DaemonIdentity, V2Store), V2DaemonError> {
+    let (cfg, id, store, _) = load_v2_identity_and_store_checked(dir, now_unix)?;
+    Ok((cfg, id, store))
 }
 
 fn collect_all_revocations(store: &V2Store) -> Result<Vec<RevocationEntryV2>, V2DaemonError> {
@@ -1593,12 +1709,98 @@ fn compute_active_known_peers(
     active
 }
 
+const V2_PENDING_RENEWAL_VERSION: u32 = 2;
+const UNCOMMITTED_RENEWAL_TTL_SECS: u64 = 3_600;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PendingRenewalFile {
+    version: u32,
     renewal_id_hex: String,
     requested_epoch: u64,
+    stage: String,
+    is_self_renewal: bool,
+    issued_at: u64,
     new_ed25519_pkcs8_hex: String,
     new_x25519_secret_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    new_cert_der_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    new_cert_sha256_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resp_cert_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admin_node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prev_cert_der_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prev_ed25519_pkcs8_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prev_x25519_secret_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    self_issuance_event_cbor_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    self_resp_cbor_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    old_cert_serial_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    old_cert_not_after: Option<u64>,
+}
+
+struct PendingRenewalState {
+    renewal_id: [u8; 16],
+    requested_epoch: u64,
+    stage: NodeRenewalStage,
+    is_self_renewal: bool,
+    issued_at: u64,
+    new_ed: Ed25519Keypair,
+    new_x: X25519Secret,
+    new_cert_der: Option<Vec<u8>>,
+    new_cert_sha256: Option<[u8; 32]>,
+    resp_cert_epoch: Option<u64>,
+    admin_node: Option<NodeName>,
+    prev_cert_der: Option<Vec<u8>>,
+    prev_ed: Option<Ed25519Keypair>,
+    prev_x: Option<X25519Secret>,
+    self_issuance_event_cbor: Option<Vec<u8>>,
+    self_resp_cbor: Option<Vec<u8>>,
+    old_cert_serial: Option<CertSerial>,
+    old_cert_not_after: Option<u64>,
+}
+
+fn renewal_stage_str(stage: NodeRenewalStage) -> &'static str {
+    match stage {
+        NodeRenewalStage::Prepared => "prepared",
+        NodeRenewalStage::ResponseVerified => "response_verified",
+        NodeRenewalStage::CredentialsInstalled => "credentials_installed",
+        NodeRenewalStage::TransportReloaded => "transport_reloaded",
+        NodeRenewalStage::CommitPending => "commit_pending",
+        NodeRenewalStage::Committed => "committed",
+    }
+}
+
+fn parse_renewal_stage_str(s: &str) -> Result<NodeRenewalStage, V2DaemonError> {
+    match s {
+        "prepared" => Ok(NodeRenewalStage::Prepared),
+        "response_verified" => Ok(NodeRenewalStage::ResponseVerified),
+        "credentials_installed" => Ok(NodeRenewalStage::CredentialsInstalled),
+        "transport_reloaded" => Ok(NodeRenewalStage::TransportReloaded),
+        "commit_pending" => Ok(NodeRenewalStage::CommitPending),
+        "committed" => Ok(NodeRenewalStage::Committed),
+        other => Err(V2DaemonError::InvalidConfig(format!(
+            "invalid pending renewal stage '{other}'"
+        ))),
+    }
+}
+
+fn renewal_stage_rank(stage: NodeRenewalStage) -> u8 {
+    match stage {
+        NodeRenewalStage::Prepared => 0,
+        NodeRenewalStage::ResponseVerified => 1,
+        NodeRenewalStage::CredentialsInstalled => 2,
+        NodeRenewalStage::TransportReloaded => 3,
+        NodeRenewalStage::CommitPending => 4,
+        NodeRenewalStage::Committed => 5,
+    }
 }
 
 #[cfg(feature = "zenoh")]
@@ -1617,6 +1819,7 @@ struct ZenohLiveManager {
     backoff: un_agent_link_zenoh::ReloadBackoffState,
     base_mode: un_agent_link_zenoh::ConnectionMode,
     active_fingerprint: AclFingerprint,
+    degraded_reason: Option<String>,
 }
 
 #[cfg(feature = "zenoh")]
@@ -1699,18 +1902,14 @@ async fn sync_live_reload_if_needed(
             .is_ready(&s, &allowed_peers, now_unix)
     };
     let mut mgr = mgr_arc.lock().await;
-    let needs_reload = force_reload || mgr.active_fingerprint != fp;
+    let is_degraded = mgr.controller.is_none();
+    let needs_reload = force_reload || is_degraded || mgr.active_fingerprint != fp;
     if !needs_reload {
         if let Some(ref ctrl) = mgr.controller {
             let _ = ctrl.set_active_issuer(desired_issuer_active).await;
         }
         return Ok(false);
     }
-    let Some(old_ctrl) = mgr.controller.take() else {
-        return Err(V2DaemonError::InvalidConfig(
-            "zenoh controller unavailable for live reload".to_owned(),
-        ));
-    };
     let (cluster_id, local_node, ca_pem, node_pem, node_key_pem) = {
         let id = runtime.identity.read().unwrap_or_else(|e| e.into_inner());
         (
@@ -1732,6 +1931,45 @@ async fn sync_live_reload_if_needed(
         pre_auth_limiter: un_agent_link_zenoh::PreAuthRateLimitConfig::default(),
         outbound: un_agent_link_zenoh::OutboundSchedulerConfig::default(),
     };
+    let Some(old_ctrl) = mgr.controller.take() else {
+        // Reopen transport after a prior StopThenRebind failure once backoff expires (or forced).
+        if !force_reload && !mgr.backoff.should_attempt_reload(now_ms) {
+            return Err(V2DaemonError::InvalidConfig(
+                "zenoh transport degraded; awaiting reload backoff".to_owned(),
+            ));
+        }
+        match un_agent_link_zenoh::TransportController::open(&new_cfg, now_unix).await {
+            Ok((new_ctrl, new_rx)) => {
+                let _ = new_ctrl.set_active_issuer(desired_issuer_active).await;
+                let next_outbound = Arc::new(new_ctrl.outbound());
+                swappable.swap(next_outbound);
+                let old_workers = std::mem::replace(
+                    &mut mgr.workers,
+                    crate::v2::runtime::spawn_zenoh_workers(new_rx, runtime.clone(), clock.clone()),
+                );
+                old_workers.abort_all();
+                let cert_sha = new_ctrl.active_cert_sha256();
+                let acl_sha = new_ctrl.active_acl_sha256();
+                mgr.backoff.set_persisted_cert_sha256(cert_sha);
+                mgr.backoff.set_persisted_acl_sha256(acl_sha);
+                mgr.backoff.record_success_with_acl(cert_sha, acl_sha);
+                mgr.active_fingerprint = fp;
+                mgr.controller = Some(new_ctrl);
+                mgr.degraded_reason = None;
+                let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = crate::v2::reload::save_reload_backoff(&mut s, &mgr.backoff);
+                return Ok(true);
+            }
+            Err(e) => {
+                mgr.backoff.mark_inactive();
+                mgr.backoff.record_failure(now_ms);
+                mgr.degraded_reason = Some(e.to_string());
+                let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = crate::v2::reload::save_reload_backoff(&mut s, &mgr.backoff);
+                return Err(V2DaemonError::Transport(e));
+            }
+        }
+    };
     match crate::v2::reload::execute_live_reload(
         old_ctrl,
         &new_cfg,
@@ -1752,8 +1990,14 @@ async fn sync_live_reload_if_needed(
                 crate::v2::runtime::spawn_zenoh_workers(new_rx, runtime.clone(), clock.clone()),
             );
             old_workers.abort_all();
+            let cert_sha = new_ctrl.active_cert_sha256();
+            let acl_sha = new_ctrl.active_acl_sha256();
+            mgr.backoff.set_persisted_cert_sha256(cert_sha);
+            mgr.backoff.set_persisted_acl_sha256(acl_sha);
+            mgr.backoff.record_success_with_acl(cert_sha, acl_sha);
             mgr.active_fingerprint = fp;
             mgr.controller = Some(new_ctrl);
+            mgr.degraded_reason = None;
             {
                 let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = crate::v2::reload::save_reload_backoff(&mut s, &mgr.backoff);
@@ -1773,6 +2017,9 @@ async fn sync_live_reload_if_needed(
                     old_workers.abort_all();
                 }
                 mgr.controller = Some(ctrl);
+                mgr.degraded_reason = None;
+            } else {
+                mgr.degraded_reason = Some(err.source.to_string());
             }
             {
                 let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -1840,22 +2087,57 @@ impl V2DaemonHandle {
 
     pub fn doctor_report(&self) -> DoctorV2Report {
         #[cfg(feature = "zenoh")]
-        let transport_diag = self
-            .zenoh_mgr
-            .as_ref()
-            .and_then(|m| m.try_lock().ok())
-            .and_then(|g| g.controller.as_ref().map(|c| c.diagnostics().into()));
+        let (transport_diag, degraded_warning) =
+            match self.zenoh_mgr.as_ref().and_then(|m| m.try_lock().ok()) {
+                Some(g) => {
+                    let diag = g.controller.as_ref().map(|c| c.diagnostics().into());
+                    let warn = if g.controller.is_none() {
+                        Some(format!(
+                            "transport_degraded: {}",
+                            g.degraded_reason.as_deref().unwrap_or("controller stopped")
+                        ))
+                    } else {
+                        g.degraded_reason
+                            .as_deref()
+                            .map(|r| format!("transport_degraded: {r}"))
+                    };
+                    (diag, warn)
+                }
+                None => (None, None),
+            };
         #[cfg(not(feature = "zenoh"))]
-        let transport_diag = None;
+        let (transport_diag, degraded_warning): (_, Option<String>) = (None, None);
         let s = self.runtime.store.lock().unwrap_or_else(|e| e.into_inner());
         let mut rep = build_doctor_v2_report(&s, self.mcp_addr(), transport_diag);
         drop(s);
+        if let Some(w) = degraded_warning {
+            rep.warnings.push(w);
+        }
         if let Some(m) = self.latest_maintenance() {
             for err in m.errors {
                 rep.warnings.push(format!("maintenance_error: {err}"));
             }
         }
         rep
+    }
+
+    /// Explicitly attempt live TLS/ACL reload or reopen a degraded Zenoh transport.
+    #[cfg(feature = "zenoh")]
+    pub async fn sync_transport_reload_once(&self) -> Result<bool, V2DaemonError> {
+        let Some(ref mgr) = self.zenoh_mgr else {
+            return Ok(false);
+        };
+        sync_live_reload_if_needed(
+            mgr,
+            &self.pdir,
+            &self.runtime,
+            &self.transport,
+            &self.readiness,
+            &self.bootstrap_peers,
+            &self.clock,
+            false,
+        )
+        .await
     }
 
     /// Update active session claims from MCP HTTP, publish local `InfoSnapshotV2`,
@@ -1963,7 +2245,17 @@ impl V2DaemonHandle {
                     .identity
                     .read()
                     .unwrap_or_else(|e| e.into_inner());
-                save_x25519_keys(&self.pdir.x25519_path(), &id.active_x25519, None)
+                if self.pdir.active_identity_path().exists() {
+                    write_active_identity_bundle(
+                        &self.pdir,
+                        &id.leaf_cert_der,
+                        &id.ed25519_key,
+                        &id.active_x25519,
+                        None,
+                    )
+                } else {
+                    save_x25519_keys(&self.pdir.x25519_path(), &id.active_x25519, None)
+                }
             };
             match save_res {
                 Ok(()) => self.pending_x25519_flush.store(false, Ordering::Release),
@@ -2335,37 +2627,141 @@ async fn sync_with_known_peers_once(
     outcome
 }
 
-fn load_pending_renewal_file(path: &Path) -> Option<([u8; 16], u64, Ed25519Keypair, X25519Secret)> {
-    let raw = Zeroizing::new(fs::read(path).ok()?);
-    let dto: PendingRenewalFile = serde_json::from_slice(&raw).ok()?;
-    let rid = decode_hex_fixed::<16>(&dto.renewal_id_hex).ok()?;
-    let ed_der = Zeroizing::new(decode_hex_vec(&dto.new_ed25519_pkcs8_hex).ok()?);
-    let x_bytes = Zeroizing::new(decode_hex_fixed::<32>(&dto.new_x25519_secret_hex).ok()?);
-    let ed = Ed25519Keypair::from_pkcs8_der(&ed_der).ok()?;
-    let x = X25519Secret::from_bytes(*x_bytes);
-    Some((rid, dto.requested_epoch, ed, x))
+fn load_pending_renewal_file(path: &Path) -> Result<Option<PendingRenewalState>, V2DaemonError> {
+    let raw = match fs::read(path) {
+        Ok(b) => Zeroizing::new(b),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(V2DaemonError::Io(e)),
+    };
+    let dto: PendingRenewalFile = serde_json::from_slice(&raw)
+        .map_err(|e| V2DaemonError::InvalidConfig(format!("corrupt pending renewal file: {e}")))?;
+    if dto.version != V2_PENDING_RENEWAL_VERSION {
+        return Err(V2DaemonError::InvalidConfig(format!(
+            "unsupported pending renewal version {}",
+            dto.version
+        )));
+    }
+    let renewal_id = decode_hex_fixed::<16>(&dto.renewal_id_hex)?;
+    let stage = parse_renewal_stage_str(&dto.stage)?;
+    let ed_der = Zeroizing::new(decode_hex_vec(&dto.new_ed25519_pkcs8_hex)?);
+    let x_bytes = Zeroizing::new(decode_hex_fixed::<32>(&dto.new_x25519_secret_hex)?);
+    let new_ed = Ed25519Keypair::from_pkcs8_der(&ed_der)?;
+    let new_x = X25519Secret::from_bytes(*x_bytes);
+    let new_cert_der = match dto.new_cert_der_hex {
+        Some(h) => Some(decode_hex_vec(&h)?),
+        None => None,
+    };
+    let new_cert_sha256 = match dto.new_cert_sha256_hex {
+        Some(h) => Some(decode_hex_fixed::<32>(&h)?),
+        None => None,
+    };
+    let admin_node =
+        match dto.admin_node {
+            Some(s) => Some(NodeName::parse(&s).map_err(|e| {
+                V2DaemonError::InvalidConfig(format!("bad pending admin_node: {e}"))
+            })?),
+            None => None,
+        };
+    let prev_cert_der = match dto.prev_cert_der_hex {
+        Some(h) => Some(decode_hex_vec(&h)?),
+        None => None,
+    };
+    let prev_ed = match dto.prev_ed25519_pkcs8_hex {
+        Some(h) => {
+            let der = Zeroizing::new(decode_hex_vec(&h)?);
+            Some(Ed25519Keypair::from_pkcs8_der(&der)?)
+        }
+        None => None,
+    };
+    let prev_x = match dto.prev_x25519_secret_hex {
+        Some(h) => {
+            let b = Zeroizing::new(decode_hex_fixed::<32>(&h)?);
+            Some(X25519Secret::from_bytes(*b))
+        }
+        None => None,
+    };
+    let self_issuance_event_cbor = match dto.self_issuance_event_cbor_hex {
+        Some(h) => Some(decode_hex_vec(&h)?),
+        None => None,
+    };
+    let self_resp_cbor = match dto.self_resp_cbor_hex {
+        Some(h) => Some(decode_hex_vec(&h)?),
+        None => None,
+    };
+    let old_cert_serial = match dto.old_cert_serial_hex {
+        Some(h) => Some(CertSerial::from_bytes(decode_hex_fixed::<16>(&h)?)?),
+        None => None,
+    };
+    Ok(Some(PendingRenewalState {
+        renewal_id,
+        requested_epoch: dto.requested_epoch,
+        stage,
+        is_self_renewal: dto.is_self_renewal,
+        issued_at: dto.issued_at,
+        new_ed,
+        new_x,
+        new_cert_der,
+        new_cert_sha256,
+        resp_cert_epoch: dto.resp_cert_epoch,
+        admin_node,
+        prev_cert_der,
+        prev_ed,
+        prev_x,
+        self_issuance_event_cbor,
+        self_resp_cbor,
+        old_cert_serial,
+        old_cert_not_after: dto.old_cert_not_after,
+    }))
 }
 
-fn save_pending_renewal_file(
-    path: &Path,
-    renewal_id: [u8; 16],
-    requested_epoch: u64,
-    ed: &Ed25519Keypair,
-    x: &X25519Secret,
-) -> Result<(), V2DaemonError> {
-    let ed_der = Zeroizing::new(ed.to_pkcs8_der());
-    let x_bytes = x.to_bytes();
+fn save_pending_renewal_state(path: &Path, st: &PendingRenewalState) -> Result<(), V2DaemonError> {
+    let ed_der = Zeroizing::new(st.new_ed.to_pkcs8_der());
+    let x_bytes = st.new_x.to_bytes();
+    let prev_ed_hex = st.prev_ed.as_ref().map(|k| {
+        let d = Zeroizing::new(k.to_pkcs8_der());
+        to_lower_hex(&d)
+    });
+    let prev_x_hex = st.prev_x.as_ref().map(|k| {
+        let b = k.to_bytes();
+        to_lower_hex(&*b)
+    });
     let dto = PendingRenewalFile {
-        renewal_id_hex: to_lower_hex(&renewal_id),
-        requested_epoch,
+        version: V2_PENDING_RENEWAL_VERSION,
+        renewal_id_hex: to_lower_hex(&st.renewal_id),
+        requested_epoch: st.requested_epoch,
+        stage: renewal_stage_str(st.stage).to_owned(),
+        is_self_renewal: st.is_self_renewal,
+        issued_at: st.issued_at,
         new_ed25519_pkcs8_hex: to_lower_hex(&ed_der),
         new_x25519_secret_hex: to_lower_hex(&*x_bytes),
+        new_cert_der_hex: st.new_cert_der.as_deref().map(to_lower_hex),
+        new_cert_sha256_hex: st.new_cert_sha256.as_ref().map(|h| to_lower_hex(h)),
+        resp_cert_epoch: st.resp_cert_epoch,
+        admin_node: st.admin_node.as_ref().map(|n| n.as_str().to_owned()),
+        prev_cert_der_hex: st.prev_cert_der.as_deref().map(to_lower_hex),
+        prev_ed25519_pkcs8_hex: prev_ed_hex,
+        prev_x25519_secret_hex: prev_x_hex,
+        self_issuance_event_cbor_hex: st.self_issuance_event_cbor.as_deref().map(to_lower_hex),
+        self_resp_cbor_hex: st.self_resp_cbor.as_deref().map(to_lower_hex),
+        old_cert_serial_hex: st
+            .old_cert_serial
+            .as_ref()
+            .map(|s| to_lower_hex(s.as_bytes())),
+        old_cert_not_after: st.old_cert_not_after,
     };
     let bytes =
         Zeroizing::new(serde_json::to_vec_pretty(&dto).map_err(|e| {
             V2DaemonError::InvalidConfig(format!("serialize pending renewal: {e}"))
         })?);
     write_private_atomic(path, &bytes)
+}
+
+fn clone_ed25519(k: &Ed25519Keypair) -> Ed25519Keypair {
+    Ed25519Keypair::from_seed(*k.seed_bytes())
+}
+
+fn clone_x25519(k: &X25519Secret) -> X25519Secret {
+    X25519Secret::from_bytes(*k.to_bytes())
 }
 
 fn decode_hex_vec(hex: &str) -> Result<Vec<u8>, V2DaemonError> {
@@ -2391,26 +2787,72 @@ fn persist_rotated_identity(
     new_cert_der: Vec<u8>,
     new_ed: Ed25519Keypair,
     new_x: X25519Secret,
+    prev_x_override: Option<X25519Secret>,
     now_unix: u64,
 ) -> Result<(), V2DaemonError> {
-    let new_cert_pem = encode_pem("CERTIFICATE", &new_cert_der);
-    let new_key_pem = Zeroizing::new(encode_pem("PRIVATE KEY", &new_ed.to_pkcs8_der()));
-    let (old_x_bytes, grace_until) = {
-        let id = runtime.identity.read().unwrap_or_else(|e| e.into_inner());
-        (
-            *id.active_x25519.to_bytes(),
-            now_unix.saturating_add(HPKE_KEY_GRACE_SECS),
-        )
+    let grace_until = now_unix.saturating_add(HPKE_KEY_GRACE_SECS);
+    let prev_x = match prev_x_override {
+        Some(p) => p,
+        None => {
+            let id = runtime.identity.read().unwrap_or_else(|e| e.into_inner());
+            clone_x25519(&id.active_x25519)
+        }
     };
-    let prev_x = X25519Secret::from_bytes(old_x_bytes);
-    write_private_atomic(&pdir.node_cert_path(), new_cert_pem.as_bytes())?;
-    write_private_atomic(&pdir.node_key_path(), new_key_pem.as_bytes())?;
-    save_x25519_keys(&pdir.x25519_path(), &new_x, Some(&(prev_x, grace_until)))?;
+    let prev_pair = (prev_x, grace_until);
+    write_active_identity_bundle(pdir, &new_cert_der, &new_ed, &new_x, Some(&prev_pair))?;
     runtime
         .identity
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .rotate_identity(new_cert_der, new_ed, new_x, now_unix);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn rollback_pending_renewal_to_predecessor(
+    pdir: &V2ProfileDir,
+    runtime: &Arc<V2DaemonRuntime>,
+    swappable: &Arc<SwappableOutboundTransport>,
+    #[cfg(feature = "zenoh")] zenoh_mgr: Option<&Arc<tokio::sync::Mutex<ZenohLiveManager>>>,
+    readiness: &Arc<Mutex<IssuerReadinessState>>,
+    bootstrap_peers: &[NodeName],
+    clock: &Arc<dyn Fn() -> u64 + Send + Sync>,
+    pending: &PendingRenewalState,
+) -> Result<(), V2DaemonError> {
+    let pend_path = pdir.pending_renewal_path();
+    if let (Some(prev_cert), Some(prev_ed), Some(prev_x)) = (
+        pending.prev_cert_der.clone(),
+        pending.prev_ed.as_ref().map(clone_ed25519),
+        pending.prev_x.as_ref().map(clone_x25519),
+    ) {
+        write_active_identity_bundle(pdir, &prev_cert, &prev_ed, &prev_x, None)?;
+        let mut id = runtime.identity.write().unwrap_or_else(|e| e.into_inner());
+        id.leaf_cert_der = prev_cert;
+        id.ed25519_key = prev_ed;
+        id.active_x25519 = prev_x;
+        id.previous_x25519 = None;
+    }
+    let _ = fs::remove_file(&pend_path);
+    {
+        let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = s.clear_node_renewal_state();
+    }
+    #[cfg(feature = "zenoh")]
+    if let Some(mgr) = zenoh_mgr {
+        let _ = sync_live_reload_if_needed(
+            mgr,
+            pdir,
+            runtime,
+            swappable,
+            readiness,
+            bootstrap_peers,
+            clock,
+            true,
+        )
+        .await;
+    }
+    #[cfg(not(feature = "zenoh"))]
+    let _ = (swappable, readiness, bootstrap_peers, clock);
     Ok(())
 }
 
@@ -2426,6 +2868,21 @@ async fn run_auto_renewal_once(
     clock: &Arc<dyn Fn() -> u64 + Send + Sync>,
 ) -> Result<bool, V2DaemonError> {
     let now = clock();
+    let pend_path = pdir.pending_renewal_path();
+    let existing_pending = match load_pending_renewal_file(&pend_path)? {
+        Some(p)
+            if p.is_self_renewal
+                && now >= p.issued_at.saturating_add(UNCOMMITTED_RENEWAL_TTL_SECS) =>
+        {
+            // Never-committed self-renewal expired before DB commit; discard and start fresh.
+            let _ = fs::remove_file(&pend_path);
+            let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = s.clear_node_renewal_state();
+            None
+        }
+        other => other,
+    };
+
     let (cluster_id, local_node, ca_cert_der, leaf_der, has_ca_key) = {
         let id = runtime.identity.read().unwrap_or_else(|e| e.into_inner());
         (
@@ -2436,7 +2893,6 @@ async fn run_auto_renewal_once(
             id.ca_key.is_some(),
         )
     };
-    let old_leaf = verify_leaf_cert(&ca_cert_der, &leaf_der, &local_node, now)?;
     let (trust_state, can_issue, latest_epoch, applied_epoch, active_issuer_node, has_pending_db) = {
         let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
         (
@@ -2455,16 +2911,36 @@ async fn run_auto_renewal_once(
     if trust_state != DaemonTrustState::Healthy {
         return Ok(false);
     }
-    let needs_renew = should_auto_renew(old_leaf.not_before, old_leaf.not_after, now)
+
+    // Use predecessor leaf when resuming a pending renewal so expiry of S2 never blocks rollback.
+    let current_leaf_check = verify_leaf_cert(&ca_cert_der, &leaf_der, &local_node, now);
+    let old_leaf = if let Some(ref p) = existing_pending {
+        if let Some(ref prev_cert) = p.prev_cert_der {
+            verify_leaf_cert(&ca_cert_der, prev_cert, &local_node, now)?
+        } else {
+            current_leaf_check?
+        }
+    } else {
+        current_leaf_check?
+    };
+
+    let needs_renew = existing_pending.is_some()
+        || should_auto_renew(old_leaf.not_before, old_leaf.not_after, now)
         || latest_epoch > applied_epoch
-        || has_pending_db
-        || pdir.pending_renewal_path().exists();
+        || has_pending_db;
     if !needs_renew {
         return Ok(false);
     }
 
-    // Case A: Local active issuer self-renews directly once issuer readiness holds.
-    if can_issue && has_ca_key {
+    // Case A: Local active issuer self-renews with crash-safe order:
+    //   1. Persist pending bundle + prev backup FIRST
+    //   2. Atomically install new identity bundle (no DB revocation scheduled if write fails!)
+    //   3. Reload live TLS (must succeed before DB commit!)
+    //   4. Record idempotent issuer renewal + commit + epoch + clear pending
+    let is_self_flow = existing_pending
+        .as_ref()
+        .map_or(can_issue && has_ca_key, |p| p.is_self_renewal);
+    if is_self_flow && can_issue && has_ca_key {
         let active_peers = compute_active_known_peers(pdir, runtime, bootstrap_peers);
         let issuer_ready = {
             let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -2476,103 +2952,178 @@ async fn run_auto_renewal_once(
         if !issuer_ready {
             return Ok(false);
         }
-        let ca_seed = {
-            let id = runtime.identity.read().unwrap_or_else(|e| e.into_inner());
-            id.ca_key.as_ref().map(|k| *k.seed_bytes())
-        };
-        let Some(seed) = ca_seed else {
-            return Ok(false);
-        };
-        let ca_key = Ed25519Keypair::from_seed(seed);
-        let new_ed = Ed25519Keypair::generate()?;
-        let new_x = X25519Secret::generate()?;
-        let renewal_id = random_bytes::<16>()?;
-        let next_seq = old_leaf
-            .ext
-            .cert_seq
-            .checked_add(1)
-            .ok_or_else(|| V2DaemonError::InvalidConfig("cert_seq overflow".to_owned()))?;
-        let (new_cert_der, new_cert_sha, resp_cbor, iss_ev) = {
-            let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-            let new_serial = generate_unique_serial(s.revocations(), s.issuances())?;
-            let ext = LeafExtV2 {
-                cert_seq: next_seq,
-                enc_x25519_pub: new_x.public_bytes(),
-                initial_pubkey_sha256: old_leaf.ext.initial_pubkey_sha256,
+        let mut st =
+            if let Some(p) = existing_pending {
+                p
+            } else {
+                let ca_seed = {
+                    let id = runtime.identity.read().unwrap_or_else(|e| e.into_inner());
+                    id.ca_key.as_ref().map(|k| *k.seed_bytes())
+                };
+                let Some(seed) = ca_seed else {
+                    return Ok(false);
+                };
+                let (prev_cert_der, prev_ed, prev_x) = {
+                    let id = runtime.identity.read().unwrap_or_else(|e| e.into_inner());
+                    (
+                        id.leaf_cert_der.clone(),
+                        clone_ed25519(&id.ed25519_key),
+                        clone_x25519(&id.active_x25519),
+                    )
+                };
+                let ca_key = Ed25519Keypair::from_seed(seed);
+                let new_ed = Ed25519Keypair::generate()?;
+                let new_x = X25519Secret::generate()?;
+                let renewal_id = random_bytes::<16>()?;
+                let next_seq =
+                    old_leaf.ext.cert_seq.checked_add(1).ok_or_else(|| {
+                        V2DaemonError::InvalidConfig("cert_seq overflow".to_owned())
+                    })?;
+                let req_epoch = latest_epoch.max(applied_epoch);
+                let (new_cert_der, new_cert_sha, resp_cbor, iss_ev_cbor) = {
+                    let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+                    let new_serial = generate_unique_serial(s.revocations(), s.issuances())?;
+                    let ext = LeafExtV2 {
+                        cert_seq: next_seq,
+                        enc_x25519_pub: new_x.public_bytes(),
+                        initial_pubkey_sha256: old_leaf.ext.initial_pubkey_sha256,
+                    };
+                    let cert_der = issue_leaf_cert(LeafIssueParams {
+                        ca_cert_der: &ca_cert_der,
+                        ca_key: &ca_key,
+                        node_name: &local_node,
+                        leaf_ed25519_pub: &new_ed.public_bytes(),
+                        ext: &ext,
+                        serial: new_serial,
+                        not_before_unix: now.saturating_sub(60),
+                        not_after_unix: now.saturating_add(DEFAULT_LEAF_TTL_SECS),
+                    })?;
+                    let new_leaf = verify_leaf_cert(&ca_cert_der, &cert_der, &local_node, now)?;
+                    let cert_sha = sha256(&cert_der);
+                    let ie = s
+                        .issuer_epochs()
+                        .current_active()
+                        .ok()
+                        .flatten()
+                        .cloned()
+                        .ok_or_else(|| {
+                            V2DaemonError::InvalidConfig("missing active issuer epoch".to_owned())
+                        })?;
+                    let ce = s.latest_cert_epoch().cloned().ok_or_else(|| {
+                        V2DaemonError::InvalidConfig("missing cert epoch".to_owned())
+                    })?;
+                    let ev = IssuanceEventV2::sign(
+                        &ca_key,
+                        cluster_id,
+                        local_node.clone(),
+                        old_leaf.ext.initial_pubkey_sha256,
+                        pubkey_sha256(&new_ed.public_bytes()),
+                        new_leaf.serial,
+                        next_seq,
+                        IssuanceKind::Renew,
+                        new_leaf.not_after,
+                        local_node.clone(),
+                        ie.issuer_epoch,
+                        now,
+                    )?;
+                    let resp = RenewResponseV2::sign(
+                        &ca_key,
+                        cluster_id,
+                        local_node.clone(),
+                        renewal_id,
+                        new_ed.public_bytes(),
+                        cert_der.clone(),
+                        ce,
+                        ie,
+                    )?;
+                    (cert_der, cert_sha, resp.encode()?, ev.encode()?)
+                };
+                let created = PendingRenewalState {
+                    renewal_id,
+                    requested_epoch: req_epoch,
+                    stage: NodeRenewalStage::ResponseVerified,
+                    is_self_renewal: true,
+                    issued_at: now,
+                    new_ed,
+                    new_x,
+                    new_cert_der: Some(new_cert_der),
+                    new_cert_sha256: Some(new_cert_sha),
+                    resp_cert_epoch: Some(req_epoch),
+                    admin_node: Some(local_node.clone()),
+                    prev_cert_der: Some(prev_cert_der),
+                    prev_ed: Some(prev_ed),
+                    prev_x: Some(prev_x),
+                    self_issuance_event_cbor: Some(iss_ev_cbor),
+                    self_resp_cbor: Some(resp_cbor),
+                    old_cert_serial: Some(old_leaf.serial),
+                    old_cert_not_after: Some(old_leaf.not_after),
+                };
+                save_pending_renewal_state(&pend_path, &created)?;
+                let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = s.save_node_renewal_state(
+                    created.renewal_id,
+                    created.requested_epoch,
+                    NodeRenewalStage::ResponseVerified,
+                    created.new_cert_sha256,
+                    now,
+                );
+                created
             };
-            let cert_der = issue_leaf_cert(LeafIssueParams {
-                ca_cert_der: &ca_cert_der,
-                ca_key: &ca_key,
-                node_name: &local_node,
-                leaf_ed25519_pub: &new_ed.public_bytes(),
-                ext: &ext,
-                serial: new_serial,
-                not_before_unix: now.saturating_sub(60),
-                not_after_unix: now.saturating_add(DEFAULT_LEAF_TTL_SECS),
-            })?;
-            let new_leaf = verify_leaf_cert(&ca_cert_der, &cert_der, &local_node, now)?;
-            let cert_sha = sha256(&cert_der);
-            let ie = s
-                .issuer_epochs()
-                .current_active()
-                .ok()
-                .flatten()
-                .cloned()
-                .ok_or_else(|| {
-                    V2DaemonError::InvalidConfig("missing active issuer epoch".to_owned())
-                })?;
-            let ce = s
-                .latest_cert_epoch()
-                .cloned()
-                .ok_or_else(|| V2DaemonError::InvalidConfig("missing cert epoch".to_owned()))?;
-            let ev = IssuanceEventV2::sign(
-                &ca_key,
-                cluster_id,
-                local_node.clone(),
-                old_leaf.ext.initial_pubkey_sha256,
-                pubkey_sha256(&new_ed.public_bytes()),
-                new_leaf.serial,
-                next_seq,
-                IssuanceKind::Renew,
-                new_leaf.not_after,
-                local_node.clone(),
-                ie.issuer_epoch,
-                now,
-            )?;
-            let resp = RenewResponseV2::sign(
-                &ca_key,
-                cluster_id,
-                local_node.clone(),
-                renewal_id,
-                new_ed.public_bytes(),
-                cert_der.clone(),
-                ce,
-                ie,
-            )?;
-            (cert_der, cert_sha, resp.encode()?, ev)
-        };
+
+        let new_cert_der = st.new_cert_der.clone().ok_or_else(|| {
+            V2DaemonError::InvalidConfig("missing cert in pending self renewal".to_owned())
+        })?;
+        let new_cert_sha = st.new_cert_sha256.unwrap_or_else(|| sha256(&new_cert_der));
+        let iss_ev_cbor = st.self_issuance_event_cbor.clone().ok_or_else(|| {
+            V2DaemonError::InvalidConfig(
+                "missing issuance event in pending self renewal".to_owned(),
+            )
+        })?;
+        let resp_cbor = st.self_resp_cbor.clone().ok_or_else(|| {
+            V2DaemonError::InvalidConfig("missing response in pending self renewal".to_owned())
+        })?;
+        let old_serial = st.old_cert_serial.unwrap_or(old_leaf.serial);
+        let old_not_after = st.old_cert_not_after.unwrap_or(old_leaf.not_after);
+
+        // Step 2: Atomically install credentials BEFORE committing issuer renewal / scheduling old revocation.
+        let active_sha = sha256(
+            &runtime
+                .identity
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .leaf_cert_der,
+        );
+        if renewal_stage_rank(st.stage) < renewal_stage_rank(NodeRenewalStage::CredentialsInstalled)
+            || active_sha != new_cert_sha
         {
-            let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = s.record_issuer_renewal(
-                &local_node,
-                old_leaf.serial,
-                old_leaf.not_after,
-                renewal_id,
-                iss_ev,
-                new_cert_sha,
-                new_ed.public_bytes(),
-                new_x.public_bytes(),
-                &resp_cbor,
+            persist_rotated_identity(
+                pdir,
+                runtime,
+                new_cert_der.clone(),
+                clone_ed25519(&st.new_ed),
+                clone_x25519(&st.new_x),
+                st.prev_x.as_ref().map(clone_x25519),
                 now,
             )?;
-            let _ = s.record_issuer_renewal_commit(&local_node, renewal_id, new_cert_sha, now)?;
-            s.set_applied_cert_epoch(latest_epoch.max(applied_epoch))?;
-            let _ = s.clear_node_renewal_state();
+            st.stage = NodeRenewalStage::CredentialsInstalled;
+            save_pending_renewal_state(&pend_path, &st)?;
+            let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = s.save_node_renewal_state(
+                st.renewal_id,
+                st.requested_epoch,
+                NodeRenewalStage::CredentialsInstalled,
+                Some(new_cert_sha),
+                now,
+            );
         }
-        persist_rotated_identity(pdir, runtime, new_cert_der, new_ed, new_x, now)?;
+
+        // Step 3: Gate issuer commit on live TLS reload succeeding.
         #[cfg(feature = "zenoh")]
-        if let Some(mgr) = zenoh_mgr {
-            let _ = sync_live_reload_if_needed(
+        if let Some(mgr) = zenoh_mgr
+            && renewal_stage_rank(st.stage)
+                < renewal_stage_rank(NodeRenewalStage::TransportReloaded)
+        {
+            sync_live_reload_if_needed(
                 mgr,
                 pdir,
                 runtime,
@@ -2582,8 +3133,42 @@ async fn run_auto_renewal_once(
                 clock,
                 true,
             )
-            .await;
+            .await?;
+            st.stage = NodeRenewalStage::TransportReloaded;
+            save_pending_renewal_state(&pend_path, &st)?;
+            let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = s.save_node_renewal_state(
+                st.renewal_id,
+                st.requested_epoch,
+                NodeRenewalStage::TransportReloaded,
+                Some(new_cert_sha),
+                now,
+            );
         }
+
+        // Step 4: Now that new credentials are installed and active, commit issuer renewal idempotently.
+        let iss_ev_val = un_agent_link_protocol::cbor::decode(&iss_ev_cbor, 4_096)?;
+        let iss_ev = IssuanceEventV2::from_cbor_value(iss_ev_val)?;
+        {
+            let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = s.record_issuer_renewal(
+                &local_node,
+                old_serial,
+                old_not_after,
+                st.renewal_id,
+                iss_ev,
+                new_cert_sha,
+                st.new_ed.public_bytes(),
+                st.new_x.public_bytes(),
+                &resp_cbor,
+                st.issued_at,
+            )?;
+            let _ =
+                s.record_issuer_renewal_commit(&local_node, st.renewal_id, new_cert_sha, clock())?;
+            s.set_applied_cert_epoch(st.requested_epoch.max(applied_epoch))?;
+            let _ = s.clear_node_renewal_state();
+        }
+        let _ = fs::remove_file(&pend_path);
         publish_and_discover_once(
             runtime,
             swappable.as_ref(),
@@ -2595,129 +3180,241 @@ async fn run_auto_renewal_once(
         return Ok(true);
     }
 
-    // Case B: Member node renews over `CaRenew` / `CaRenewCommit` with the active issuer.
-    let Some(admin_node) = active_issuer_node
-        .filter(|n| n != &local_node)
+    // Case B: Member node renews over `CaRenew` / `CaRenewCommit` with persisted stage resumption
+    // and automatic rollback to predecessor credentials if uncommitted renewal expires or is revoked.
+    let admin_node_opt = existing_pending
+        .as_ref()
+        .and_then(|p| p.admin_node.clone())
+        .or_else(|| active_issuer_node.filter(|n| n != &local_node))
         .or_else(|| bootstrap_peers.iter().find(|n| *n != &local_node).cloned())
         .or_else(|| {
             load_known_peers(&pdir.known_peers_path())
                 .into_iter()
                 .find(|n| n != &local_node)
-        })
-    else {
+        });
+    let Some(admin_node) = admin_node_opt else {
         return Ok(false);
     };
 
-    let pend_path = pdir.pending_renewal_path();
-    let (renewal_id, req_epoch, new_ed, new_x) =
-        if let Some(existing) = load_pending_renewal_file(&pend_path) {
-            existing
-        } else {
-            let rid = random_bytes::<16>()?;
-            let ed = Ed25519Keypair::generate()?;
-            let x = X25519Secret::generate()?;
-            let ep = latest_epoch.max(applied_epoch);
-            save_pending_renewal_file(&pend_path, rid, ep, &ed, &x)?;
-            let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = s.save_node_renewal_state(rid, ep, NodeRenewalStage::Prepared, None, now);
-            (rid, ep, ed, x)
+    let mut st = if let Some(p) = existing_pending {
+        p
+    } else {
+        let rid = random_bytes::<16>()?;
+        let ed = Ed25519Keypair::generate()?;
+        let x = X25519Secret::generate()?;
+        let ep = latest_epoch.max(applied_epoch);
+        let (prev_cert_der, prev_ed, prev_x) = {
+            let id = runtime.identity.read().unwrap_or_else(|e| e.into_inner());
+            (
+                id.leaf_cert_der.clone(),
+                clone_ed25519(&id.ed25519_key),
+                clone_x25519(&id.active_x25519),
+            )
         };
-
-    let renew_req = RenewRequestV2::sign(
-        cluster_id,
-        &local_node,
-        renewal_id,
-        &new_ed,
-        new_x.public_bytes(),
-        req_epoch,
-    )?;
-    let sealed_req = {
-        let id = runtime.identity.read().unwrap_or_else(|e| e.into_inner());
-        seal_envelope(SealEnvelopeParams {
-            cluster_id,
-            sender_node: &id.local_node,
-            sender_cert_der: &id.leaf_cert_der,
-            sender_key: &id.ed25519_key,
-            target: EnvelopeTarget::UnencryptedNode(&admin_node),
-            allow_artifact_compression: false,
+        let created = PendingRenewalState {
+            renewal_id: rid,
+            requested_epoch: ep,
+            stage: NodeRenewalStage::Prepared,
+            is_self_renewal: false,
             issued_at: now,
-            ttl_secs: Purpose::CaRenew.default_ttl_secs(),
-            nonce: None,
-            payload: &PayloadV2::CaRenew(renew_req.clone()),
-        })?
+            new_ed: ed,
+            new_x: x,
+            new_cert_der: None,
+            new_cert_sha256: None,
+            resp_cert_epoch: None,
+            admin_node: Some(admin_node.clone()),
+            prev_cert_der: Some(prev_cert_der),
+            prev_ed: Some(prev_ed),
+            prev_x: Some(prev_x),
+            self_issuance_event_cbor: None,
+            self_resp_cbor: None,
+            old_cert_serial: Some(old_leaf.serial),
+            old_cert_not_after: Some(old_leaf.not_after),
+        };
+        save_pending_renewal_state(&pend_path, &created)?;
+        let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = s.save_node_renewal_state(rid, ep, NodeRenewalStage::Prepared, None, now);
+        created
     };
-    let Some(sent_req_ctx) = sealed_req.request_context.clone() else {
-        return Err(V2DaemonError::InvalidConfig(
-            "missing request context for CaRenew".to_owned(),
-        ));
-    };
-    let req_key = KeyExprV2::ca_renew(cluster_id, admin_node.clone());
-    let ack_bytes = swappable
-        .get_unicast(req_key, sealed_req.encoded, rpc_timeout)
-        .await
-        .map_err(|e| {
-            #[cfg(feature = "zenoh")]
+
+    // Stage 0: Prepared -> ResponseVerified (only send CaRenew when no verified response exists yet).
+    if st.stage == NodeRenewalStage::Prepared {
+        let renew_req = RenewRequestV2::sign(
+            cluster_id,
+            &local_node,
+            st.renewal_id,
+            &st.new_ed,
+            st.new_x.public_bytes(),
+            st.requested_epoch,
+        )?;
+        let sealed_req = {
+            let id = runtime.identity.read().unwrap_or_else(|e| e.into_inner());
+            seal_envelope(SealEnvelopeParams {
+                cluster_id,
+                sender_node: &id.local_node,
+                sender_cert_der: &id.leaf_cert_der,
+                sender_key: &id.ed25519_key,
+                target: EnvelopeTarget::UnencryptedNode(&admin_node),
+                allow_artifact_compression: false,
+                issued_at: now,
+                ttl_secs: Purpose::CaRenew.default_ttl_secs(),
+                nonce: None,
+                payload: &PayloadV2::CaRenew(renew_req.clone()),
+            })?
+        };
+        let Some(sent_req_ctx) = sealed_req.request_context.clone() else {
+            return Err(V2DaemonError::InvalidConfig(
+                "missing request context for CaRenew".to_owned(),
+            ));
+        };
+        let req_key = KeyExprV2::ca_renew(cluster_id, admin_node.clone());
+        let ack_bytes = swappable
+            .get_unicast(req_key, sealed_req.encoded, rpc_timeout)
+            .await
+            .map_err(|e| {
+                #[cfg(feature = "zenoh")]
+                {
+                    V2DaemonError::Transport(e)
+                }
+                #[cfg(not(feature = "zenoh"))]
+                {
+                    V2DaemonError::InvalidConfig(e.to_string())
+                }
+            })?;
+        let revocations_snap = {
+            let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+            s.revocations().clone()
+        };
+        let ack = verify_ack(
+            &ack_bytes,
+            &sent_req_ctx,
+            &ca_cert_der,
+            &revocations_snap,
+            clock(),
+        )?;
+        if ack.status == AckStatus::Rejected && ack.subcode == AckSubcode::NotActiveIssuer {
+            if let Ok(val) = un_agent_link_protocol::cbor::decode(&ack.detail_cbor, 4_096)
+                && let Ok(newer_epoch) = IssuerEpochV2::from_cbor_value(val)
             {
-                V2DaemonError::Transport(e)
+                let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = s.insert_issuer_epoch(newer_epoch);
             }
-            #[cfg(not(feature = "zenoh"))]
-            {
-                V2DaemonError::InvalidConfig(e.to_string())
-            }
-        })?;
-    let revocations_snap = {
-        let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-        s.revocations().clone()
-    };
-    let ack = verify_ack(
-        &ack_bytes,
-        &sent_req_ctx,
-        &ca_cert_der,
-        &revocations_snap,
-        clock(),
-    )?;
-    if ack.status == AckStatus::Rejected && ack.subcode == AckSubcode::NotActiveIssuer {
-        if let Ok(val) = un_agent_link_protocol::cbor::decode(&ack.detail_cbor, 4_096)
-            && let Ok(newer_epoch) = IssuerEpochV2::from_cbor_value(val)
+            return Ok(false);
+        }
+        if ack.status == AckStatus::Rejected && ack.subcode == AckSubcode::RequestClosed {
+            let _ = fs::remove_file(&pend_path);
+            let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = s.clear_node_renewal_state();
+            return Ok(false);
+        }
+        if !matches!(ack.status, AckStatus::Ok | AckStatus::Duplicate) {
+            return Ok(false);
+        }
+        let renew_resp = RenewResponseV2::decode(&ack.detail_cbor)?;
+        let now_resp = clock();
+        let new_leaf = renew_resp.verify_for_request(
+            &renew_req,
+            &old_leaf,
+            &ca_cert_der,
+            cluster_id,
+            now_resp,
+        )?;
+        let new_cert_der = renew_resp.new_cert_der.clone();
+        let new_cert_sha = sha256(&new_cert_der);
+        let resp_cert_epoch = renew_resp.cert_epoch.cert_epoch;
         {
             let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = s.insert_issuer_epoch(newer_epoch);
+            let _ = s.insert_issuer_epoch(renew_resp.issuer_epoch);
+            let _ = s.insert_cert_epoch(renew_resp.cert_epoch);
+            s.issuances_mut().observe_leaf(&new_leaf);
+            let _ = s.save_node_renewal_state(
+                st.renewal_id,
+                st.requested_epoch,
+                NodeRenewalStage::ResponseVerified,
+                Some(new_cert_sha),
+                now_resp,
+            );
         }
+        st.stage = NodeRenewalStage::ResponseVerified;
+        st.issued_at = now_resp;
+        st.new_cert_der = Some(new_cert_der);
+        st.new_cert_sha256 = Some(new_cert_sha);
+        st.resp_cert_epoch = Some(resp_cert_epoch);
+        st.admin_node = Some(admin_node.clone());
+        save_pending_renewal_state(&pend_path, &st)?;
+    }
+
+    let new_cert_der = st.new_cert_der.clone().ok_or_else(|| {
+        V2DaemonError::InvalidConfig("missing new_cert_der in pending renewal".to_owned())
+    })?;
+    let new_cert_sha = st.new_cert_sha256.unwrap_or_else(|| sha256(&new_cert_der));
+    let resp_cert_epoch = st.resp_cert_epoch.unwrap_or(st.requested_epoch);
+    let check_now = clock();
+    let new_leaf_info = verify_leaf_cert(&ca_cert_der, &new_cert_der, &local_node, check_now).ok();
+    let new_cert_revoked = new_leaf_info.as_ref().is_some_and(|nl| {
+        let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+        s.revocations().is_revoked(
+            &local_node,
+            &pubkey_sha256(&st.new_ed.public_bytes()),
+            nl.serial,
+        )
+    });
+
+    // If uncommitted S2 exceeded 3,600s pending TTL or is revoked, roll back cleanly to S1.
+    if check_now >= st.issued_at.saturating_add(UNCOMMITTED_RENEWAL_TTL_SECS) || new_cert_revoked {
+        rollback_pending_renewal_to_predecessor(
+            pdir,
+            runtime,
+            swappable,
+            #[cfg(feature = "zenoh")]
+            zenoh_mgr,
+            readiness,
+            bootstrap_peers,
+            clock,
+            &st,
+        )
+        .await?;
         return Ok(false);
     }
-    if ack.status == AckStatus::Rejected && ack.subcode == AckSubcode::RequestClosed {
-        let _ = fs::remove_file(&pend_path);
-        let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = s.clear_node_renewal_state();
-        return Ok(false);
-    }
-    if !matches!(ack.status, AckStatus::Ok | AckStatus::Duplicate) {
-        return Ok(false);
-    }
-    let renew_resp = RenewResponseV2::decode(&ack.detail_cbor)?;
-    let now_resp = clock();
-    let new_leaf =
-        renew_resp.verify_for_request(&renew_req, &old_leaf, &ca_cert_der, cluster_id, now_resp)?;
-    let new_cert_der = renew_resp.new_cert_der.clone();
-    let new_cert_sha = sha256(&new_cert_der);
-    let resp_cert_epoch = renew_resp.cert_epoch.cert_epoch;
+
+    // Stage 1 -> 2: Atomically install new credentials (preserving predecessor inside pending file).
+    let active_sha = sha256(
+        &runtime
+            .identity
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .leaf_cert_der,
+    );
+    if renewal_stage_rank(st.stage) < renewal_stage_rank(NodeRenewalStage::CredentialsInstalled)
+        || active_sha != new_cert_sha
     {
+        persist_rotated_identity(
+            pdir,
+            runtime,
+            new_cert_der.clone(),
+            clone_ed25519(&st.new_ed),
+            clone_x25519(&st.new_x),
+            st.prev_x.as_ref().map(clone_x25519),
+            check_now,
+        )?;
+        st.stage = NodeRenewalStage::CredentialsInstalled;
+        save_pending_renewal_state(&pend_path, &st)?;
         let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = s.insert_issuer_epoch(renew_resp.issuer_epoch);
-        let _ = s.insert_cert_epoch(renew_resp.cert_epoch);
-        s.issuances_mut().observe_leaf(&new_leaf);
         let _ = s.save_node_renewal_state(
-            renewal_id,
-            req_epoch,
-            NodeRenewalStage::CommitPending,
+            st.renewal_id,
+            st.requested_epoch,
+            NodeRenewalStage::CredentialsInstalled,
             Some(new_cert_sha),
-            now_resp,
+            check_now,
         );
     }
-    persist_rotated_identity(pdir, runtime, new_cert_der, new_ed, new_x, now_resp)?;
+
+    // Stage 2 -> 3 -> 4: Live TLS reload MUST succeed before sending CaRenewCommit.
     #[cfg(feature = "zenoh")]
-    if let Some(mgr) = zenoh_mgr {
-        let _ = sync_live_reload_if_needed(
+    if let Some(mgr) = zenoh_mgr
+        && renewal_stage_rank(st.stage) < renewal_stage_rank(NodeRenewalStage::TransportReloaded)
+    {
+        sync_live_reload_if_needed(
             mgr,
             pdir,
             runtime,
@@ -2727,10 +3424,35 @@ async fn run_auto_renewal_once(
             clock,
             true,
         )
-        .await;
+        .await?;
+        let r_now = clock();
+        st.stage = NodeRenewalStage::TransportReloaded;
+        save_pending_renewal_state(&pend_path, &st)?;
+        let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = s.save_node_renewal_state(
+            st.renewal_id,
+            st.requested_epoch,
+            NodeRenewalStage::TransportReloaded,
+            Some(new_cert_sha),
+            r_now,
+        );
     }
 
-    // Send CaRenewCommit signed with the newly installed leaf cert & key.
+    if renewal_stage_rank(st.stage) < renewal_stage_rank(NodeRenewalStage::CommitPending) {
+        let cp_now = clock();
+        st.stage = NodeRenewalStage::CommitPending;
+        save_pending_renewal_state(&pend_path, &st)?;
+        let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = s.save_node_renewal_state(
+            st.renewal_id,
+            st.requested_epoch,
+            NodeRenewalStage::CommitPending,
+            Some(new_cert_sha),
+            cp_now,
+        );
+    }
+
+    // Stage 4: Send CaRenewCommit signed with the newly installed leaf cert & key.
     let commit_now = clock();
     let sealed_commit = {
         let id = runtime.identity.read().unwrap_or_else(|e| e.into_inner());
@@ -2745,7 +3467,7 @@ async fn run_auto_renewal_once(
             ttl_secs: Purpose::CaRenewCommit.default_ttl_secs(),
             nonce: None,
             payload: &PayloadV2::CaRenewCommit(RenewCommitV2 {
-                renewal_id,
+                renewal_id: st.renewal_id,
                 new_cert_sha256: new_cert_sha,
             }),
         })?
@@ -2758,9 +3480,9 @@ async fn run_auto_renewal_once(
     let commit_key = KeyExprV2::ca_renew_commit(cluster_id, admin_node.clone());
     let mut commit_ack_bytes = None;
     let mut last_commit_err = None;
-    for attempt in 0..6u32 {
+    for attempt in 0..3u32 {
         if attempt > 0 {
-            tokio::time::sleep(Duration::from_millis(150 * u64::from(attempt))).await;
+            tokio::time::sleep(Duration::from_millis(100 * u64::from(attempt))).await;
         }
         match swappable
             .get_unicast(
@@ -2806,19 +3528,46 @@ async fn run_auto_renewal_once(
     )?;
     if matches!(commit_ack.status, AckStatus::Ok | AckStatus::Duplicate) {
         let _ = fs::remove_file(&pend_path);
-        let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = s.set_applied_cert_epoch(resp_cert_epoch.max(applied_epoch));
-        let _ = s.clear_node_renewal_state();
+        {
+            let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = s.set_applied_cert_epoch(resp_cert_epoch.max(applied_epoch));
+            let _ = s.clear_node_renewal_state();
+        }
+        publish_and_discover_once(
+            runtime,
+            swappable.as_ref(),
+            rpc_timeout,
+            clock(),
+            &pdir.known_peers_path(),
+        )
+        .await;
+        return Ok(true);
     }
-    publish_and_discover_once(
-        runtime,
-        swappable.as_ref(),
-        rpc_timeout,
-        clock(),
-        &pdir.known_peers_path(),
-    )
-    .await;
-    Ok(true)
+    if matches!(commit_ack.status, AckStatus::Invalid)
+        || (commit_ack.status == AckStatus::Rejected
+            && matches!(
+                commit_ack.subcode,
+                AckSubcode::RequestClosed | AckSubcode::IdConflict | AckSubcode::ReplayMismatch
+            ))
+    {
+        rollback_pending_renewal_to_predecessor(
+            pdir,
+            runtime,
+            swappable,
+            #[cfg(feature = "zenoh")]
+            zenoh_mgr,
+            readiness,
+            bootstrap_peers,
+            clock,
+            &st,
+        )
+        .await?;
+        return Ok(false);
+    }
+    Err(V2DaemonError::InvalidConfig(format!(
+        "CaRenewCommit not finalized: status={:?} subcode={:?}",
+        commit_ack.status, commit_ack.subcode
+    )))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2854,16 +3603,38 @@ fn build_admin_ipc_handler(
             match cmd {
                 AdminIpcCommand::Doctor => {
                     #[cfg(feature = "zenoh")]
-                    let transport_diag = zenoh_mgr
+                    let (transport_diag, degraded_warning) = match zenoh_mgr
                         .as_ref()
                         .and_then(|m| m.try_lock().ok())
-                        .and_then(|g| g.controller.as_ref().map(|c| c.diagnostics().into()));
+                    {
+                        Some(g) => {
+                            let diag = g.controller.as_ref().map(|c| c.diagnostics().into());
+                            let warn = if g.controller.is_none() {
+                                Some(format!(
+                                    "transport_degraded: {}",
+                                    g.degraded_reason.as_deref().unwrap_or("controller stopped")
+                                ))
+                            } else {
+                                g.degraded_reason
+                                    .as_deref()
+                                    .map(|r| format!("transport_degraded: {r}"))
+                            };
+                            (diag, warn)
+                        }
+                        None => (None, None),
+                    };
                     #[cfg(not(feature = "zenoh"))]
-                    let transport_diag = None;
+                    let (transport_diag, degraded_warning): (
+                        _,
+                        Option<String>,
+                    ) = (None, None);
                     let mut rep = {
                         let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
                         build_doctor_v2_report(&s, mcp_addr, transport_diag)
                     };
+                    if let Some(w) = degraded_warning {
+                        rep.warnings.push(w);
+                    }
                     if let Some(m) = latest_maintenance
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -3443,6 +4214,7 @@ async fn start_v2_daemon_core(
     workers: Option<WorkerHandles>,
     opts: V2DaemonOptions,
     profile_lock: ProfileLock,
+    initial_x25519_flush_needed: bool,
 ) -> Result<V2DaemonHandle, V2DaemonError> {
     let now = (opts.clock)();
     let startup_maint = runtime.run_startup_maintenance(now);
@@ -3521,7 +4293,7 @@ async fn start_v2_daemon_core(
 
     let (coordinator_shutdown, mut shutdown_rx) = watch::channel(false);
     let info_notify = Arc::new(Notify::new());
-    let pending_x25519_flush = Arc::new(AtomicBool::new(false));
+    let pending_x25519_flush = Arc::new(AtomicBool::new(initial_x25519_flush_needed));
     let in_flight_lease_secs = opts.outbox_cfg.in_flight_lease_secs;
     let coord_task = {
         let r = runtime.clone();
@@ -3606,7 +4378,17 @@ async fn start_v2_daemon_core(
                         if (prev_before && !prev_after) || flush_x.load(Ordering::Acquire) {
                             let save_res = {
                                 let id = r.identity.read().unwrap_or_else(|e| e.into_inner());
-                                save_x25519_keys(&pdir_c.x25519_path(), &id.active_x25519, None)
+                                if pdir_c.active_identity_path().exists() {
+                                    write_active_identity_bundle(
+                                        &pdir_c,
+                                        &id.leaf_cert_der,
+                                        &id.ed25519_key,
+                                        &id.active_x25519,
+                                        None,
+                                    )
+                                } else {
+                                    save_x25519_keys(&pdir_c.x25519_path(), &id.active_x25519, None)
+                                }
                             };
                             match save_res {
                                 Ok(()) => flush_x.store(false, Ordering::Release),
@@ -3741,7 +4523,7 @@ pub async fn start_v2_daemon_with_in_memory(
     let pdir = V2ProfileDir::new(dir);
     let profile_lock = try_acquire_profile_lock(&pdir)?;
     let now = (opts.clock)();
-    let (cfg, identity, store) = load_v2_identity_and_store(dir, now)?;
+    let (cfg, identity, store, x25519_flush_needed) = load_v2_identity_and_store_checked(dir, now)?;
     let art_cfg = ArtifactJournalConfig::new(pdir.artifacts_dir());
     let runtime = Arc::new(V2DaemonRuntime::new(store, identity, art_cfg));
     let workers = spawn_in_memory_workers(node.clone(), runtime.clone(), opts.clock.clone());
@@ -3756,6 +4538,7 @@ pub async fn start_v2_daemon_with_in_memory(
         Some(workers),
         opts,
         profile_lock,
+        x25519_flush_needed,
     )
     .await
 }
@@ -3774,7 +4557,7 @@ pub async fn start_v2_daemon(
     let pdir = V2ProfileDir::new(dir);
     let profile_lock = try_acquire_profile_lock(&pdir)?;
     let now = (opts.clock)();
-    let (cfg, identity, store) = load_v2_identity_and_store(dir, now)?;
+    let (cfg, identity, store, x25519_flush_needed) = load_v2_identity_and_store_checked(dir, now)?;
     let cluster_id = identity.cluster_id;
     let local_node = identity.local_node.clone();
     let can_issue = store.can_issue();
@@ -3850,14 +4633,18 @@ pub async fn start_v2_daemon(
         },
     };
 
-    let ca_pem = fs::read(pdir.ca_cert_path())?;
-    let node_pem = fs::read(pdir.node_cert_path())?;
-    let node_key_pem = fs::read(pdir.node_key_path())?;
+    // Build TLS credentials from the verified authoritative identity (not split mirror files).
+    let ca_pem = encode_pem("CERTIFICATE", &identity.ca_cert_der).into_bytes();
+    let node_pem = encode_pem("CERTIFICATE", &identity.leaf_cert_der).into_bytes();
+    let node_key_pem = Zeroizing::new(encode_pem(
+        "PRIVATE KEY",
+        &identity.ed25519_key.to_pkcs8_der(),
+    ));
     let transport_cfg = TransportConfig {
         cluster_id,
         local_node,
         mode: mode.clone(),
-        tls: TlsCredentials::new(ca_pem, node_pem, node_key_pem),
+        tls: TlsCredentials::new(ca_pem, node_pem, node_key_pem.as_bytes().to_vec()),
         allowed_peers,
         revoked_peers,
         queues: InboundQueuesConfig::default(),
@@ -3880,6 +4667,7 @@ pub async fn start_v2_daemon(
         backoff,
         base_mode: mode,
         active_fingerprint: initial_fp,
+        degraded_reason: None,
     }));
     start_v2_daemon_core(
         pdir,
@@ -3890,6 +4678,7 @@ pub async fn start_v2_daemon(
         None,
         opts,
         profile_lock,
+        x25519_flush_needed,
     )
     .await
 }
