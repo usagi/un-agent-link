@@ -10,11 +10,14 @@
 #![forbid(unsafe_code)]
 
 use crate::v2::artifact_journal::{
-    ArtifactJournalConfig, ArtifactStoreOutcome, stage_and_commit_artifact_shared,
+    ArtifactJournalConfig, ArtifactStoreOutcome, stage_and_commit_artifact_with_outbox_shared,
 };
 use crate::v2::runtime::V2DaemonRuntime;
 use crate::v2::saved_sessions::{MAX_SLOT_HINT_LEN, MAX_THREAD_ID_LEN, SavedSessionsStore};
-use crate::v2::store::{AskRetryRequest, ConsultationRecord, RetryOutcome, V2Store, V2StoreError};
+use crate::v2::store::{
+    AskRetryRequest, ConsultationRecord, ConsultationState, InboxPageCursor, RetryOutcome, V2Store,
+    V2StoreError,
+};
 use crate::v2::tokens::{AuthenticatedToken, TokenError, TokenStore};
 use serde_json::{Value, json};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -120,7 +123,11 @@ impl McpHttpConfig {
 pub enum McpHttpError {
     NonLoopbackBind,
     ZeroPortNotAllowed,
-    PortOccupiedTokensRevoked { port: u16, revoked_count: usize },
+    PortOccupiedTokensRevoked {
+        port: u16,
+        revoked_count: usize,
+        persisted: bool,
+    },
     Io(io::Error),
     Token(TokenError),
 }
@@ -137,9 +144,10 @@ impl std::fmt::Display for McpHttpError {
             Self::PortOccupiedTokensRevoked {
                 port,
                 revoked_count,
+                persisted,
             } => write!(
                 f,
-                "MCP HTTP port {port} is already occupied; refusing startup and revoked {revoked_count} bound token(s)"
+                "MCP HTTP port {port} is already occupied; refusing startup and revoked {revoked_count} bound token(s) (persisted={persisted})"
             ),
             Self::Io(e) => write!(f, "MCP HTTP I/O error: {e}"),
             Self::Token(e) => write!(f, "{e}"),
@@ -587,13 +595,14 @@ impl McpHttpServer {
                 && (err.kind() == io::ErrorKind::AddrInUse
                     || (cfg!(windows) && err.kind() == io::ErrorKind::PermissionDenied));
             if port_occupied {
-                let (revoked, _) = tokens
+                let (revoked, persist_res) = tokens
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .emergency_revoke_port_immediate(cfg.port, clock());
                 return Err(McpHttpError::PortOccupiedTokensRevoked {
                     port: cfg.port,
                     revoked_count: revoked.len(),
+                    persisted: persist_res.is_ok(),
                 });
             }
             return Err(McpHttpError::Io(err));
@@ -663,12 +672,11 @@ impl McpHttpServer {
                     _ = sweep_shutdown.changed() => break,
                     _ = ticker.tick() => {
                         let now = (sweep_shared.clock)();
-                        let retired = sweep_shared
-                            .tokens
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .retire_completed_or_expired(now)
-                            .unwrap_or_default();
+                        let retired = {
+                            let mut ts = sweep_shared.tokens.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = ts.flush_pending_revocations();
+                            ts.retire_completed_or_expired(now).unwrap_or_default()
+                        };
                         let mut leases = Vec::new();
                         {
                             let mut reg = sweep_shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -1248,6 +1256,18 @@ async fn handle_get_sse(
         )
         .await;
     };
+    // Acquire SSE connection limit BEFORE detaching the session's receiver so a 503
+    // never strands the logical session in 409 Conflict.
+    let Ok(_sse_permit) = shared.sse_conn_limit.clone().try_acquire_owned() else {
+        return write_http_json(
+            &mut stream,
+            503,
+            "Service Unavailable",
+            &[],
+            &json!({"error": "too many SSE streams"}),
+        )
+        .await;
+    };
     let attached = {
         let mut reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
         match reg.sessions.get_mut(sid) {
@@ -1276,17 +1296,6 @@ async fn handle_get_sse(
         Err((code, reason, msg)) => {
             return write_http_json(&mut stream, code, reason, &[], &json!({"error": msg})).await;
         }
-    };
-
-    let Ok(_sse_permit) = shared.sse_conn_limit.clone().try_acquire_owned() else {
-        return write_http_json(
-            &mut stream,
-            503,
-            "Service Unavailable",
-            &[],
-            &json!({"error": "too many SSE streams"}),
-        )
-        .await;
     };
     let write_timeout = Duration::from_secs(shared.cfg.write_timeout_secs.max(1));
     let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n: ok\n\n";
@@ -1429,64 +1438,79 @@ async fn handle_post(
             )
             .await;
         }
+        // Re-check shutdown and token validity under consistent lock order (`tokens` -> `sessions`)
+        // so concurrent revoke or shutdown while reading the request body cannot leave a stray lease.
         let created = {
-            let mut reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            let agent_count = reg
-                .sessions
-                .values()
-                .filter(|s| s.agent == auth.agent)
-                .count();
-            if agent_count >= shared.cfg.max_sessions_per_agent {
-                Err((429u16, "Too Many Requests", "session limit reached"))
-            } else if let Ok(sid_bytes) = random_bytes::<16>() {
-                let new_sid = to_lower_hex(&sid_bytes);
-                match reg.allocate_lease(&auth.agent) {
-                    Ok(default_mb) => {
-                        let default_mb_str = default_mb.as_str().to_owned();
-                        let default_slot_id = default_mb_str
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or("default")
-                            .to_owned();
-                        let mut slots = BTreeMap::new();
-                        slots.insert(
-                            default_slot_id.clone(),
-                            ConversationSlot {
-                                slot_id: default_slot_id.clone(),
-                                mailbox_id: default_mb,
-                                thread_id: None,
-                                banner: None,
-                            },
-                        );
-                        let (sse_tx, sse_rx) = mpsc::channel(32);
-                        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-                        reg.sessions.insert(
-                            new_sid.clone(),
-                            McpSession {
-                                token_id: auth.token_id.clone(),
-                                agent: auth.agent.clone(),
-                                endpoint: endpoint.to_owned(),
-                                state: LogicalSessionState::Initializing,
-                                created_at: now,
-                                last_activity_at: now,
-                                active_streams: 0,
-                                default_slot_id,
-                                slots,
-                                sse_tx,
-                                sse_rx: Some(sse_rx),
-                                shutdown_tx,
-                                shutdown_rx,
-                            },
-                        );
-                        if let Some(ref rt) = shared.runtime {
-                            rt.register_local_mailbox(&default_mb_str);
-                        }
-                        Ok(new_sid)
-                    }
-                    Err(_) => Err((503, "Service Unavailable", "lease pool exhausted")),
-                }
+            if *shared.server_shutdown_rx.borrow() {
+                Err((503u16, "Service Unavailable", "server shutting down"))
             } else {
-                Err((500, "Internal Server Error", "csprng failure"))
+                let ts = shared.tokens.lock().unwrap_or_else(|e| e.into_inner());
+                let token_still_valid = ts
+                    .records()
+                    .iter()
+                    .any(|t| t.token_id == auth.token_id && t.status.is_accepted());
+                if !token_still_valid {
+                    Err((401u16, "Unauthorized", "unauthorized"))
+                } else {
+                    let mut reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                    let agent_count = reg
+                        .sessions
+                        .values()
+                        .filter(|s| s.agent == auth.agent)
+                        .count();
+                    if agent_count >= shared.cfg.max_sessions_per_agent {
+                        Err((429u16, "Too Many Requests", "session limit reached"))
+                    } else if let Ok(sid_bytes) = random_bytes::<16>() {
+                        let new_sid = to_lower_hex(&sid_bytes);
+                        match reg.allocate_lease(&auth.agent) {
+                            Ok(default_mb) => {
+                                let default_mb_str = default_mb.as_str().to_owned();
+                                let default_slot_id = default_mb_str
+                                    .rsplit('/')
+                                    .next()
+                                    .unwrap_or("default")
+                                    .to_owned();
+                                let mut slots = BTreeMap::new();
+                                slots.insert(
+                                    default_slot_id.clone(),
+                                    ConversationSlot {
+                                        slot_id: default_slot_id.clone(),
+                                        mailbox_id: default_mb,
+                                        thread_id: None,
+                                        banner: None,
+                                    },
+                                );
+                                let (sse_tx, sse_rx) = mpsc::channel(32);
+                                let (shutdown_tx, shutdown_rx) = watch::channel(false);
+                                reg.sessions.insert(
+                                    new_sid.clone(),
+                                    McpSession {
+                                        token_id: auth.token_id.clone(),
+                                        agent: auth.agent.clone(),
+                                        endpoint: endpoint.to_owned(),
+                                        state: LogicalSessionState::Initializing,
+                                        created_at: now,
+                                        last_activity_at: now,
+                                        active_streams: 0,
+                                        default_slot_id,
+                                        slots,
+                                        sse_tx,
+                                        sse_rx: Some(sse_rx),
+                                        shutdown_tx,
+                                        shutdown_rx,
+                                    },
+                                );
+                                if let Some(ref rt) = shared.runtime {
+                                    rt.register_local_mailbox(&default_mb_str);
+                                }
+                                Ok(new_sid)
+                            }
+                            Err(_) => Err((503, "Service Unavailable", "lease pool exhausted")),
+                        }
+                    } else {
+                        Err((500, "Internal Server Error", "csprng failure"))
+                    }
+                }
             }
         };
         let new_sid = match created {
@@ -1699,10 +1723,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "inbox",
-            "description": "List open inbound consultations for the resolved slot",
+            "description": "List open inbound consultations for the resolved slot with round-robin cursor pagination",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "cursor": { "type": "string" },
                     "as_session": { "type": "string" },
                     "thread_id": { "type": "string" }
                 }
@@ -1857,7 +1883,7 @@ fn dispatch_tool(
         "inbox" => tool_inbox(shared, sid, args, now),
         "reply" => tool_reply(shared, sid, args, now),
         "result" => tool_result(shared, sid, args, now),
-        "progress" => tool_progress(shared, sid, args),
+        "progress" => tool_progress(shared, sid, args, now),
         "artifact_list" => tool_artifact_list(shared, sid, args),
         "artifact_send" => tool_artifact_send(shared, sid, args, now),
         "artifact_get" => tool_artifact_get(shared, sid, args),
@@ -1932,10 +1958,75 @@ fn tool_announce(
         return tool_err("banner exceeds 128 bytes");
     }
 
+    // Pre-validate session and target slot before persisting saved-sessions metadata so
+    // a persistence error never leaves mutated live slot/lease state behind.
+    let effective_thread_id: Option<String> = {
+        let reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if new_session {
+            let Some(slot_count) = reg.sessions.get(sid).map(|s| s.slots.len()) else {
+                return tool_err("session not found");
+            };
+            if slot_count >= MAX_SLOTS_PER_SESSION {
+                return tool_err("session slot limit reached");
+            }
+            thread_id.clone()
+        } else {
+            let resolved = match resolve_slot(&reg, sid, args) {
+                Ok(s) => s,
+                Err(e) => {
+                    if !clear_requested
+                        && args.get("as_session").is_none()
+                        && let Some(sess) = reg.sessions.get(sid)
+                        && let Some(def) = sess.slots.get(&sess.default_slot_id)
+                        && def.thread_id.is_none()
+                    {
+                        def.clone()
+                    } else {
+                        return tool_err(e);
+                    }
+                }
+            };
+            thread_id.clone().or(resolved.thread_id)
+        }
+    };
+
+    if clear_requested {
+        if let Err(e) = shared
+            .saved_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_banner_matching(
+                &shared.cfg.profile,
+                &auth.agent,
+                slot_hint.as_deref(),
+                effective_thread_id.as_deref(),
+            )
+        {
+            return tool_err(&e.to_string());
+        }
+    } else if !banner.is_empty()
+        && banner_arg.is_some()
+        && !restore_requested
+        && let Err(e) = shared
+            .saved_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_banner(
+                &shared.cfg.profile,
+                &auth.agent,
+                slot_hint.as_deref(),
+                effective_thread_id.as_deref(),
+                &banner,
+                now,
+            )
+    {
+        return tool_err(&e.to_string());
+    }
+
     let (slot, local_node) = {
         let mut reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let slot = if new_session {
-            // Verify session existence and slot cap BEFORE allocating a lease.
+            // Re-verify session existence and slot cap BEFORE allocating a lease.
             let Some(slot_count) = reg.sessions.get(sid).map(|s| s.slots.len()) else {
                 return tool_err("session not found");
             };
@@ -1950,7 +2041,7 @@ fn tool_announce(
             let created = ConversationSlot {
                 slot_id: slot_id.clone(),
                 mailbox_id: mb,
-                thread_id: thread_id.clone(),
+                thread_id: effective_thread_id.clone(),
                 banner: (!banner.is_empty()).then_some(banner.clone()),
             };
             let Some(sess) = reg.sessions.get_mut(sid) else {
@@ -1966,8 +2057,6 @@ fn tool_announce(
             let resolved = match resolve_slot(&reg, sid, args) {
                 Ok(s) => s,
                 Err(e) => {
-                    // Allow initial `announce` to bind a fresh `thread_id` onto an unbound
-                    // default slot when `as_session` was not explicitly supplied.
                     if !clear_requested
                         && args.get("as_session").is_none()
                         && let Some(sess) = reg.sessions.get(sid)
@@ -1987,7 +2076,7 @@ fn tool_announce(
                 return tool_err("slot missing");
             };
             mut_slot.banner = (!banner.is_empty()).then_some(banner.clone());
-            if let Some(ref tid) = thread_id {
+            if let Some(ref tid) = effective_thread_id {
                 mut_slot.thread_id = Some(tid.clone());
             }
             mut_slot.clone()
@@ -2001,39 +2090,6 @@ fn tool_announce(
             .to_owned();
         (slot, node)
     };
-
-    if clear_requested {
-        if let Err(e) = shared
-            .saved_sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear_banner(
-                &shared.cfg.profile,
-                &auth.agent,
-                slot_hint.as_deref(),
-                thread_id.as_deref(),
-            )
-        {
-            return tool_err(&e.to_string());
-        }
-    } else if !banner.is_empty()
-        && banner_arg.is_some()
-        && !restore_requested
-        && let Err(e) = shared
-            .saved_sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .record_banner(
-                &shared.cfg.profile,
-                &auth.agent,
-                slot_hint.as_deref(),
-                thread_id.as_deref(),
-                &banner,
-                now,
-            )
-    {
-        return tool_err(&e.to_string());
-    }
 
     tool_ok(json!({
         "slot_id": slot.slot_id,
@@ -2184,6 +2240,32 @@ fn tool_ask(
     }
 }
 
+fn parse_inbox_cursor(raw: &str) -> Result<InboxPageCursor, &'static str> {
+    let mut parts = raw.splitn(4, ':');
+    let rank_s = parts.next().ok_or("invalid cursor")?;
+    let ts_s = parts.next().ok_or("invalid cursor")?;
+    let asker = parts.next().ok_or("invalid cursor")?;
+    let rid = parts.next().ok_or("invalid cursor")?;
+    if asker.is_empty() || rid.is_empty() {
+        return Err("invalid cursor");
+    }
+    let sender_rank = rank_s.parse::<u64>().map_err(|_| "invalid cursor")?;
+    let created_at = ts_s.parse::<u64>().map_err(|_| "invalid cursor")?;
+    Ok(InboxPageCursor {
+        sender_rank,
+        created_at,
+        asker_node: asker.to_owned(),
+        request_id: rid.to_owned(),
+    })
+}
+
+fn format_inbox_cursor(cur: &InboxPageCursor) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        cur.sender_rank, cur.created_at, cur.asker_node, cur.request_id
+    )
+}
+
 fn tool_inbox(shared: &SharedState, sid: &str, args: &Value, now: u64) -> Value {
     let slot = {
         let reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -2192,14 +2274,27 @@ fn tool_inbox(shared: &SharedState, sid: &str, args: &Value, now: u64) -> Value 
             Err(e) => return tool_err(e),
         }
     };
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(100);
+    let cursor = match args.get("cursor").and_then(Value::as_str) {
+        Some(raw) => match parse_inbox_cursor(raw) {
+            Ok(c) => Some(c),
+            Err(e) => return tool_err(e),
+        },
+        None => None,
+    };
     let res = shared
         .store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .list_inbox_for_mailbox(&slot.mailbox_id, now);
+        .list_inbox_for_mailbox_paged(&slot.mailbox_id, now, limit, cursor.as_ref());
     match res {
-        Ok(items) => {
-            let list: Vec<Value> = items
+        Ok(page) => {
+            let list: Vec<Value> = page
+                .items
                 .into_iter()
                 .map(|c| {
                     json!({
@@ -2213,7 +2308,11 @@ fn tool_inbox(shared: &SharedState, sid: &str, args: &Value, now: u64) -> Value 
                     })
                 })
                 .collect();
-            tool_ok(json!({ "inbox": list }))
+            tool_ok(json!({
+                "inbox": list,
+                "has_more": page.has_more,
+                "next_cursor": page.next_cursor.as_ref().map(format_inbox_cursor),
+            }))
         }
         Err(e) => tool_err(&e.to_string()),
     }
@@ -2323,7 +2422,7 @@ fn tool_result(shared: &SharedState, sid: &str, args: &Value, now: u64) -> Value
     }
 }
 
-fn tool_progress(shared: &SharedState, sid: &str, args: &Value) -> Value {
+fn tool_progress(shared: &SharedState, sid: &str, args: &Value, now: u64) -> Value {
     let slot = {
         let reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
         match resolve_slot(&reg, sid, args) {
@@ -2347,7 +2446,11 @@ fn tool_progress(shared: &SharedState, sid: &str, args: &Value) -> Value {
         None => local_node.clone(),
     };
     match store.get_consultation(&asker, &request_id) {
-        Ok(Some(c)) if consultation_owned_by_slot(&c, &local_node, &slot.mailbox_id) => {}
+        Ok(Some(c)) if consultation_owned_by_slot(&c, &local_node, &slot.mailbox_id) => {
+            if c.effective_state(now) != ConsultationState::Open {
+                return tool_ok(json!({ "request_id": request_id.as_str(), "progress": null }));
+            }
+        }
         Ok(_) => return tool_err("consultation not found"),
         Err(e) => return tool_err(&e.to_string()),
     }
@@ -2484,34 +2587,18 @@ fn tool_artifact_send(shared: &SharedState, sid: &str, args: &Value, now: u64) -
         };
         (local_node, asker, peer_target)
     };
-    let safe_filename_str = artifact.safe_filename.as_str().to_owned();
-    let artifact_sha = artifact.sha256;
     let artifact_len = artifact.content.len();
-    match stage_and_commit_artifact_shared(
+    let outbound_target = (peer_target != local_node).then_some(&peer_target);
+    match stage_and_commit_artifact_with_outbox_shared(
         &shared.store,
         &shared.cfg.artifact_config,
         &local_node,
         &asker,
         &artifact,
+        outbound_target,
         now,
     ) {
         Ok(ArtifactStoreOutcome::Committed(detail)) => {
-            if peer_target != local_node
-                && let Err(e) = shared
-                    .store
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .enqueue_artifact_outbox(
-                        &peer_target,
-                        &asker,
-                        &request_id,
-                        &safe_filename_str,
-                        artifact_sha,
-                        now,
-                    )
-            {
-                return tool_err(&e.to_string());
-            }
             let delivery_state = if shared.outbound_tx.is_some() {
                 "queued"
             } else {

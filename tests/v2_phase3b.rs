@@ -394,7 +394,8 @@ async fn port_squatting_refuses_startup_and_revokes_bound_tokens() {
         err,
         McpHttpError::PortOccupiedTokensRevoked {
             port,
-            revoked_count: 1
+            revoked_count: 1,
+            persisted: true,
         } if port == occupied_port
     ));
 
@@ -1628,4 +1629,187 @@ async fn strict_http_parser_thread_id_banner_clear_slot_cap_and_inline_toml() {
     let updated = fs::read_to_string(&toml_path).unwrap();
     assert!(!updated.contains("un-agent-link"));
     assert!(updated.contains("other"));
+}
+
+#[tokio::test]
+async fn sse_limit_503_recovery_dirty_revoke_flush_banner_clear_and_inbox_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ed25519Keypair::generate().unwrap();
+    let clock = Arc::new(AtomicU64::new(NOW));
+
+    // 1. TokenStore retries dirty revocation flush even when no remaining active target exists.
+    let tok_dir = dir.path().join("tok_lock");
+    fs::create_dir_all(&tok_dir).unwrap();
+    let tok_path = tok_dir.join("tokens.dat");
+    let mut ts = TokenStore::open(&tok_path).unwrap();
+    let (auth_t, _secret_t) = ts.issue_token("default", "codex", 47890, NOW).unwrap();
+    // Place a directory at the target file path so atomic persist fails cleanly.
+    fs::remove_file(&tok_path).unwrap();
+    fs::create_dir_all(&tok_path).unwrap();
+    let (rev1, res1) = ts.emergency_revoke_token_immediate(&auth_t.token_id, NOW + 1);
+    assert_eq!(rev1.len(), 1);
+    assert!(res1.is_err());
+    assert!(ts.has_dirty_revocations());
+    // Retry while still unwritable -> still returns Err even though revoked list is now empty.
+    let (rev2, res2) = ts.emergency_revoke_token_immediate(&auth_t.token_id, NOW + 2);
+    assert!(rev2.is_empty());
+    assert!(res2.is_err());
+    assert!(ts.has_dirty_revocations());
+    // Restore writable path -> retry flushes and clears dirty flag.
+    fs::remove_dir(&tok_path).unwrap();
+    let (_rev3, res3) = ts.emergency_revoke_token_immediate(&auth_t.token_id, NOW + 3);
+    assert!(res3.is_ok());
+    assert!(!ts.has_dirty_revocations());
+    let reopened = TokenStore::open(&tok_path).unwrap();
+    assert_eq!(reopened.records()[0].status, TokenStatus::Revoked);
+
+    // 2. SSE conn limit 503 MUST NOT strand the session in 409 Conflict.
+    let store = V2Store::open(
+        dir.path().join("sse.sqlite3"),
+        dir.path().join("sse-floor.json"),
+        cluster_id(),
+        node("alpha"),
+        ca.public_bytes(),
+        DaemonTrustState::Healthy,
+    )
+    .unwrap();
+    let mut tokens = TokenStore::open(dir.path().join("sse-tokens.dat")).unwrap();
+    let (_meta, tok) = tokens.issue_token("default", "claude", 0, NOW).unwrap();
+    let saved = SavedSessionsStore::open(dir.path().join("sse-saved.json")).unwrap();
+    let clock_ref = clock.clone();
+    let mut cfg = McpHttpConfig::loopback_default("default", dir.path().join("sse-art"));
+    cfg.port = 0;
+    cfg.enforce_bound_port = false;
+    cfg.max_sse_connections = 1;
+    let mut handle = McpHttpServer::bind_ephemeral_for_test(
+        cfg,
+        store,
+        tokens,
+        saved,
+        Arc::new(move || clock_ref.load(Ordering::Relaxed)),
+    )
+    .unwrap();
+    let port = handle.local_addr().port();
+
+    let sid1 = init_session(port, "/mcp/claude", tok.as_str()).await;
+    let sid2 = init_session(port, "/mcp/claude", tok.as_str()).await;
+
+    let mut sse1 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    sse1.write_all(
+        format!(
+            "GET /mcp/claude HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nMcp-Session-Id: {sid1}\r\n\r\n",
+            tok.as_str()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut buf = [0u8; 128];
+    let _ = sse1.read(&mut buf).await.unwrap();
+
+    // sid2 hits max_sse_connections = 1 -> 503 Service Unavailable.
+    let sse2_resp = send_raw(
+        port,
+        format!(
+            "GET /mcp/claude HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nMcp-Session-Id: {sid2}\r\n\r\n",
+            tok.as_str()
+        )
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(sse2_resp.status, 503);
+
+    // Drop sse1 to free permit -> sid2 must now succeed with 200 (not 409!).
+    drop(sse1);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let mut sse2_ok = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    sse2_ok
+        .write_all(
+            format!(
+                "GET /mcp/claude HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nMcp-Session-Id: {sid2}\r\n\r\n",
+                tok.as_str()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut ok_buf = [0u8; 128];
+    let n = sse2_ok.read(&mut ok_buf).await.unwrap();
+    assert!(String::from_utf8_lossy(&ok_buf[..n]).starts_with("HTTP/1.1 200 OK"));
+    drop(sse2_ok);
+
+    // 3. Banner saved with thread_id + slot_hint is cleared by explicit banner: "" on that slot.
+    let (_, a_set) = call_tool(
+        port,
+        "/mcp/claude",
+        tok.as_str(),
+        &sid1,
+        "announce",
+        json!({ "banner": "hinted-role", "thread_id": "t-hinted", "slot_hint": "h1" }),
+    )
+    .await;
+    assert_eq!(a_set["structuredContent"]["banner"], "hinted-role");
+    let (_, a_clr) = call_tool(
+        port,
+        "/mcp/claude",
+        tok.as_str(),
+        &sid1,
+        "announce",
+        json!({ "banner": "", "thread_id": "t-hinted" }),
+    )
+    .await;
+    assert!(a_clr["structuredContent"]["banner"].is_null());
+    let (_, a_restore) = call_tool(
+        port,
+        "/mcp/claude",
+        tok.as_str(),
+        &sid2,
+        "announce",
+        json!({ "thread_id": "t-hinted", "restore_banner": true }),
+    )
+    .await;
+    assert!(a_restore["structuredContent"]["banner"].is_null());
+
+    // 4. tool_progress returns null once consultation expires (even before background sweep).
+    let (_, ask_res) = call_tool(
+        port,
+        "/mcp/claude",
+        tok.as_str(),
+        &sid1,
+        "ask",
+        json!({ "target_node": "beta", "to_mailbox": "~codex/00000001", "body": "q", "ttl_secs": 10 }),
+    )
+    .await;
+    let req_id = ask_res["structuredContent"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    clock.store(NOW + 20, Ordering::Relaxed);
+    let (_, prog_res) = call_tool(
+        port,
+        "/mcp/claude",
+        tok.as_str(),
+        &sid1,
+        "progress",
+        json!({ "request_id": req_id }),
+    )
+    .await;
+    assert_eq!(prog_res["isError"], false);
+    assert!(prog_res["structuredContent"]["progress"].is_null());
+
+    // 5. tool_inbox returns pagination metadata.
+    let (_, inbox_res) = call_tool(
+        port,
+        "/mcp/claude",
+        tok.as_str(),
+        &sid1,
+        "inbox",
+        json!({ "limit": 10 }),
+    )
+    .await;
+    assert_eq!(inbox_res["isError"], false);
+    assert_eq!(inbox_res["structuredContent"]["has_more"], false);
+    assert!(inbox_res["structuredContent"]["next_cursor"].is_null());
+
+    handle.shutdown();
 }

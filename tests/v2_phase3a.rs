@@ -1426,7 +1426,7 @@ fn uncommitted_renewal_timeout_revokes_new_cert_serial_not_old() {
     // Late commit against an already-revoked uncommitted renewal must fail.
     assert!(matches!(
         s.record_issuer_renewal_commit(&node("node-r"), [0x55; 16], [0x66; 32], NOW + 4_000),
-        Err(V2StoreError::InvalidInput(_))
+        Err(V2StoreError::RenewalExpired)
     ));
 }
 
@@ -1552,7 +1552,7 @@ fn replacement_renewal_after_new_serial_revoked_and_deterministic_ttl() {
     // Commit at or past issued_at + 3_600 s MUST be rejected deterministically before sweep.
     assert!(matches!(
         s.record_issuer_renewal_commit(&node("node-r"), rid1, sha1, NOW + 3_600),
-        Err(V2StoreError::InvalidInput(_))
+        Err(V2StoreError::RenewalExpired)
     ));
 
     // Expire and revoke the uncommitted new_cert_serial.
@@ -1590,7 +1590,7 @@ fn replacement_renewal_after_new_serial_revoked_and_deterministic_ttl() {
             b"resp-replay",
             NOW + 3_602,
         ),
-        Err(V2StoreError::InvalidInput(_))
+        Err(V2StoreError::RenewalExpired)
     ));
 
     // Replacement renewal with a fresh renewal_id succeeds and archives the expired record.
@@ -1682,7 +1682,7 @@ fn fair_inbox_durable_outbox_shared_artifact_uniqueness_and_prune() {
     let top2 = s
         .list_inbox_for_mailbox_paged(&mb("codex"), NOW + 10, 2, None)
         .unwrap();
-    let senders: BTreeSet<&str> = top2.iter().map(|c| c.asker_node.as_str()).collect();
+    let senders: BTreeSet<&str> = top2.items.iter().map(|c| c.asker_node.as_str()).collect();
     assert!(senders.contains("node-b"));
     assert!(senders.contains("node-c"));
 
@@ -1710,7 +1710,28 @@ fn fair_inbox_durable_outbox_shared_artifact_uniqueness_and_prune() {
     let reclaimed = s.claim_due_outbox(10, NOW + 1).unwrap();
     assert_eq!(reclaimed.len(), 1);
     assert_eq!(reclaimed[0].attempts, 2);
-    assert!(s.mark_outbox_delivered(reclaimed[0].id, NOW + 2).unwrap());
+    // Stale attempt 1 MUST NOT update state.
+    assert!(
+        !s.mark_outbox_retry(reclaimed[0].id, 1, NOW + 5, NOW + 2)
+            .unwrap()
+    );
+    assert!(
+        s.mark_outbox_delivered(reclaimed[0].id, reclaimed[0].attempts, NOW + 2)
+            .unwrap()
+    );
+    // Late retry after terminal delivered MUST NOT revert to pending.
+    assert!(
+        !s.mark_outbox_retry(reclaimed[0].id, reclaimed[0].attempts, NOW + 10, NOW + 3)
+            .unwrap()
+    );
+    // Delivering ask outbox also updates consultation delivery_state atomically.
+    assert_eq!(
+        s.get_consultation(&node("node-a"), &local_rid)
+            .unwrap()
+            .unwrap()
+            .delivery_state,
+        DeliveryState::Delivered
+    );
 
     // Consultation-wide artifact uniqueness across participants (asker vs target).
     let art_data = b"artifact-one".to_vec();
@@ -1761,4 +1782,300 @@ fn fair_inbox_durable_outbox_shared_artifact_uniqueness_and_prune() {
     assert_eq!(report.pruned_artifacts, 1);
     assert_eq!(report.pruned_artifact_files, 1);
     assert_eq!(report.pruned_outbox, 1);
+}
+
+#[test]
+fn archived_renewal_id_rejected_multipage_inbox_atomic_artifact_outbox_and_retention_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let art_cfg = ArtifactJournalConfig::new(dir.path().join("artifacts"));
+    let ca = Ed25519Keypair::generate().unwrap();
+    let mut s = open_fresh(&dir, &ca, "node-a", DaemonTrustState::Healthy);
+    s.mark_initialized().unwrap();
+
+    // 1. Archived renewal_id A stays rejected even after replacement renewal B expires & is revoked.
+    let old_ser = serial(60);
+    let rid_a = [0xA1; 16];
+    let rid_b = [0xB2; 16];
+    let rid_c = [0xC3; 16];
+    let iss_a = make_issuance(&ca, "node-r", 61, 1, NOW + 86_400);
+    s.record_issuer_renewal(
+        &node("node-r"),
+        old_ser,
+        NOW + 10_000,
+        rid_a,
+        iss_a,
+        [0x11; 32],
+        [0x21; 32],
+        [0x31; 32],
+        b"ra",
+        NOW,
+    )
+    .unwrap();
+    let due_a = s.due_renewal_revocations(NOW + 3_600).unwrap();
+    let rev_a = RevocationEntryV2::sign(
+        &ca,
+        cluster_id(),
+        RevocationScope::Certificate,
+        node("node-r"),
+        None,
+        Some(due_a[0].target_cert_serial),
+        node("node-a"),
+        NOW + 3_601,
+        "expired a".to_owned(),
+        due_a[0].target_cert_not_after,
+    )
+    .unwrap();
+    s.mark_renewal_revoked(&node("node-r"), old_ser, true, rev_a)
+        .unwrap();
+
+    let iss_b = make_issuance(&ca, "node-r", 62, 1, NOW + 90_000);
+    s.record_issuer_renewal(
+        &node("node-r"),
+        old_ser,
+        NOW + 10_000,
+        rid_b,
+        iss_b,
+        [0x12; 32],
+        [0x22; 32],
+        [0x32; 32],
+        b"rb",
+        NOW + 3_602,
+    )
+    .unwrap();
+    let due_b = s.due_renewal_revocations(NOW + 7_202).unwrap();
+    let rev_b = RevocationEntryV2::sign(
+        &ca,
+        cluster_id(),
+        RevocationScope::Certificate,
+        node("node-r"),
+        None,
+        Some(due_b[0].target_cert_serial),
+        node("node-a"),
+        NOW + 7_203,
+        "expired b".to_owned(),
+        due_b[0].target_cert_not_after,
+    )
+    .unwrap();
+    s.mark_renewal_revoked(&node("node-r"), old_ser, true, rev_b)
+        .unwrap();
+
+    let iss_reuse = make_issuance(&ca, "node-r", 63, 1, NOW + 95_000);
+    assert!(matches!(
+        s.record_issuer_renewal(
+            &node("node-r"),
+            old_ser,
+            NOW + 10_000,
+            rid_a,
+            iss_reuse.clone(),
+            [0x13; 32],
+            [0x23; 32],
+            [0x33; 32],
+            b"ra2",
+            NOW + 7_204,
+        ),
+        Err(V2StoreError::RenewalExpired)
+    ));
+    assert!(
+        s.is_renewal_id_archived(&node("node-r"), old_ser, rid_a)
+            .unwrap()
+    );
+    // Fresh rid_c still succeeds.
+    assert_eq!(
+        s.record_issuer_renewal(
+            &node("node-r"),
+            old_ser,
+            NOW + 10_000,
+            rid_c,
+            iss_reuse,
+            [0x13; 32],
+            [0x23; 32],
+            [0x33; 32],
+            b"rc",
+            NOW + 7_204,
+        )
+        .unwrap(),
+        IssuerRenewalOutcome::Issued
+    );
+
+    // 2. Consistent multi-page round-robin inbox cursor returns 180/180 items with 0 skips.
+    let mut allowed = BTreeSet::new();
+    allowed.insert(mb("codex").as_str().to_owned());
+    for (sender, count, base_ts) in [("node-b", 120u64, NOW), ("node-c", 60u64, NOW + 1_000)] {
+        for i in 0..count {
+            let mut tid = [0u8; 16];
+            tid[0] = sender.as_bytes()[5];
+            tid[8..16].copy_from_slice(&i.to_be_bytes());
+            let ask = DeliverV2 {
+                kind: DeliverKind::Ask,
+                transfer_id: tid,
+                request_id: rid(&format!(
+                    "{}{i:031x}",
+                    if sender == "node-b" { "b" } else { "c" }
+                )),
+                from_mailbox_id: mb("claude"),
+                to_mailbox_id: mb("codex"),
+                body_utf8: "msg".to_owned(),
+                consultation_expires_at: NOW + 10_000,
+                from_banner: None,
+            };
+            s.apply_inbound_deliver(
+                &node(sender),
+                &node("node-a"),
+                &ask,
+                &allowed,
+                base_ts + i,
+                base_ts + i,
+            )
+            .unwrap();
+        }
+    }
+    let mut seen = BTreeSet::new();
+    let mut cursor = None;
+    loop {
+        let page = s
+            .list_inbox_for_mailbox_paged(&mb("codex"), NOW + 2_000, 40, cursor.as_ref())
+            .unwrap();
+        for item in page.items {
+            assert!(
+                seen.insert((
+                    item.asker_node.as_str().to_owned(),
+                    item.request_id.as_str().to_owned()
+                )),
+                "duplicate item in inbox pagination"
+            );
+        }
+        if !page.has_more {
+            break;
+        }
+        cursor = page.next_cursor;
+        assert!(cursor.is_some());
+    }
+    assert_eq!(seen.len(), 180);
+
+    // 3. Atomic artifact commit + outbox enqueue, idempotent Duplicate enqueue, and retention guard.
+    let local_rid = rid("d0000000000000000000000000000001");
+    s.create_local_ask_with_retry(AskRetryRequest {
+        profile: "default",
+        agent: "codex",
+        retry_key: None,
+        request_id: &local_rid,
+        transfer_id: [0xD1; 16],
+        target_node: &node("node-b"),
+        from_mailbox_id: &mb("codex"),
+        to_mailbox_id: &mb("claude"),
+        body_utf8: "send art",
+        from_banner: None,
+        ttl_secs: 60,
+        now_unix: NOW,
+    })
+    .unwrap();
+    let art_bytes = b"atomic-outbox-bytes".to_vec();
+    let art = ArtifactV2 {
+        request_id: local_rid.clone(),
+        safe_filename: SafeFilename::parse("atomic.bin").unwrap(),
+        sha256: sha256(&art_bytes),
+        content: art_bytes,
+    };
+    let shared = std::sync::Mutex::new(s);
+    assert!(matches!(
+        un_agent_link::v2::stage_and_commit_artifact_with_outbox_shared(
+            &shared,
+            &art_cfg,
+            &node("node-a"),
+            &node("node-a"),
+            &art,
+            Some(&node("node-b")),
+            NOW,
+        )
+        .unwrap(),
+        ArtifactStoreOutcome::Committed(_)
+    ));
+    // Simulate outbox loss and retry -> Duplicate branch restores missing artifact outbox row once.
+    {
+        let s = shared.lock().unwrap();
+        let raw_db = Connection::open(dir.path().join("ual-v2.sqlite3")).unwrap();
+        raw_db
+            .execute("DELETE FROM outbox WHERE kind = 'artifact'", [])
+            .unwrap();
+        assert_eq!(
+            s.list_outbox_for_request(&node("node-a"), &local_rid)
+                .unwrap()
+                .iter()
+                .filter(|o| o.kind == un_agent_link::v2::OutboxKind::Artifact)
+                .count(),
+            0
+        );
+    }
+    assert!(matches!(
+        un_agent_link::v2::stage_and_commit_artifact_with_outbox_shared(
+            &shared,
+            &art_cfg,
+            &node("node-a"),
+            &node("node-a"),
+            &art,
+            Some(&node("node-b")),
+            NOW + 1,
+        )
+        .unwrap(),
+        ArtifactStoreOutcome::Duplicate(_)
+    ));
+    let mut s = shared.into_inner().unwrap();
+    assert_eq!(
+        s.list_outbox_for_request(&node("node-a"), &local_rid)
+            .unwrap()
+            .iter()
+            .filter(|o| o.kind == un_agent_link::v2::OutboxKind::Artifact)
+            .count(),
+        1
+    );
+    // Answering consultation with in-flight artifact outbox prevents pruning until terminal.
+    let mut allowed2 = BTreeSet::new();
+    allowed2.insert(mb("codex").as_str().to_owned());
+    let claimed = s.claim_due_outbox(10, NOW + 1).unwrap();
+    assert!(
+        claimed
+            .iter()
+            .any(|o| o.kind == un_agent_link::v2::OutboxKind::Artifact)
+    );
+    let reply = DeliverV2 {
+        kind: DeliverKind::Reply,
+        transfer_id: [0xD2; 16],
+        request_id: local_rid.clone(),
+        from_mailbox_id: mb("claude"),
+        to_mailbox_id: mb("codex"),
+        body_utf8: "done".to_owned(),
+        consultation_expires_at: NOW + 60,
+        from_banner: None,
+    };
+    assert_eq!(
+        s.apply_inbound_deliver(
+            &node("node-b"),
+            &node("node-a"),
+            &reply,
+            &allowed2,
+            NOW + 2,
+            NOW + 2
+        )
+        .unwrap(),
+        DeliverApplyOutcome::Applied
+    );
+    // Prune MUST preserve consultation + artifact while artifact outbox row is in_flight.
+    let report1 = s.prune_expired_records(&art_cfg, NOW + 5_000, 100).unwrap();
+    assert_eq!(report1.pruned_artifacts, 0);
+    assert!(
+        s.get_consultation(&node("node-a"), &local_rid)
+            .unwrap()
+            .is_some()
+    );
+    // Once all outbox rows for the consultation reach terminal state, retention reclaims it.
+    for ob in &claimed {
+        if ob.request_id == local_rid {
+            assert!(
+                s.mark_outbox_delivered(ob.id, ob.attempts, NOW + 5_001)
+                    .unwrap()
+            );
+        }
+    }
+    let report2 = s.prune_expired_records(&art_cfg, NOW + 6_000, 100).unwrap();
+    assert_eq!(report2.pruned_artifacts, 1);
 }

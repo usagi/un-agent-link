@@ -1550,6 +1550,321 @@ fn doctor_warns_on_corrupt_reload_backoff_and_peer_directory_preserves_higher_ce
         cert_epoch: None,
         in_reply_to: None,
     };
-    assert!(peers.update_snapshot(node("beta"), old_der, old_leaf, snap, NOW + 1));
+    assert!(peers.update_snapshot(
+        node("beta"),
+        old_der.clone(),
+        old_leaf.clone(),
+        snap,
+        NOW + 1
+    ));
     assert_eq!(peers.get(&node("beta")).unwrap().leaf_cert.ext.cert_seq, 2);
+
+    // Older snapshot carrying a HIGHER cert_seq MUST still update the stored certificate.
+    let newer_der = issue_leaf_cert(LeafIssueParams {
+        ca_cert_der: &ca.cert_der,
+        ca_key: &ca.keypair,
+        node_name: &node("beta"),
+        leaf_ed25519_pub: &ed.public_bytes(),
+        ext: &LeafExtV2 {
+            cert_seq: 3,
+            enc_x25519_pub: x.public_bytes(),
+            initial_pubkey_sha256: init_pk,
+        },
+        serial: serial(52),
+        not_before_unix: NOW - 60,
+        not_after_unix: NOW + 90 * 86_400,
+    })
+    .unwrap();
+    let newer_leaf = verify_leaf_cert(&ca.cert_der, &newer_der, &node("beta"), NOW).unwrap();
+    let stale_snap = un_agent_link_protocol::payloads::InfoSnapshotV2 {
+        snapshot_generation: 1,
+        snapshot_seq: 1,
+        snapshot_expires_at: NOW + 120,
+        node_description: "beta-stale".to_owned(),
+        tags: Vec::new(),
+        fixed_mailboxes: Vec::new(),
+        active_sessions: Vec::new(),
+        revocation_entry_count: 0,
+        revocation_set_hash: [0; 32],
+        issuance_event_count: 0,
+        issuance_set_hash: [0; 32],
+        issuer_epoch: None,
+        cert_epoch: None,
+        in_reply_to: None,
+    };
+    assert!(!peers.update_snapshot(
+        node("beta"),
+        newer_der,
+        newer_leaf.clone(),
+        stale_snap,
+        NOW + 2,
+    ));
+    assert_eq!(peers.get(&node("beta")).unwrap().leaf_cert.ext.cert_seq, 3);
+
+    // When the held higher cert_seq is revoked, observe_cert_checked falls back to valid lower cert_seq.
+    let mut revs = un_agent_link_protocol::state::RevocationSet::new();
+    let rev_entry = RevocationEntryV2::sign(
+        &ca.keypair,
+        cluster_id(),
+        RevocationScope::Certificate,
+        node("beta"),
+        None,
+        Some(newer_leaf.serial),
+        node("alpha"),
+        NOW + 3,
+        "revoked higher seq".to_owned(),
+        newer_leaf.not_after,
+    )
+    .unwrap();
+    revs.insert_verified(rev_entry, &ca.keypair.public_bytes(), cluster_id())
+        .unwrap();
+    peers.observe_cert_checked(node("beta"), old_der, old_leaf, &revs, NOW + 3);
+    assert_eq!(peers.get(&node("beta")).unwrap().leaf_cert.ext.cert_seq, 0);
+}
+
+#[test]
+fn zstd_compressed_state_sync_multipage_and_startup_renewal_maintenance() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = generate_ca(cluster_id(), NOW - 60, NOW + 365 * 86_400).unwrap();
+    let ie = IssuerEpochV2::sign(&ca.keypair, cluster_id(), 1, node("alpha"), NOW).unwrap();
+    let ce = CertEpochV2::sign(&ca.keypair, cluster_id(), 1, NOW).unwrap();
+
+    let mut store_a = V2Store::open(
+        dir.path().join("a.sqlite3"),
+        dir.path().join("a-floor.json"),
+        cluster_id(),
+        node("alpha"),
+        ca.keypair.public_bytes(),
+        DaemonTrustState::Healthy,
+    )
+    .unwrap();
+    store_a.mark_initialized().unwrap();
+    store_a.insert_issuer_epoch(ie.clone()).unwrap();
+    store_a.insert_cert_epoch(ce.clone()).unwrap();
+
+    // Populate enough revocations (> 70) so the encoded StateSyncBundleV2 triggers Compression::Zstd.
+    for i in 1..=72u8 {
+        let rev = RevocationEntryV2::sign(
+            &ca.keypair,
+            cluster_id(),
+            RevocationScope::Certificate,
+            node(&format!("retired-{i}")),
+            None,
+            Some(serial(i)),
+            node("alpha"),
+            NOW,
+            format!("revoked-reason-padding-for-zstd-compression-check-{i}"),
+            NOW + 86_400,
+        )
+        .unwrap();
+        store_a.insert_revocation(rev, NOW).unwrap();
+    }
+    // Also enqueue an overdue uncommitted renewal so run_startup_maintenance revokes it.
+    let iss_overdue = un_agent_link_protocol::state::IssuanceEventV2::sign(
+        &ca.keypair,
+        cluster_id(),
+        node("gamma"),
+        [0x77; 32],
+        [0x88; 32],
+        serial(200),
+        1,
+        un_agent_link_protocol::state::IssuanceKind::Renew,
+        NOW + 86_400,
+        node("alpha"),
+        1,
+        NOW - 4_000,
+    )
+    .unwrap();
+    store_a
+        .record_issuer_renewal(
+            &node("gamma"),
+            serial(199),
+            NOW + 10_000,
+            [0x66; 16],
+            iss_overdue,
+            [0x44; 32],
+            [0x55; 32],
+            [0x66; 32],
+            b"resp",
+            NOW - 4_000,
+        )
+        .unwrap();
+
+    let id_a = make_identity(&ca, "alpha", 250, true);
+    let rt_a = V2DaemonRuntime::new(
+        store_a,
+        id_a,
+        ArtifactJournalConfig::new(dir.path().join("art-a")),
+    );
+    let maint = rt_a.run_startup_maintenance(NOW);
+    assert_eq!(maint.renewal_revocations_applied, 1);
+    assert_eq!(maint.renewal_revocations_failed, 0);
+    assert!(
+        maint.errors.is_empty(),
+        "unexpected errors: {:?}",
+        maint.errors
+    );
+
+    // Bootstrap node beta over multi-page Zstd-compressed StateSync replies.
+    let store_b = V2Store::open(
+        dir.path().join("b.sqlite3"),
+        dir.path().join("b-floor.json"),
+        cluster_id(),
+        node("beta"),
+        ca.keypair.public_bytes(),
+        DaemonTrustState::BootstrapSyncRequired,
+    )
+    .unwrap();
+    let id_b = make_identity(&ca, "beta", 251, false);
+    let rt_b = V2DaemonRuntime::new(
+        store_b,
+        id_b,
+        ArtifactJournalConfig::new(dir.path().join("art-b")),
+    );
+
+    let mut rev_cursor = None;
+    let mut iss_cursor = None;
+    let mut saw_zstd = false;
+    for _ in 0..8 {
+        let req_env = rt_b
+            .build_state_sync_request(&node("alpha"), rev_cursor, iss_cursor, NOW)
+            .unwrap();
+        let req_nonce = req_env.envelope.nonce;
+        let (rev_h, iss_h) = {
+            let s = rt_b.store.lock().unwrap();
+            (s.revocations().set_hash(), s.issuances().set_hash())
+        };
+        let req_payload = StateSyncReqV2 {
+            rev_after_digest: rev_cursor,
+            rev_max_entries: 64,
+            requester_rev_set_hash: rev_h,
+            iss_after_digest: iss_cursor,
+            iss_max_entries: 32,
+            requester_iss_set_hash: iss_h,
+        };
+        let reply = match rt_a.handle_inbound_query(Purpose::StateSync, &req_env.encoded, NOW) {
+            InboundAction::ReplyBytes(b) => b,
+            InboundAction::SilentDrop => panic!("expected StateSync reply"),
+        };
+        let decoded_env = un_agent_link_protocol::envelope::SignedEnvelopeV2::decode_closed(
+            &reply,
+            Purpose::StateSync,
+        )
+        .unwrap();
+        if decoded_env.compression == un_agent_link_protocol::Compression::Zstd {
+            saw_zstd = true;
+        }
+        let step = rt_b
+            .apply_state_sync_reply(&reply, &node("alpha"), &req_payload, req_nonce, NOW)
+            .unwrap();
+        rev_cursor = step.next_rev_cursor;
+        iss_cursor = step.next_iss_cursor;
+        if !step.rev_has_more && !step.iss_has_more {
+            assert!(step.hashes_match);
+            break;
+        }
+    }
+    assert!(
+        saw_zstd,
+        "expected at least one Zstd-compressed StateSyncBundleV2"
+    );
+    assert_eq!(
+        rt_b.store.lock().unwrap().revocations().len(),
+        rt_a.store.lock().unwrap().revocations().len()
+    );
+
+    // Superset recovery convergence: add an extra local revocation on beta (absent on alpha),
+    // simulate missing floor marker recovery, then verify full-scan convergence succeeds.
+    let extra_rev = RevocationEntryV2::sign(
+        &ca.keypair,
+        cluster_id(),
+        RevocationScope::Certificate,
+        node("extra-local"),
+        None,
+        Some(serial(240)),
+        node("alpha"),
+        NOW,
+        "local superset entry".to_owned(),
+        NOW + 86_400,
+    )
+    .unwrap();
+    rt_b.store
+        .lock()
+        .unwrap()
+        .insert_revocation(extra_rev, NOW)
+        .unwrap();
+    let rev_hash_b = rt_b.store.lock().unwrap().revocations().set_hash();
+    let iss_hash_b = rt_b.store.lock().unwrap().issuances().set_hash();
+    rt_b.store
+        .lock()
+        .unwrap()
+        .complete_bootstrap_sync(rev_hash_b, iss_hash_b)
+        .unwrap();
+    assert_eq!(
+        rt_b.store.lock().unwrap().trust_state(),
+        DaemonTrustState::Healthy
+    );
+    drop(rt_b);
+    std::fs::remove_file(dir.path().join("b-floor.json")).unwrap();
+    let store_b2 = V2Store::open(
+        dir.path().join("b.sqlite3"),
+        dir.path().join("b-floor.json"),
+        cluster_id(),
+        node("beta"),
+        ca.keypair.public_bytes(),
+        DaemonTrustState::Healthy,
+    )
+    .unwrap();
+    assert_eq!(store_b2.trust_state(), DaemonTrustState::RecoverySyncOnly);
+    let id_b2 = make_identity(&ca, "beta", 251, false);
+    let rt_b2 = V2DaemonRuntime::new(
+        store_b2,
+        id_b2,
+        ArtifactJournalConfig::new(dir.path().join("art-b")),
+    );
+    let mut rev_cursor = None;
+    let mut iss_cursor = None;
+    for _ in 0..8 {
+        let req_env = rt_b2
+            .build_state_sync_request(&node("alpha"), rev_cursor, iss_cursor, NOW)
+            .unwrap();
+        let req_nonce = req_env.envelope.nonce;
+        let (rev_h, iss_h) = {
+            let s = rt_b2.store.lock().unwrap();
+            (s.revocations().set_hash(), s.issuances().set_hash())
+        };
+        let req_payload = StateSyncReqV2 {
+            rev_after_digest: rev_cursor,
+            rev_max_entries: 64,
+            requester_rev_set_hash: rev_h,
+            iss_after_digest: iss_cursor,
+            iss_max_entries: 32,
+            requester_iss_set_hash: iss_h,
+        };
+        let reply = match rt_a.handle_inbound_query(Purpose::StateSync, &req_env.encoded, NOW) {
+            InboundAction::ReplyBytes(b) => b,
+            InboundAction::SilentDrop => panic!("expected StateSync reply"),
+        };
+        let step = rt_b2
+            .apply_state_sync_reply(&reply, &node("alpha"), &req_payload, req_nonce, NOW)
+            .unwrap();
+        rev_cursor = step.next_rev_cursor;
+        iss_cursor = step.next_iss_cursor;
+        if !step.rev_has_more && !step.iss_has_more {
+            break;
+        }
+    }
+    assert_eq!(
+        rt_b2
+            .store
+            .lock()
+            .unwrap()
+            .complete_recovery_sync(false, NOW)
+            .unwrap(),
+        un_agent_link::v2::RecoveryCompletion::Recovered
+    );
+    assert_eq!(
+        rt_b2.store.lock().unwrap().trust_state(),
+        DaemonTrustState::Healthy
+    );
 }

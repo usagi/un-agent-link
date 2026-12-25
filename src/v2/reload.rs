@@ -156,10 +156,13 @@ where
                 };
             let (swapped, drain_outcome, _drain_err) = prepared.swap_and_drain(drain_timeout).await;
             if let Err(err) = commit_hook().await {
-                // Keep caller's failure counter intact: finish on a scratch clone, then
-                // record the commit failure against the caller's `backoff`.
-                let mut scratch = ReloadBackoffState::from_snapshot(backoff.snapshot());
-                let finished = swapped.finish(&mut scratch).await;
+                // Record the swapped controller's actual active cert/ACL fingerprints,
+                // then restore pre-swap failure count and record this commit failure.
+                let prev_failures = backoff.consecutive_failures();
+                let finished = swapped.finish(backoff).await;
+                let mut snap = backoff.snapshot();
+                snap.consecutive_failures = prev_failures;
+                *backoff = ReloadBackoffState::from_snapshot(snap);
                 backoff.record_failure(now_ms);
                 return Err(Box::new(LiveReloadError {
                     controller: Some(finished.controller),

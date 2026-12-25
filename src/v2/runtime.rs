@@ -10,7 +10,8 @@ use crate::v2::artifact_journal::{
 };
 use crate::v2::store::{
     DEFAULT_RECORD_RETENTION_SECS, DeliverApplyOutcome, IssuerRenewalOutcome,
-    PersistedReplayOutcome, ProgressApplyOutcome, ReplayCheckResult, V2Store, V2StoreError,
+    PersistedReplayOutcome, ProgressApplyOutcome, PruneReport, ReplayCheckResult, V2Store,
+    V2StoreError,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,7 +36,7 @@ use un_agent_link_protocol::payloads::{
 };
 use un_agent_link_protocol::state::{
     DaemonTrustState, IssuanceEventV2, IssuanceKind, RevocationEntryV2, RevocationInsertResult,
-    RevocationScope, generate_unique_serial,
+    RevocationScope, RevocationSet, generate_unique_serial,
 };
 use un_agent_link_protocol::{AckStatus, AckSubcode, HPKE_KEY_GRACE_SECS, ProtocolError, Purpose};
 use un_agent_link_zenoh::{
@@ -163,8 +164,48 @@ impl PeerDirectory {
         }
     }
 
+    /// Observe a verified leaf certificate, replacing an existing higher-`cert_seq`
+    /// certificate if that existing certificate has been revoked or expired.
+    pub fn observe_cert_checked(
+        &mut self,
+        node: NodeName,
+        leaf_cert_der: Vec<u8>,
+        leaf_cert: VerifiedLeafCert,
+        revocations: &RevocationSet,
+        now_unix: u64,
+    ) {
+        match self.peers.get_mut(&node) {
+            Some(existing) => {
+                let existing_unusable = existing.leaf_cert.not_after <= now_unix
+                    || revocations.is_revoked(
+                        &node,
+                        &existing.leaf_cert.ed25519_pubkey_sha256,
+                        existing.leaf_cert.serial,
+                    );
+                if existing_unusable || leaf_cert.ext.cert_seq >= existing.leaf_cert.ext.cert_seq {
+                    existing.leaf_cert_der = leaf_cert_der;
+                    existing.leaf_cert = leaf_cert;
+                }
+                existing.last_seen = existing.last_seen.max(now_unix);
+            }
+            None => {
+                self.peers.insert(
+                    node,
+                    PeerSnapshotRecord {
+                        leaf_cert_der,
+                        leaf_cert,
+                        snapshot_generation: 0,
+                        snapshot_seq: 0,
+                        last_seen: now_unix,
+                        snapshot: None,
+                    },
+                );
+            }
+        }
+    }
+
     /// Update snapshot only if `(snapshot_generation, snapshot_seq)` strictly advances.
-    /// Preserves any previously observed certificate with a higher `cert_seq`.
+    /// Always preserves/updates the highest valid `cert_seq` independently of snapshot ordering.
     pub fn update_snapshot(
         &mut self,
         node: NodeName,
@@ -174,23 +215,31 @@ impl PeerDirectory {
         now_unix: u64,
     ) -> bool {
         let incoming_ord = (snapshot.snapshot_generation, snapshot.snapshot_seq);
-        let (keep_cert_der, keep_cert) = if let Some(existing) = self.peers.get(&node) {
+        if let Some(existing) = self.peers.get_mut(&node) {
+            let keep_new_cert = leaf_cert.ext.cert_seq >= existing.leaf_cert.ext.cert_seq;
             if incoming_ord <= (existing.snapshot_generation, existing.snapshot_seq) {
+                if keep_new_cert {
+                    existing.leaf_cert_der = leaf_cert_der;
+                    existing.leaf_cert = leaf_cert;
+                }
+                existing.last_seen = existing.last_seen.max(now_unix);
                 return false;
             }
-            if leaf_cert.ext.cert_seq < existing.leaf_cert.ext.cert_seq {
-                (existing.leaf_cert_der.clone(), existing.leaf_cert.clone())
-            } else {
-                (leaf_cert_der, leaf_cert)
+            if keep_new_cert {
+                existing.leaf_cert_der = leaf_cert_der;
+                existing.leaf_cert = leaf_cert;
             }
-        } else {
-            (leaf_cert_der, leaf_cert)
-        };
+            existing.snapshot_generation = incoming_ord.0;
+            existing.snapshot_seq = incoming_ord.1;
+            existing.last_seen = now_unix;
+            existing.snapshot = Some(snapshot);
+            return true;
+        }
         self.peers.insert(
             node,
             PeerSnapshotRecord {
-                leaf_cert_der: keep_cert_der,
-                leaf_cert: keep_cert,
+                leaf_cert_der,
+                leaf_cert,
                 snapshot_generation: incoming_ord.0,
                 snapshot_seq: incoming_ord.1,
                 last_seen: now_unix,
@@ -198,6 +247,38 @@ impl PeerDirectory {
             },
         );
         true
+    }
+
+    /// Update snapshot independently from certificate observation, replacing a revoked or
+    /// expired higher-`cert_seq` certificate with the newly verified incoming certificate.
+    pub fn update_snapshot_checked(
+        &mut self,
+        node: NodeName,
+        leaf_cert_der: Vec<u8>,
+        leaf_cert: VerifiedLeafCert,
+        snapshot: InfoSnapshotV2,
+        revocations: &RevocationSet,
+        now_unix: u64,
+    ) -> bool {
+        self.observe_cert_checked(
+            node.clone(),
+            leaf_cert_der.clone(),
+            leaf_cert.clone(),
+            revocations,
+            now_unix,
+        );
+        let incoming_ord = (snapshot.snapshot_generation, snapshot.snapshot_seq);
+        if let Some(existing) = self.peers.get_mut(&node) {
+            if incoming_ord <= (existing.snapshot_generation, existing.snapshot_seq) {
+                return false;
+            }
+            existing.snapshot_generation = incoming_ord.0;
+            existing.snapshot_seq = incoming_ord.1;
+            existing.last_seen = now_unix;
+            existing.snapshot = Some(snapshot);
+            return true;
+        }
+        false
     }
 }
 
@@ -219,6 +300,28 @@ pub struct StateSyncStepOutcome {
     pub had_page_error: bool,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MaintenanceReport {
+    pub reconciled_artifacts: usize,
+    pub reset_outbox: usize,
+    pub expired_consultations: usize,
+    pub pruned_revocations: usize,
+    pub pruned_replay: usize,
+    pub pruned_records: PruneReport,
+    pub renewal_revocations_applied: usize,
+    pub renewal_revocations_failed: usize,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct SyncCycleProgress {
+    rev_started_at_none: bool,
+    iss_started_at_none: bool,
+    total_inserted_rev: usize,
+    total_inserted_iss: usize,
+    had_error: bool,
+}
+
 pub type SseNotifier = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 /// Fine-grained concurrent v2 daemon runtime.
@@ -236,6 +339,7 @@ pub struct V2DaemonRuntime {
     pub peers: Arc<RwLock<PeerDirectory>>,
     pub local_mailboxes: Arc<RwLock<BTreeSet<String>>>,
     local_active_sessions: RwLock<Vec<SessionClaimV2>>,
+    sync_cycles: Mutex<BTreeMap<NodeName, SyncCycleProgress>>,
     snapshot_seq: AtomicU64,
     sse_notifier: RwLock<Option<SseNotifier>>,
 }
@@ -273,12 +377,14 @@ impl V2DaemonRuntime {
             peers: Arc::new(RwLock::new(PeerDirectory::new())),
             local_mailboxes: Arc::new(RwLock::new(mailboxes)),
             local_active_sessions: RwLock::new(Vec::new()),
+            sync_cycles: Mutex::new(BTreeMap::new()),
             snapshot_seq: AtomicU64::new(0),
             sse_notifier: RwLock::new(None),
         }
     }
 
-    pub fn set_active_sessions(&self, sessions: Vec<SessionClaimV2>) {
+    pub fn set_active_sessions(&self, mut sessions: Vec<SessionClaimV2>) {
+        sessions.truncate(64);
         *self
             .local_active_sessions
             .write()
@@ -292,36 +398,78 @@ impl V2DaemonRuntime {
             .clone()
     }
 
-    /// Run crash-recovery and startup hygiene tasks (artifact reconcile, outbox recovery,
-    /// replay cache and expired record pruning).
-    pub fn run_startup_maintenance(&self, now_unix: u64) -> Result<(), V2StoreError> {
-        let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = reconcile_artifacts_on_startup(&mut s, &self.artifact_cfg)?;
-        let _ = s.reset_in_flight_outbox_on_startup(now_unix)?;
-        let _ = s.prune_replay_cache(now_unix)?;
-        let _ =
-            s.prune_expired_records(&self.artifact_cfg, now_unix, DEFAULT_RECORD_RETENTION_SECS)?;
-        Ok(())
-    }
-
-    /// Run periodic background maintenance (expiry sweeps, revocation pruning,
-    /// overdue renewal revocations, replay cache & retention pruning).
-    pub fn run_periodic_maintenance(&self, now_unix: u64) -> Result<(), V2StoreError> {
+    /// Run crash-recovery and startup hygiene tasks independently (artifact reconcile,
+    /// outbox recovery, replay cache, expired record pruning, and overdue renewal revocations).
+    pub fn run_startup_maintenance(&self, now_unix: u64) -> MaintenanceReport {
+        let mut report = MaintenanceReport::default();
         {
             let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = s.expire_consultations(now_unix)?;
-            if s.trust_state() != DaemonTrustState::RecoverySyncOnly {
-                let _ = s.prune_expired_revocations(now_unix)?;
+            match reconcile_artifacts_on_startup(&mut s, &self.artifact_cfg) {
+                Ok(r) => report.reconciled_artifacts = r.promoted_committed,
+                Err(e) => report.errors.push(format!("reconcile_artifacts: {e}")),
             }
-            let _ = s.prune_replay_cache(now_unix)?;
-            let _ = s.prune_expired_records(
+            match s.reset_in_flight_outbox_on_startup(now_unix) {
+                Ok(n) => report.reset_outbox = n,
+                Err(e) => report.errors.push(format!("reset_outbox: {e}")),
+            }
+            match s.prune_replay_cache(now_unix) {
+                Ok(n) => report.pruned_replay = n,
+                Err(e) => report.errors.push(format!("prune_replay: {e}")),
+            }
+            match s.prune_expired_records(
                 &self.artifact_cfg,
                 now_unix,
                 DEFAULT_RECORD_RETENTION_SECS,
-            )?;
+            ) {
+                Ok(r) => report.pruned_records = r,
+                Err(e) => report.errors.push(format!("prune_records: {e}")),
+            }
         }
-        let _ = self.process_due_renewal_revocations(now_unix)?;
-        Ok(())
+        let (applied, failed, errs) = self.process_due_renewal_revocations_detailed(now_unix);
+        report.renewal_revocations_applied = applied;
+        report.renewal_revocations_failed = failed;
+        report.errors.extend(errs);
+        report
+    }
+
+    /// Run periodic background maintenance independently (HPKE key expiry, consultation expiry,
+    /// revocation pruning, replay cache, retention pruning, and overdue renewal revocations).
+    pub fn run_periodic_maintenance(&self, now_unix: u64) -> MaintenanceReport {
+        let mut report = MaintenanceReport::default();
+        self.identity
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .expire_previous_x25519(now_unix);
+        {
+            let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            match s.expire_consultations(now_unix) {
+                Ok(n) => report.expired_consultations = n,
+                Err(e) => report.errors.push(format!("expire_consultations: {e}")),
+            }
+            if s.trust_state() != DaemonTrustState::RecoverySyncOnly {
+                match s.prune_expired_revocations(now_unix) {
+                    Ok(n) => report.pruned_revocations = n,
+                    Err(e) => report.errors.push(format!("prune_revocations: {e}")),
+                }
+            }
+            match s.prune_replay_cache(now_unix) {
+                Ok(n) => report.pruned_replay = n,
+                Err(e) => report.errors.push(format!("prune_replay: {e}")),
+            }
+            match s.prune_expired_records(
+                &self.artifact_cfg,
+                now_unix,
+                DEFAULT_RECORD_RETENTION_SECS,
+            ) {
+                Ok(r) => report.pruned_records = r,
+                Err(e) => report.errors.push(format!("prune_records: {e}")),
+            }
+        }
+        let (applied, failed, errs) = self.process_due_renewal_revocations_detailed(now_unix);
+        report.renewal_revocations_applied = applied;
+        report.renewal_revocations_failed = failed;
+        report.errors.extend(errs);
+        report
     }
 
     pub fn set_sse_notifier(&self, notifier: SseNotifier) {
@@ -594,7 +742,7 @@ impl V2DaemonRuntime {
             PayloadV2::Info(info) => match *info {
                 InfoMessageV2::Snapshot(snap) if snap.validate_for_put().is_ok() => {
                     let sender_cert_sha = sha256(&opened.envelope.sender_cert_der);
-                    {
+                    let revocations_snap = {
                         let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
                         let _ = s.confirm_enrollment_by_cert_sha256(sender_cert_sha, now_unix);
                         s.issuances_mut().observe_leaf(&opened.sender_cert);
@@ -604,15 +752,17 @@ impl V2DaemonRuntime {
                         if let Some(ce) = snap.cert_epoch.clone() {
                             let _ = s.insert_cert_epoch(ce);
                         }
-                    }
+                        s.revocations().clone()
+                    };
                     self.peers
                         .write()
                         .unwrap_or_else(|e| e.into_inner())
-                        .update_snapshot(
+                        .update_snapshot_checked(
                             opened.envelope.sender_node,
                             opened.envelope.sender_cert_der,
                             opened.sender_cert,
                             *snap,
+                            &revocations_snap,
                             now_unix,
                         )
                 }
@@ -683,22 +833,58 @@ impl V2DaemonRuntime {
                 "state_sync reply sender does not match expected peer",
             ));
         }
-        let bundle =
-            match PayloadV2::decode(Purpose::StateSync, &verified.envelope().payload_bytes)? {
-                PayloadV2::StateSync(msg) => match *msg {
-                    StateSyncMessageV2::Bundle(b) => *b,
-                    StateSyncMessageV2::Request(_) => {
-                        return Err(V2StoreError::InvalidInput("expected StateSyncBundleV2"));
-                    }
-                },
-                _ => {
-                    return Err(V2StoreError::InvalidInput(
-                        "unexpected payload in state_sync reply",
-                    ));
+        let permit = {
+            let mut rc = self.replay_cache.lock().unwrap_or_else(|e| e.into_inner());
+            match rc.begin_verified(&verified, now_unix) {
+                Ok(ReplayDecision::Proceed(p)) => p,
+                Ok(ReplayDecision::Duplicate(_)) => {
+                    return Err(V2StoreError::InvalidInput("duplicate state_sync reply"));
+                }
+                Err(e) => return Err(V2StoreError::Protocol(e.error)),
+            }
+        };
+        let opened = match open_verified(verified, &permit, None, now_unix) {
+            Ok(o) => o,
+            Err(e) => {
+                self.replay_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .cancel(permit);
+                return Err(V2StoreError::Protocol(e.error));
+            }
+        };
+        let bundle = match opened.payload {
+            PayloadV2::StateSync(msg) => match *msg {
+                StateSyncMessageV2::Bundle(b) => *b,
+                StateSyncMessageV2::Request(_) => {
+                    self.replay_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .cancel(permit);
+                    return Err(V2StoreError::InvalidInput("expected StateSyncBundleV2"));
+                }
+            },
+            _ => {
+                self.replay_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .cancel(permit);
+                return Err(V2StoreError::InvalidInput(
+                    "unexpected payload in state_sync reply",
+                ));
+            }
+        };
+        let validated =
+            match bundle.validate_against_request(sent_req, expected_nonce, &ca_pub, cluster_id) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.replay_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .cancel(permit);
+                    return Err(V2StoreError::Protocol(e));
                 }
             };
-        let validated =
-            bundle.validate_against_request(sent_req, expected_nonce, &ca_pub, cluster_id)?;
 
         // Persist valid CA-signed records even if bundle carried a partial error (§8.3).
         let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -739,21 +925,61 @@ impl V2DaemonRuntime {
             pruned_copy.set_hash() == bundle.rev_set_hash
                 && s.issuances().set_hash() == bundle.iss_set_hash
         };
-        let full_scan_converged = sent_req.rev_after_digest.is_none()
-            && sent_req.iss_after_digest.is_none()
-            && !validated.rev_has_more
-            && !validated.iss_has_more
-            && validated.page_error.is_none()
-            && inserted_revocations == 0
-            && inserted_issuances == 0
-            && (hashes_match || pruned_hashes_match);
-        let exact_final_page = hashes_match
-            && !validated.rev_has_more
-            && !validated.iss_has_more
-            && validated.page_error.is_none();
-        if exact_final_page || full_scan_converged {
+        let cycle_converged = {
+            let mut cycles = self.sync_cycles.lock().unwrap_or_else(|e| e.into_inner());
+            let entry =
+                if sent_req.rev_after_digest.is_none() && sent_req.iss_after_digest.is_none() {
+                    let fresh = SyncCycleProgress {
+                        rev_started_at_none: true,
+                        iss_started_at_none: true,
+                        total_inserted_rev: 0,
+                        total_inserted_iss: 0,
+                        had_error: false,
+                    };
+                    cycles.insert(expected_peer.clone(), fresh);
+                    cycles.get_mut(expected_peer).expect("just inserted")
+                } else {
+                    cycles.entry(expected_peer.clone()).or_default()
+                };
+            entry.total_inserted_rev = entry
+                .total_inserted_rev
+                .saturating_add(inserted_revocations);
+            entry.total_inserted_iss = entry.total_inserted_iss.saturating_add(inserted_issuances);
+            if validated.page_error.is_some() {
+                entry.had_error = true;
+            }
+            let exact_match = hashes_match
+                && !validated.rev_has_more
+                && !validated.iss_has_more
+                && validated.page_error.is_none();
+            let full_scan_done = entry.rev_started_at_none
+                && entry.iss_started_at_none
+                && !validated.rev_has_more
+                && !validated.iss_has_more
+                && !entry.had_error
+                && ((entry.total_inserted_rev == 0 && entry.total_inserted_iss == 0)
+                    || pruned_hashes_match);
+            let done = exact_match || full_scan_done;
+            if done {
+                cycles.remove(expected_peer);
+            }
+            done
+        };
+        if cycle_converged {
             s.mark_verified_sync_completed()?;
         }
+        drop(s);
+        self.replay_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .finish(
+                permit,
+                CachedOutcome {
+                    status: AckStatus::Ok,
+                    subcode: AckSubcode::None,
+                    detail_cbor: Vec::new(),
+                },
+            );
         Ok(StateSyncStepOutcome {
             inserted_revocations,
             inserted_issuances,
@@ -866,13 +1092,20 @@ impl V2DaemonRuntime {
             }
         };
 
+        let revocations_snap = self
+            .store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .revocations()
+            .clone();
         self.peers
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .observe_cert(
+            .observe_cert_checked(
                 sender.clone(),
                 opened.envelope.sender_cert_der.clone(),
                 opened.sender_cert.clone(),
+                &revocations_snap,
                 now_unix,
             );
 
@@ -1003,13 +1236,12 @@ impl V2DaemonRuntime {
                 };
                 let bundle_res = {
                     let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
-                    if !s.trust_state().allows_inbound_state_sync(false) {
+                    if !s.trust_state().allows_inbound_state_sync(false)
+                        || (s.trust_state() != DaemonTrustState::RecoverySyncOnly
+                            && s.prune_expired_revocations(now_unix).is_err())
+                    {
                         Err(())
                     } else {
-                        // Prune expired scope = 3 revocations before serving pages (outside RecoverySyncOnly).
-                        if s.trust_state() != DaemonTrustState::RecoverySyncOnly {
-                            let _ = s.prune_expired_revocations(now_unix);
-                        }
                         let rev_res = if req.rev_max_entries == 0 {
                             Ok((Vec::new(), false))
                         } else {
@@ -1296,7 +1528,12 @@ impl V2DaemonRuntime {
                             now_unix,
                         ) {
                             Ok(_) => (AckStatus::Ok, AckSubcode::None, Vec::new()),
-                            Err(V2StoreError::Database(_)) => {
+                            Err(V2StoreError::RenewalExpired) => {
+                                (AckStatus::Rejected, AckSubcode::RequestClosed, Vec::new())
+                            }
+                            Err(V2StoreError::Database(_))
+                            | Err(V2StoreError::Floor(_))
+                            | Err(V2StoreError::Io(_)) => {
                                 (AckStatus::Overloaded, AckSubcode::None, Vec::new())
                             }
                             Err(_) => (AckStatus::Rejected, AckSubcode::IdConflict, Vec::new()),
@@ -1355,6 +1592,13 @@ impl V2DaemonRuntime {
             );
         }
 
+        // Reject any previously archived/expired renewal_id deterministically (§7.4).
+        match s.is_renewal_id_archived(sender, old_leaf.serial, req.renewal_id) {
+            Ok(true) => return (AckStatus::Rejected, AckSubcode::RequestClosed, Vec::new()),
+            Ok(false) => {}
+            Err(_) => return (AckStatus::Overloaded, AckSubcode::None, Vec::new()),
+        }
+
         // Check existing renewal by (sender, old_cert_serial) BEFORE minting a new cert serial!
         match s.lookup_issuer_renewal(sender, old_leaf.serial) {
             Ok(Some(existing)) => {
@@ -1367,6 +1611,11 @@ impl V2DaemonRuntime {
                     && existing.new_ed25519_pubkey == req.new_ed25519_pubkey
                     && existing.new_enc_x25519_pub == req.new_enc_x25519_pub
                 {
+                    if existing.state == "issued_pending"
+                        && now_unix >= existing.issued_at.saturating_add(3_600)
+                    {
+                        return (AckStatus::Rejected, AckSubcode::RequestClosed, Vec::new());
+                    }
                     return (
                         AckStatus::Duplicate,
                         AckSubcode::None,
@@ -1461,6 +1710,9 @@ impl V2DaemonRuntime {
             Ok(IssuerRenewalOutcome::IdempotentRetry(cached)) => {
                 (AckStatus::Duplicate, AckSubcode::None, cached)
             }
+            Err(V2StoreError::RenewalExpired) => {
+                (AckStatus::Rejected, AckSubcode::RequestClosed, Vec::new())
+            }
             Err(V2StoreError::RenewalConflict) => {
                 (AckStatus::Invalid, AckSubcode::IdConflict, Vec::new())
             }
@@ -1472,8 +1724,12 @@ impl V2DaemonRuntime {
     }
 
     /// Process overdue committed renewals (`+60s`, revoking `old_cert_serial`) and expired
-    /// uncommitted renewals (`+3600s`, revoking the uncommitted `new_cert_serial`).
-    pub fn process_due_renewal_revocations(&self, now_unix: u64) -> Result<usize, V2StoreError> {
+    /// uncommitted renewals (`+3600s`, revoking the uncommitted `new_cert_serial`), returning
+    /// `(applied_count, failed_count, error_messages)` so partial failures remain visible.
+    pub fn process_due_renewal_revocations_detailed(
+        &self,
+        now_unix: u64,
+    ) -> (usize, usize, Vec<String>) {
         let (cluster_id, local_node, ca_key_seed) = {
             let id = self.identity.read().unwrap_or_else(|e| e.into_inner());
             (
@@ -1483,16 +1739,20 @@ impl V2DaemonRuntime {
             )
         };
         let Some(ca_seed) = ca_key_seed else {
-            return Ok(0);
+            return (0, 0, Vec::new());
         };
         let ca_key = Ed25519Keypair::from_seed(ca_seed);
         let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
         if !s.can_issue() {
-            return Ok(0);
+            return (0, 0, Vec::new());
         }
-        let due = s.due_renewal_revocations(now_unix)?;
-        let mut count = 0usize;
-        let mut first_err: Option<V2StoreError> = None;
+        let due = match s.due_renewal_revocations(now_unix) {
+            Ok(d) => d,
+            Err(e) => return (0, 1, vec![format!("due_renewal_revocations: {e}")]),
+        };
+        let mut applied = 0usize;
+        let mut failed = 0usize;
+        let mut errors = Vec::new();
         for item in due {
             let reason = if item.target_is_new_serial {
                 "uncommitted renewal certificate expired"
@@ -1513,9 +1773,8 @@ impl V2DaemonRuntime {
             ) {
                 Ok(e) => e,
                 Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e.into());
-                    }
+                    failed += 1;
+                    errors.push(format!("sign renewal revocation: {e}"));
                     continue;
                 }
             };
@@ -1525,20 +1784,32 @@ impl V2DaemonRuntime {
                 item.target_is_new_serial,
                 entry,
             ) {
-                Ok(()) => count += 1,
+                Ok(()) => applied += 1,
                 Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
+                    failed += 1;
+                    errors.push(format!("mark_renewal_revoked: {e}"));
                 }
             }
         }
-        if count == 0
-            && let Some(err) = first_err
-        {
-            return Err(err);
+        (applied, failed, errors)
+    }
+
+    /// Process overdue committed renewals (`+60s`, revoking `old_cert_serial`) and expired
+    /// uncommitted renewals (`+3600s`, revoking the uncommitted `new_cert_serial`).
+    pub fn process_due_renewal_revocations(&self, now_unix: u64) -> Result<usize, V2StoreError> {
+        let (applied, failed, errors) = self.process_due_renewal_revocations_detailed(now_unix);
+        if failed > 0 {
+            let msg = errors
+                .first()
+                .map(|s| s.as_str())
+                .unwrap_or("renewal revocation failed");
+            return Err(V2StoreError::Corrupt(if msg.contains("sign") {
+                "failed to sign due renewal revocation"
+            } else {
+                "one or more due renewal revocations failed"
+            }));
         }
-        Ok(count)
+        Ok(applied)
     }
 
     #[allow(clippy::too_many_arguments)]

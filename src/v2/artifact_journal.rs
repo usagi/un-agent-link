@@ -101,15 +101,55 @@ enum ReserveResult {
         opaque_name: String,
         temp_name: String,
     },
+    ResumeFileReady {
+        stored_sender: String,
+        opaque_name: String,
+        stored_sha: [u8; 32],
+        stored_size: u64,
+        stored_outbound_target: Option<String>,
+    },
     Early(ArtifactStoreOutcome),
 }
 
+#[allow(clippy::too_many_arguments)]
+fn insert_artifact_outbox_tx(
+    tx: &rusqlite::Transaction<'_>,
+    target_node: &str,
+    asker_node: &str,
+    request_id: &str,
+    safe_filename: &str,
+    sha256_bytes: &[u8; 32],
+    now_unix: u64,
+) -> rusqlite::Result<()> {
+    let payload_json = serde_json::json!({
+        "sha256_hex": to_lower_hex(sha256_bytes),
+    })
+    .to_string();
+    tx.execute(
+        "INSERT OR IGNORE INTO outbox (
+            kind, target_node, asker_node, request_id, transfer_id, safe_filename,
+            payload_json, state, attempts, next_attempt_at, created_at, updated_at
+        ) VALUES ('artifact', ?1, ?2, ?3, NULL, ?4, ?5, 'pending', 0, ?6, ?6, ?6)",
+        params![
+            target_node,
+            asker_node,
+            request_id,
+            safe_filename,
+            payload_json,
+            now_unix as i64,
+        ],
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn reserve_artifact_row(
     store: &mut V2Store,
     cfg: &ArtifactJournalConfig,
     sender_node: &NodeName,
     asker_node: &NodeName,
     artifact: &ArtifactV2,
+    outbound_target: Option<&NodeName>,
     now_unix: u64,
 ) -> Result<ReserveResult, V2StoreError> {
     let size_bytes = artifact.content.len() as u64;
@@ -117,19 +157,38 @@ fn reserve_artifact_row(
         .connection_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-    let existing: Option<(String, Vec<u8>, String, i64, String)> = tx
+    type ExistingArtifactRow = (String, Vec<u8>, String, i64, String, Option<String>);
+    let existing: Option<ExistingArtifactRow> = tx
         .query_row(
-            "SELECT sender_node, sha256, opaque_name, size_bytes, state FROM artifacts
+            "SELECT sender_node, sha256, opaque_name, size_bytes, state, outbound_target_node
+             FROM artifacts
              WHERE asker_node = ?1 AND request_id = ?2 AND safe_filename = ?3",
             params![
                 asker_node.as_str(),
                 artifact.request_id.as_str(),
                 artifact.safe_filename.as_str(),
             ],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
         )
         .optional()?;
-    if let Some((stored_sender, stored_sha_raw, opaque_name, stored_size_i64, state)) = existing {
+    if let Some((
+        stored_sender,
+        stored_sha_raw,
+        opaque_name,
+        stored_size_i64,
+        state,
+        stored_outbound_target,
+    )) = existing
+    {
         let stored_sha: [u8; 32] = stored_sha_raw
             .try_into()
             .map_err(|_| V2StoreError::Corrupt("bad stored artifact sha256"))?;
@@ -137,6 +196,21 @@ fn reserve_artifact_row(
             return Ok(ReserveResult::Early(ArtifactStoreOutcome::IdConflict));
         }
         if state == "committed" {
+            let effective_target = outbound_target
+                .map(NodeName::as_str)
+                .or(stored_outbound_target.as_deref());
+            if let Some(target) = effective_target {
+                insert_artifact_outbox_tx(
+                    &tx,
+                    target,
+                    asker_node.as_str(),
+                    artifact.request_id.as_str(),
+                    artifact.safe_filename.as_str(),
+                    &stored_sha,
+                    now_unix,
+                )?;
+                tx.commit()?;
+            }
             let relative_name = SafeFilename::parse(&opaque_name)
                 .map_err(|_| V2StoreError::Corrupt("bad opaque artifact filename"))?;
             return Ok(ReserveResult::Early(ArtifactStoreOutcome::Duplicate(
@@ -147,41 +221,17 @@ fn reserve_artifact_row(
             )));
         }
         if state == "file_ready" {
-            let final_path = cfg.root_dir.join(&opaque_name);
-            let valid_on_disk = match (
-                u64::try_from(stored_size_i64).ok(),
-                fs::symlink_metadata(&final_path),
-            ) {
-                (Some(exp_size), Ok(meta))
-                    if meta.is_file()
-                        && !meta.file_type().is_symlink()
-                        && meta.len() == exp_size =>
-                {
-                    fs::read(&final_path).is_ok_and(|bytes| sha256(&bytes) == stored_sha)
-                }
-                _ => false,
-            };
-            if valid_on_disk {
-                tx.execute(
-                    "UPDATE artifacts SET state = 'committed', temp_name = NULL
-                     WHERE sender_node = ?1 AND asker_node = ?2 AND request_id = ?3 AND safe_filename = ?4",
-                    params![
-                        stored_sender,
-                        asker_node.as_str(),
-                        artifact.request_id.as_str(),
-                        artifact.safe_filename.as_str(),
-                    ],
-                )?;
-                tx.commit()?;
-                let relative_name = SafeFilename::parse(&opaque_name)
-                    .map_err(|_| V2StoreError::Corrupt("bad opaque artifact filename"))?;
-                return Ok(ReserveResult::Early(ArtifactStoreOutcome::Committed(
-                    ArtifactAckDetailV2 {
-                        relative_name,
-                        sha256: stored_sha,
-                    },
-                )));
-            }
+            let stored_size = u64::try_from(stored_size_i64)
+                .map_err(|_| V2StoreError::Corrupt("negative stored artifact size"))?;
+            let effective_target =
+                stored_outbound_target.or_else(|| outbound_target.map(|t| t.as_str().to_owned()));
+            return Ok(ReserveResult::ResumeFileReady {
+                stored_sender,
+                opaque_name,
+                stored_sha,
+                stored_size,
+                stored_outbound_target: effective_target,
+            });
         }
         return Ok(ReserveResult::Early(ArtifactStoreOutcome::InProgress));
     }
@@ -240,8 +290,8 @@ fn reserve_artifact_row(
     tx.execute(
         "INSERT INTO artifacts (
             sender_node, asker_node, request_id, safe_filename, sha256,
-            size_bytes, opaque_name, temp_name, state, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'reserved', ?9)",
+            size_bytes, opaque_name, temp_name, outbound_target_node, state, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'reserved', ?10)",
         params![
             sender_node.as_str(),
             asker_node.as_str(),
@@ -251,6 +301,7 @@ fn reserve_artifact_row(
             size_bytes as i64,
             opaque_name,
             temp_name,
+            outbound_target.map(NodeName::as_str),
             now_unix as i64,
         ],
     )?;
@@ -259,6 +310,23 @@ fn reserve_artifact_row(
         opaque_name,
         temp_name,
     })
+}
+
+fn verify_artifact_file_on_disk(
+    cfg: &ArtifactJournalConfig,
+    opaque_name: &str,
+    expected_sha: [u8; 32],
+    expected_size: u64,
+) -> bool {
+    let final_path = cfg.root_dir.join(opaque_name);
+    match fs::symlink_metadata(&final_path) {
+        Ok(meta)
+            if meta.is_file() && !meta.file_type().is_symlink() && meta.len() == expected_size =>
+        {
+            fs::read(&final_path).is_ok_and(|bytes| sha256(&bytes) == expected_sha)
+        }
+        _ => false,
+    }
 }
 
 /// Stage an artifact through atomic temp write and rename, stopping before DB `committed`.
@@ -274,14 +342,63 @@ pub fn stage_artifact_up_to_rename(
     artifact.validate()?;
     ensure_safe_root_dir(&cfg.root_dir)?;
 
-    let (opaque_name, temp_name) =
-        match reserve_artifact_row(store, cfg, sender_node, asker_node, artifact, now_unix)? {
-            ReserveResult::Early(outcome) => return Ok(Err(outcome)),
-            ReserveResult::Reserved {
-                opaque_name,
-                temp_name,
-            } => (opaque_name, temp_name),
-        };
+    let (opaque_name, temp_name) = match reserve_artifact_row(
+        store,
+        cfg,
+        sender_node,
+        asker_node,
+        artifact,
+        None,
+        now_unix,
+    )? {
+        ReserveResult::Early(outcome) => return Ok(Err(outcome)),
+        ReserveResult::ResumeFileReady {
+            stored_sender,
+            opaque_name,
+            stored_sha,
+            stored_size,
+            stored_outbound_target,
+        } => {
+            if verify_artifact_file_on_disk(cfg, &opaque_name, stored_sha, stored_size) {
+                let tx = store
+                    .connection_mut()
+                    .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                tx.execute(
+                    "UPDATE artifacts SET state = 'committed', temp_name = NULL
+                     WHERE sender_node = ?1 AND asker_node = ?2 AND request_id = ?3 AND safe_filename = ?4",
+                    params![
+                        stored_sender,
+                        asker_node.as_str(),
+                        artifact.request_id.as_str(),
+                        artifact.safe_filename.as_str(),
+                    ],
+                )?;
+                if let Some(ref target) = stored_outbound_target {
+                    insert_artifact_outbox_tx(
+                        &tx,
+                        target,
+                        asker_node.as_str(),
+                        artifact.request_id.as_str(),
+                        artifact.safe_filename.as_str(),
+                        &stored_sha,
+                        now_unix,
+                    )?;
+                }
+                tx.commit()?;
+                let relative_name = SafeFilename::parse(&opaque_name)
+                    .map_err(|_| V2StoreError::Corrupt("bad opaque artifact filename"))?;
+                return Ok(Err(ArtifactStoreOutcome::Committed(ArtifactAckDetailV2 {
+                    relative_name,
+                    sha256: stored_sha,
+                })));
+            }
+            return Ok(Err(ArtifactStoreOutcome::InProgress));
+        }
+        ReserveResult::Reserved {
+            opaque_name,
+            temp_name,
+        } => (opaque_name, temp_name),
+    };
 
     let temp_path = cfg.root_dir.join(&temp_name);
     let final_path = cfg.root_dir.join(&opaque_name);
@@ -369,18 +486,119 @@ pub fn stage_and_commit_artifact_shared(
     artifact: &ArtifactV2,
     now_unix: u64,
 ) -> Result<ArtifactStoreOutcome, V2StoreError> {
+    stage_and_commit_artifact_with_outbox_shared(
+        store,
+        cfg,
+        sender_node,
+        asker_node,
+        artifact,
+        None,
+        now_unix,
+    )
+}
+
+/// Atomically reserve (short lock), write/fsync/rename/dir-fsync (zero lock), and commit
+/// (short lock) an `ArtifactV2`, optionally enqueueing a durable outbound `artifact` outbox
+/// row in the SAME SQLite transaction as the `committed` transition.
+#[allow(clippy::too_many_arguments)]
+pub fn stage_and_commit_artifact_with_outbox_shared(
+    store: &Mutex<V2Store>,
+    cfg: &ArtifactJournalConfig,
+    sender_node: &NodeName,
+    asker_node: &NodeName,
+    artifact: &ArtifactV2,
+    outbound_target: Option<&NodeName>,
+    now_unix: u64,
+) -> Result<ArtifactStoreOutcome, V2StoreError> {
     artifact.validate()?;
     ensure_safe_root_dir(&cfg.root_dir)?;
 
     let (opaque_name, temp_name) = {
         let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
-        match reserve_artifact_row(&mut s, cfg, sender_node, asker_node, artifact, now_unix)? {
+        match reserve_artifact_row(
+            &mut s,
+            cfg,
+            sender_node,
+            asker_node,
+            artifact,
+            outbound_target,
+            now_unix,
+        )? {
             ReserveResult::Early(outcome) => return Ok(outcome),
+            ReserveResult::ResumeFileReady {
+                stored_sender,
+                opaque_name,
+                stored_sha,
+                stored_size,
+                stored_outbound_target,
+            } => {
+                drop(s);
+                let valid =
+                    verify_artifact_file_on_disk(cfg, &opaque_name, stored_sha, stored_size);
+                if valid {
+                    let commit_res: rusqlite::Result<()> = {
+                        let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+                        (|| {
+                            let tx = s
+                                .connection_mut()
+                                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+                            tx.execute(
+                                "UPDATE artifacts SET state = 'committed', temp_name = NULL
+                                 WHERE sender_node = ?1 AND asker_node = ?2 AND request_id = ?3 AND safe_filename = ?4",
+                                params![
+                                    stored_sender,
+                                    asker_node.as_str(),
+                                    artifact.request_id.as_str(),
+                                    artifact.safe_filename.as_str(),
+                                ],
+                            )?;
+                            if let Some(ref target) = stored_outbound_target {
+                                insert_artifact_outbox_tx(
+                                    &tx,
+                                    target,
+                                    asker_node.as_str(),
+                                    artifact.request_id.as_str(),
+                                    artifact.safe_filename.as_str(),
+                                    &stored_sha,
+                                    now_unix,
+                                )?;
+                            }
+                            tx.commit()
+                        })()
+                    };
+                    if let Err(err) = commit_res {
+                        return Err(V2StoreError::Database(err));
+                    }
+                    let relative_name = SafeFilename::parse(&opaque_name)
+                        .map_err(|_| V2StoreError::Corrupt("bad opaque artifact filename"))?;
+                    return Ok(ArtifactStoreOutcome::Committed(ArtifactAckDetailV2 {
+                        relative_name,
+                        sha256: stored_sha,
+                    }));
+                }
+                let final_path = cfg.root_dir.join(&opaque_name);
+                remove_file_if_present(&final_path);
+                let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = s.connection_mut().execute(
+                    "DELETE FROM artifacts
+                     WHERE sender_node = ?1 AND asker_node = ?2 AND request_id = ?3 AND safe_filename = ?4",
+                    params![
+                        stored_sender,
+                        asker_node.as_str(),
+                        artifact.request_id.as_str(),
+                        artifact.safe_filename.as_str(),
+                    ],
+                );
+                return Err(V2StoreError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "staged artifact file invalid",
+                )));
+            }
             ReserveResult::Reserved {
                 opaque_name,
                 temp_name,
             } => {
-                s.connection_mut().execute(
+                if let Err(err) = s.connection_mut().execute(
                     "UPDATE artifacts SET state = 'writing'
                      WHERE sender_node = ?1 AND asker_node = ?2 AND request_id = ?3 AND safe_filename = ?4",
                     params![
@@ -389,7 +607,19 @@ pub fn stage_and_commit_artifact_shared(
                         artifact.request_id.as_str(),
                         artifact.safe_filename.as_str(),
                     ],
-                )?;
+                ) {
+                    let _ = s.connection_mut().execute(
+                        "DELETE FROM artifacts
+                         WHERE sender_node = ?1 AND asker_node = ?2 AND request_id = ?3 AND safe_filename = ?4",
+                        params![
+                            sender_node.as_str(),
+                            asker_node.as_str(),
+                            artifact.request_id.as_str(),
+                            artifact.safe_filename.as_str(),
+                        ],
+                    );
+                    return Err(V2StoreError::Database(err));
+                }
                 (opaque_name, temp_name)
             }
         }
@@ -397,6 +627,7 @@ pub fn stage_and_commit_artifact_shared(
 
     let temp_path = cfg.root_dir.join(&temp_name);
     let final_path = cfg.root_dir.join(&opaque_name);
+    let mut renamed_final = false;
     let io_res: Result<(), V2StoreError> = (|| {
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
@@ -415,6 +646,7 @@ pub fn stage_and_commit_artifact_shared(
             ));
         }
         fs::rename(&temp_path, &final_path)?;
+        renamed_final = true;
         #[cfg(unix)]
         {
             File::open(&cfg.root_dir)?.sync_all()?;
@@ -424,7 +656,9 @@ pub fn stage_and_commit_artifact_shared(
 
     if let Err(err) = io_res {
         remove_file_if_present(&temp_path);
-        remove_file_if_present(&final_path);
+        if renamed_final {
+            remove_file_if_present(&final_path);
+        }
         let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
         let _ = s.connection_mut().execute(
             "DELETE FROM artifacts
@@ -439,26 +673,39 @@ pub fn stage_and_commit_artifact_shared(
         return Err(err);
     }
 
-    let commit_res = {
+    let commit_res: rusqlite::Result<()> = {
         let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = s
-            .connection_mut()
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE artifacts SET state = 'committed', temp_name = NULL
-             WHERE sender_node = ?1 AND asker_node = ?2 AND request_id = ?3 AND safe_filename = ?4",
-            params![
-                sender_node.as_str(),
-                asker_node.as_str(),
-                artifact.request_id.as_str(),
-                artifact.safe_filename.as_str(),
-            ],
-        )?;
-        tx.commit()
+        (|| {
+            let tx = s
+                .connection_mut()
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "UPDATE artifacts SET state = 'committed', temp_name = NULL
+                 WHERE sender_node = ?1 AND asker_node = ?2 AND request_id = ?3 AND safe_filename = ?4",
+                params![
+                    sender_node.as_str(),
+                    asker_node.as_str(),
+                    artifact.request_id.as_str(),
+                    artifact.safe_filename.as_str(),
+                ],
+            )?;
+            if let Some(target) = outbound_target {
+                insert_artifact_outbox_tx(
+                    &tx,
+                    target.as_str(),
+                    asker_node.as_str(),
+                    artifact.request_id.as_str(),
+                    artifact.safe_filename.as_str(),
+                    &artifact.sha256,
+                    now_unix,
+                )?;
+            }
+            tx.commit()
+        })()
     };
     if let Err(err) = commit_res {
-        // Leave `final_path` in place so startup reconciliation promotes it if valid,
-        // or mark `file_ready` best-effort.
+        // Leave `final_path` in place and mark `file_ready` best-effort so retry or
+        // startup reconciliation promotes both the artifact and its outbox intent.
         let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
         let _ = s.connection_mut().execute(
             "UPDATE artifacts SET state = 'file_ready'
@@ -535,12 +782,14 @@ pub fn reconcile_artifacts_on_startup(
         i64,
         String,
         Option<String>,
+        Option<String>,
+        i64,
     );
     let pending: Vec<PendingArtifactRow> = store
         .connection()
         .prepare(
             "SELECT sender_node, asker_node, request_id, safe_filename,
-                    sha256, size_bytes, opaque_name, temp_name
+                    sha256, size_bytes, opaque_name, temp_name, outbound_target_node, created_at
              FROM artifacts WHERE state != 'committed'",
         )?
         .query_map([], |r| {
@@ -553,6 +802,8 @@ pub fn reconcile_artifacts_on_startup(
                 r.get(5)?,
                 r.get(6)?,
                 r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -560,7 +811,19 @@ pub fn reconcile_artifacts_on_startup(
     let tx = store
         .connection_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
-    for (sender, asker, rid, safe_fn, sha_raw, size_i64, opaque_name, temp_name) in pending {
+    for (
+        sender,
+        asker,
+        rid,
+        safe_fn,
+        sha_raw,
+        size_i64,
+        opaque_name,
+        temp_name,
+        outbound_target,
+        created_at,
+    ) in pending
+    {
         let final_path = cfg.root_dir.join(&opaque_name);
         let temp_path = temp_name.as_deref().map(|t| cfg.root_dir.join(t));
         let expected_sha: Option<[u8; 32]> = sha_raw.try_into().ok();
@@ -588,6 +851,17 @@ pub fn reconcile_artifacts_on_startup(
                  WHERE sender_node = ?1 AND asker_node = ?2 AND request_id = ?3 AND safe_filename = ?4",
                 params![sender, asker, rid, safe_fn],
             )?;
+            if let (Some(target), Some(exp_sha)) = (outbound_target.as_deref(), expected_sha) {
+                insert_artifact_outbox_tx(
+                    &tx,
+                    target,
+                    &asker,
+                    &rid,
+                    &safe_fn,
+                    &exp_sha,
+                    u64::try_from(created_at).unwrap_or(0),
+                )?;
+            }
             report.promoted_committed += 1;
         } else {
             if let Some(ref tp) = temp_path {

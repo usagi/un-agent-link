@@ -163,7 +163,8 @@ CREATE TABLE issuer_renewal_history (
     new_cert_serial BLOB NOT NULL CHECK(length(new_cert_serial) = 16),
     state TEXT NOT NULL,
     issued_at INTEGER NOT NULL,
-    archived_at INTEGER NOT NULL
+    archived_at INTEGER NOT NULL,
+    UNIQUE(node_name, old_cert_serial, renewal_id)
 ) STRICT;
 
 CREATE TABLE outbox (
@@ -183,6 +184,7 @@ CREATE TABLE outbox (
 ) STRICT;
 
 CREATE INDEX outbox_due ON outbox(state, next_attempt_at);
+CREATE UNIQUE INDEX outbox_artifact_unique ON outbox(asker_node, request_id, safe_filename) WHERE kind = 'artifact';
 
 CREATE TABLE node_renewal_state (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
@@ -245,6 +247,7 @@ CREATE TABLE artifacts (
     size_bytes INTEGER NOT NULL CHECK(size_bytes >= 0),
     opaque_name TEXT NOT NULL UNIQUE,
     temp_name TEXT,
+    outbound_target_node TEXT,
     state TEXT NOT NULL CHECK(state IN ('reserved', 'writing', 'file_ready', 'committed', 'recovery_required')),
     created_at INTEGER NOT NULL,
     PRIMARY KEY(sender_node, asker_node, request_id, safe_filename),

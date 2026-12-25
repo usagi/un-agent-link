@@ -18,7 +18,8 @@ pub use artifact_journal::{
     ARTIFACT_POST_ANSWER_WINDOW_SECS, ArtifactJournalConfig, ArtifactReconcileReport,
     ArtifactStoreOutcome, DEFAULT_GLOBAL_ARTIFACT_QUOTA, DEFAULT_PER_SENDER_ARTIFACT_QUOTA,
     StagedArtifactHandle, reconcile_artifacts_on_startup, stage_and_commit_artifact,
-    stage_and_commit_artifact_shared, stage_artifact_up_to_rename,
+    stage_and_commit_artifact_shared, stage_and_commit_artifact_with_outbox_shared,
+    stage_artifact_up_to_rename,
 };
 pub use cli_contract::{
     CLI_CONTRACT_VERSION, DoctorV2Report, QueueMetricsSummary, TransportDiagSummary,
@@ -49,8 +50,8 @@ pub use reload::{load_reload_backoff, save_reload_backoff, should_auto_renew};
 #[cfg(feature = "zenoh")]
 pub use runtime::spawn_zenoh_workers;
 pub use runtime::{
-    DaemonIdentity, InboundAction, PeerDirectory, PeerSnapshotRecord, SseNotifier,
-    StateSyncStepOutcome, V2DaemonRuntime, WorkerHandles, spawn_in_memory_workers,
+    DaemonIdentity, InboundAction, MaintenanceReport, PeerDirectory, PeerSnapshotRecord,
+    SseNotifier, StateSyncStepOutcome, V2DaemonRuntime, WorkerHandles, spawn_in_memory_workers,
 };
 pub use saved_sessions::{
     DEFAULT_SAVED_SESSION_TTL_SECS, MAX_SAVED_SESSIONS, MAX_SLOT_HINT_LEN, MAX_THREAD_ID_LEN,
@@ -59,12 +60,12 @@ pub use saved_sessions::{
 pub use store::{
     ApproveEnrollmentRecord, ArtifactMetadataRecord, AskRetryRequest, ConsultationRecord,
     ConsultationState, DEFAULT_RECORD_RETENTION_SECS, DeliverApplyOutcome, DeliveryState,
-    ExistingRenewalRecord, InviteEnrollmentRecord, InviteRecord, IssuerRenewalOutcome,
-    MAX_INBOX_LIST_LIMIT, MAX_OPEN_CONSULTATIONS_PER_SENDER, MAX_PERSISTENT_REPLAY_PER_SENDER,
-    NodeRenewalRecord, NodeRenewalStage, OutboxItem, OutboxKind, OutboxState,
-    PendingRenewalRevocation, PersistedReplayOutcome, ProgressApplyOutcome, ProgressRecord,
-    PruneReport, RecoveryCompletion, ReplayCheckResult, RetryOutcome, V2_APPLICATION_ID,
-    V2_SCHEMA_VERSION, V2Store, V2StoreError,
+    ExistingRenewalRecord, InboxPage, InboxPageCursor, InviteEnrollmentRecord, InviteRecord,
+    IssuerRenewalOutcome, MAX_INBOX_LIST_LIMIT, MAX_OPEN_CONSULTATIONS_PER_SENDER,
+    MAX_PERSISTENT_REPLAY_PER_SENDER, NodeRenewalRecord, NodeRenewalStage, OutboxItem, OutboxKind,
+    OutboxState, PendingRenewalRevocation, PersistedReplayOutcome, ProgressApplyOutcome,
+    ProgressRecord, PruneReport, RecoveryCompletion, ReplayCheckResult, RetryOutcome,
+    V2_APPLICATION_ID, V2_SCHEMA_VERSION, V2Store, V2StoreError,
 };
 pub use tokens::{
     AuthenticatedToken, RotationPhase, RotationRecord, TOKEN_STORE_VERSION, TokenError,

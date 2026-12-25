@@ -54,6 +54,7 @@ pub enum V2StoreError {
     InvalidInput(&'static str),
     RetryKeyConflict,
     RenewalConflict,
+    RenewalExpired,
     TrustStateViolation(&'static str),
     EpochConflict,
     QuotaExceeded,
@@ -78,6 +79,7 @@ impl std::fmt::Display for V2StoreError {
             Self::RenewalConflict => {
                 f.write_str("conflicting renewal request for predecessor certificate")
             }
+            Self::RenewalExpired => f.write_str("renewal request has expired and is closed"),
             Self::TrustStateViolation(m) => write!(f, "trust state violation: {m}"),
             Self::EpochConflict => f.write_str("active issuer epoch split-brain conflict"),
             Self::QuotaExceeded => f.write_str("artifact storage quota exceeded"),
@@ -544,7 +546,23 @@ pub struct ExistingRenewalRecord {
     pub new_ed25519_pubkey: [u8; 32],
     pub new_enc_x25519_pub: [u8; 32],
     pub state: String,
+    pub issued_at: u64,
     pub response_cbor: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxPageCursor {
+    pub sender_rank: u64,
+    pub created_at: u64,
+    pub asker_node: String,
+    pub request_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxPage {
+    pub items: Vec<ConsultationRecord>,
+    pub next_cursor: Option<InboxPageCursor>,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2967,26 +2985,60 @@ impl V2Store {
     // Two-Phase Certificate Renewal Persistence (§7.4)
     // -----------------------------------------------------------------------
 
+    /// Check whether `renewal_id` was previously archived in `issuer_renewal_history`
+    /// for `(node_name, old_cert_serial)` (and therefore must never be replayed or reused).
+    pub fn is_renewal_id_archived(
+        &self,
+        node_name: &NodeName,
+        old_cert_serial: CertSerial,
+        renewal_id: [u8; 16],
+    ) -> Result<bool> {
+        let exists: bool = self.db.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM issuer_renewal_history
+                WHERE node_name = ?1 AND old_cert_serial = ?2 AND renewal_id = ?3
+             )",
+            params![
+                node_name.as_str(),
+                old_cert_serial.as_bytes().as_slice(),
+                renewal_id.as_slice(),
+            ],
+            |r| r.get(0),
+        )?;
+        Ok(exists)
+    }
+
     /// Look up any existing renewal record for `(node_name, old_cert_serial)` BEFORE minting
     /// a new certificate serial so identical retries return the original response (unless
-    /// `state == "new_serial_revoked"`).
+    /// `state == "new_serial_revoked"` or pending TTL elapsed).
     pub fn lookup_issuer_renewal(
         &self,
         node_name: &NodeName,
         old_cert_serial: CertSerial,
     ) -> Result<Option<ExistingRenewalRecord>> {
-        type RenewalLookupRow = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, String, Vec<u8>);
+        type RenewalLookupRow = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, String, i64, Vec<u8>);
         let row: Option<RenewalLookupRow> = self
             .db
             .query_row(
-                "SELECT renewal_id, new_cert_sha256, new_ed25519_pubkey, new_enc_x25519_pub, state, response_cbor
+                "SELECT renewal_id, new_cert_sha256, new_ed25519_pubkey, new_enc_x25519_pub, state, issued_at, response_cbor
                  FROM issuer_renewals
                  WHERE node_name = ?1 AND old_cert_serial = ?2",
                 params![node_name.as_str(), old_cert_serial.as_bytes().as_slice()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
             )
             .optional()?;
-        let Some((rid_raw, cert_hash_raw, ed_raw, enc_raw, state, response_cbor)) = row else {
+        let Some((rid_raw, cert_hash_raw, ed_raw, enc_raw, state, issued_at, response_cbor)) = row
+        else {
             return Ok(None);
         };
         Ok(Some(ExistingRenewalRecord {
@@ -2995,6 +3047,7 @@ impl V2Store {
             new_ed25519_pubkey: blob_to_fixed::<32>(ed_raw, "bad stored new_ed25519_pubkey")?,
             new_enc_x25519_pub: blob_to_fixed::<32>(enc_raw, "bad stored new_enc_x25519_pub")?,
             state,
+            issued_at: u64::try_from(issued_at).unwrap_or(0),
             response_cbor,
         }))
     }
@@ -3039,13 +3092,16 @@ impl V2Store {
             self.next_floor_generation()?
         };
 
+        // Pre-check archived renewal history first so expired renewal_ids can never be reused.
+        if self.is_renewal_id_archived(node_name, old_cert_serial, renewal_id)? {
+            return Err(V2StoreError::RenewalExpired);
+        }
+
         // Pre-check existing renewal before staging pending external floor.
         if let Some(existing) = self.lookup_issuer_renewal(node_name, old_cert_serial)? {
             if existing.state == "new_serial_revoked" {
                 if existing.renewal_id == renewal_id {
-                    return Err(V2StoreError::InvalidInput(
-                        "expired uncommitted renewal_id cannot be replayed",
-                    ));
+                    return Err(V2StoreError::RenewalExpired);
                 }
                 // Fall through: archive expired row and issue replacement renewal.
             } else if existing.renewal_id == renewal_id
@@ -3053,6 +3109,11 @@ impl V2Store {
                 && existing.new_enc_x25519_pub == new_enc_x25519_pub
                 && existing.new_cert_sha256 == new_cert_sha256
             {
+                if existing.state == "issued_pending"
+                    && now_unix >= existing.issued_at.saturating_add(RENEWAL_PENDING_TTL_SECS)
+                {
+                    return Err(V2StoreError::RenewalExpired);
+                }
                 return Ok(IssuerRenewalOutcome::IdempotentRetry(
                     existing.response_cbor,
                 ));
@@ -3075,6 +3136,21 @@ impl V2Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let archived: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM issuer_renewal_history
+                WHERE node_name = ?1 AND old_cert_serial = ?2 AND renewal_id = ?3
+             )",
+            params![
+                node_name.as_str(),
+                old_cert_serial.as_bytes().as_slice(),
+                renewal_id.as_slice(),
+            ],
+            |r| r.get(0),
+        )?;
+        if archived {
+            return Err(V2StoreError::RenewalExpired);
+        }
         type RenewalRow = (
             Vec<u8>,
             Vec<u8>,
@@ -3120,9 +3196,7 @@ impl V2Store {
             let stored_rid = blob_to_fixed::<16>(rid_raw, "bad stored renewal_id")?;
             if state == "new_serial_revoked" {
                 if stored_rid == renewal_id {
-                    return Err(V2StoreError::InvalidInput(
-                        "expired uncommitted renewal_id cannot be replayed",
-                    ));
+                    return Err(V2StoreError::RenewalExpired);
                 }
                 tx.execute(
                     "INSERT INTO issuer_renewal_history (
@@ -3151,6 +3225,12 @@ impl V2Store {
                     && stored_ed == new_ed25519_pubkey
                     && stored_enc == new_enc_x25519_pub
                 {
+                    let issued_u64 = u64::try_from(issued_at).unwrap_or(0);
+                    if state == "issued_pending"
+                        && now_unix >= issued_u64.saturating_add(RENEWAL_PENDING_TTL_SECS)
+                    {
+                        return Err(V2StoreError::RenewalExpired);
+                    }
                     return Ok(IssuerRenewalOutcome::IdempotentRetry(cached_resp));
                 }
                 return Err(V2StoreError::RenewalConflict);
@@ -3253,9 +3333,7 @@ impl V2Store {
         if state == "issued_pending" {
             let issued_u64 = u64::try_from(issued_at).unwrap_or(0);
             if now_unix >= issued_u64.saturating_add(RENEWAL_PENDING_TTL_SECS) {
-                return Err(V2StoreError::InvalidInput(
-                    "uncommitted renewal exceeded pending TTL",
-                ));
+                return Err(V2StoreError::RenewalExpired);
             }
             let due = now_unix.saturating_add(RENEWAL_COMMIT_REVOKE_DELAY_SECS) as i64;
             tx.execute(
@@ -3265,9 +3343,7 @@ impl V2Store {
                 params![sender_node.as_str(), old_serial.as_bytes().as_slice(), due],
             )?;
         } else if state == "new_serial_revoked" {
-            return Err(V2StoreError::InvalidInput(
-                "uncommitted renewal has already expired and been revoked",
-            ));
+            return Err(V2StoreError::RenewalExpired);
         }
         tx.commit()?;
         Ok(old_serial)
@@ -4073,34 +4149,48 @@ impl V2Store {
         to_mailbox_id: &MailboxId,
         now_unix: u64,
     ) -> Result<Vec<ConsultationRecord>> {
-        self.list_inbox_for_mailbox_paged(
-            to_mailbox_id,
-            now_unix,
-            MAX_INBOX_LIST_LIMIT as usize,
-            None,
-        )
+        Ok(self
+            .list_inbox_for_mailbox_paged(
+                to_mailbox_id,
+                now_unix,
+                MAX_INBOX_LIST_LIMIT as usize,
+                None,
+            )?
+            .items)
     }
 
-    /// List open, unexpired inbound consultations with per-sender round-robin fairness and
-    /// cursor pagination (`after` = `(created_at, request_id)` in FIFO order when provided).
+    /// List open, unexpired inbound consultations using a consistent per-sender round-robin
+    /// total order `(sender_rank, created_at, asker_node, request_id)` across all pages.
     pub fn list_inbox_for_mailbox_paged(
         &self,
         to_mailbox_id: &MailboxId,
         now_unix: u64,
         limit: usize,
-        after: Option<(u64, &str)>,
-    ) -> Result<Vec<ConsultationRecord>> {
-        let capped = limit.clamp(1, MAX_INBOX_LIST_LIMIT as usize) as i64;
-        let sql = if after.is_some() {
-            "SELECT asker_node, request_id, target_node, from_mailbox_id, to_mailbox_id,
+        cursor: Option<&InboxPageCursor>,
+    ) -> Result<InboxPage> {
+        let capped = limit.clamp(1, MAX_INBOX_LIST_LIMIT as usize);
+        let fetch_limit = (capped + 1) as i64;
+        let sql = if cursor.is_some() {
+            "WITH ranked AS (
+                SELECT asker_node, request_id, target_node, from_mailbox_id, to_mailbox_id,
+                       ask_transfer_id, body_utf8, from_banner, state, delivery_state,
+                       answer_utf8, answer_transfer_id, answered_at, expires_at, created_at,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY asker_node
+                           ORDER BY created_at ASC, request_id ASC
+                       ) AS sender_rank
+                FROM consultations
+                WHERE target_node = ?1 AND to_mailbox_id = ?2
+                  AND state = 'open' AND expires_at > ?3
+             )
+             SELECT asker_node, request_id, target_node, from_mailbox_id, to_mailbox_id,
                     ask_transfer_id, body_utf8, from_banner, state, delivery_state,
-                    answer_utf8, answer_transfer_id, answered_at, expires_at, created_at
-             FROM consultations
-             WHERE target_node = ?1 AND to_mailbox_id = ?2
-               AND state = 'open' AND expires_at > ?3
-               AND (created_at > ?4 OR (created_at = ?4 AND request_id > ?5))
-             ORDER BY created_at ASC, request_id ASC
-             LIMIT ?6"
+                    answer_utf8, answer_transfer_id, answered_at, expires_at, created_at,
+                    sender_rank
+             FROM ranked
+             WHERE (sender_rank, created_at, asker_node, request_id) > (?4, ?5, ?6, ?7)
+             ORDER BY sender_rank ASC, created_at ASC, asker_node ASC, request_id ASC
+             LIMIT ?8"
         } else {
             "WITH ranked AS (
                 SELECT asker_node, request_id, target_node, from_mailbox_id, to_mailbox_id,
@@ -4116,7 +4206,8 @@ impl V2Store {
              )
              SELECT asker_node, request_id, target_node, from_mailbox_id, to_mailbox_id,
                     ask_transfer_id, body_utf8, from_banner, state, delivery_state,
-                    answer_utf8, answer_transfer_id, answered_at, expires_at, created_at
+                    answer_utf8, answer_transfer_id, answered_at, expires_at, created_at,
+                    sender_rank
              FROM ranked
              ORDER BY sender_rank ASC, created_at ASC, asker_node ASC, request_id ASC
              LIMIT ?4"
@@ -4138,6 +4229,7 @@ impl V2Store {
             Option<i64>,
             i64,
             i64,
+            i64,
         );
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ConsultRow> {
             Ok((
@@ -4156,17 +4248,20 @@ impl V2Store {
                 r.get(12)?,
                 r.get(13)?,
                 r.get(14)?,
+                r.get(15)?,
             ))
         };
-        let rows: Vec<ConsultRow> = if let Some((after_ts, after_rid)) = after {
+        let mut rows: Vec<ConsultRow> = if let Some(cur) = cursor {
             stmt.query_map(
                 params![
                     self.local_node.as_str(),
                     to_mailbox_id.as_str(),
                     now_unix as i64,
-                    after_ts as i64,
-                    after_rid,
-                    capped,
+                    cur.sender_rank as i64,
+                    cur.created_at as i64,
+                    cur.asker_node.as_str(),
+                    cur.request_id.as_str(),
+                    fetch_limit,
                 ],
                 map_row,
             )?
@@ -4177,15 +4272,29 @@ impl V2Store {
                     self.local_node.as_str(),
                     to_mailbox_id.as_str(),
                     now_unix as i64,
-                    capped,
+                    fetch_limit,
                 ],
                 map_row,
             )?
             .collect::<rusqlite::Result<_>>()?
         };
-        let mut out = Vec::with_capacity(rows.len());
+        let has_more = rows.len() > capped;
+        if has_more {
+            rows.truncate(capped);
+        }
+        let next_cursor = if has_more {
+            rows.last().map(|r| InboxPageCursor {
+                sender_rank: r.15 as u64,
+                created_at: r.14 as u64,
+                asker_node: r.0.clone(),
+                request_id: r.1.clone(),
+            })
+        } else {
+            None
+        };
+        let mut items = Vec::with_capacity(rows.len());
         for r in rows {
-            out.push(ConsultationRecord {
+            items.push(ConsultationRecord {
                 asker_node: NodeName::parse(&r.0)
                     .map_err(|_| V2StoreError::Corrupt("bad asker_node"))?,
                 request_id: RequestId::parse(&r.1)
@@ -4211,7 +4320,11 @@ impl V2Store {
                 created_at: r.14 as u64,
             });
         }
-        Ok(out)
+        Ok(InboxPage {
+            items,
+            next_cursor,
+            has_more,
+        })
     }
 
     /// Answer an open consultation addressed to `responder_mailbox_id` on `local_node`,
@@ -4431,14 +4544,38 @@ impl V2Store {
         Ok(items)
     }
 
-    pub fn mark_outbox_delivered(&mut self, id: i64, now_unix: u64) -> Result<bool> {
+    pub fn mark_outbox_delivered(
+        &mut self,
+        id: i64,
+        expected_attempts: u64,
+        now_unix: u64,
+    ) -> Result<bool> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT kind, asker_node, request_id FROM outbox
+                 WHERE id = ?1 AND state = 'in_flight' AND attempts = ?2",
+                params![id, expected_attempts as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((kind, asker_node, request_id)) = row else {
+            return Ok(false);
+        };
         let n = tx.execute(
-            "UPDATE outbox SET state = 'delivered', updated_at = ?2 WHERE id = ?1",
-            params![id, now_unix as i64],
+            "UPDATE outbox SET state = 'delivered', updated_at = ?3
+             WHERE id = ?1 AND state = 'in_flight' AND attempts = ?2",
+            params![id, expected_attempts as i64, now_unix as i64],
         )?;
+        if n > 0 && kind == "ask" {
+            tx.execute(
+                "UPDATE consultations SET delivery_state = 'delivered'
+                 WHERE asker_node = ?1 AND request_id = ?2 AND delivery_state != 'delivered'",
+                params![asker_node, request_id],
+            )?;
+        }
         tx.commit()?;
         Ok(n > 0)
     }
@@ -4446,6 +4583,7 @@ impl V2Store {
     pub fn mark_outbox_retry(
         &mut self,
         id: i64,
+        expected_attempts: u64,
         next_attempt_at: u64,
         now_unix: u64,
     ) -> Result<bool> {
@@ -4453,20 +4591,32 @@ impl V2Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let n = tx.execute(
-            "UPDATE outbox SET state = 'pending', next_attempt_at = ?2, updated_at = ?3 WHERE id = ?1",
-            params![id, next_attempt_at as i64, now_unix as i64],
+            "UPDATE outbox SET state = 'pending', next_attempt_at = ?3, updated_at = ?4
+             WHERE id = ?1 AND state = 'in_flight' AND attempts = ?2",
+            params![
+                id,
+                expected_attempts as i64,
+                next_attempt_at as i64,
+                now_unix as i64
+            ],
         )?;
         tx.commit()?;
         Ok(n > 0)
     }
 
-    pub fn mark_outbox_failed(&mut self, id: i64, now_unix: u64) -> Result<bool> {
+    pub fn mark_outbox_failed(
+        &mut self,
+        id: i64,
+        expected_attempts: u64,
+        now_unix: u64,
+    ) -> Result<bool> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let n = tx.execute(
-            "UPDATE outbox SET state = 'failed', updated_at = ?2 WHERE id = ?1",
-            params![id, now_unix as i64],
+            "UPDATE outbox SET state = 'failed', updated_at = ?3
+             WHERE id = ?1 AND state = 'in_flight' AND attempts = ?2",
+            params![id, expected_attempts as i64, now_unix as i64],
         )?;
         tx.commit()?;
         Ok(n > 0)
@@ -4531,7 +4681,8 @@ impl V2Store {
     }
 
     /// Reclaim closed consultations, transfer dedup entries, progress tombstones,
-    /// completed/failed outbox rows, and expired artifact metadata + backing files.
+    /// completed/failed outbox rows, expired retry keys, and expired artifact metadata
+    /// + backing files while preserving consultations with active outbox entries.
     pub fn prune_expired_records(
         &mut self,
         cfg: &ArtifactJournalConfig,
@@ -4542,11 +4693,31 @@ impl V2Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Fail pending outbox rows belonging to expired/cancelled consultations once past expiry.
+        tx.execute(
+            "UPDATE outbox SET state = 'failed', updated_at = ?1
+             WHERE state = 'pending'
+               AND EXISTS (
+                   SELECT 1 FROM consultations c
+                   WHERE c.asker_node = outbox.asker_node
+                     AND c.request_id = outbox.request_id
+                     AND c.state IN ('expired', 'cancelled')
+                     AND c.expires_at <= ?1
+               )",
+            params![now_unix as i64],
+        )?;
+        // Only prune closed consultations that have NO remaining pending or in_flight outbox rows.
         let closed_keys: Vec<(String, String)> = tx
             .prepare(
-                "SELECT asker_node, request_id FROM consultations
-                 WHERE state IN ('answered', 'expired', 'cancelled')
-                   AND COALESCE(answered_at, expires_at) <= ?1",
+                "SELECT asker_node, request_id FROM consultations c
+                 WHERE c.state IN ('answered', 'expired', 'cancelled')
+                   AND COALESCE(c.answered_at, c.expires_at) <= ?1
+                   AND NOT EXISTS (
+                       SELECT 1 FROM outbox o
+                       WHERE o.asker_node = c.asker_node
+                         AND o.request_id = c.request_id
+                         AND o.state IN ('pending', 'in_flight')
+                   )",
             )?
             .query_map(params![cutoff], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
@@ -4586,6 +4757,10 @@ impl V2Store {
         report.pruned_outbox += tx.execute(
             "DELETE FROM outbox WHERE state IN ('delivered', 'failed') AND updated_at <= ?1",
             params![cutoff],
+        )?;
+        tx.execute(
+            "DELETE FROM retry_keys WHERE expires_at <= ?1",
+            params![now_unix as i64],
         )?;
         tx.commit()?;
 

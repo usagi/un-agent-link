@@ -610,6 +610,15 @@ impl TokenStore {
             }
         }
         if revoked.is_empty() {
+            if self.dirty_revocations {
+                return match Self::persist_file(&self.path, &self.file) {
+                    Ok(()) => {
+                        self.dirty_revocations = false;
+                        (revoked, Ok(()))
+                    }
+                    Err(e) => (revoked, Err(e)),
+                };
+            }
             return (revoked, Ok(()));
         }
         Self::normalize_rotations_after_revoke(&mut self.file, &revoked, now_unix);
@@ -654,6 +663,15 @@ impl TokenStore {
             }
         }
         if revoked.is_empty() {
+            if self.dirty_revocations {
+                return match Self::persist_file(&self.path, &self.file) {
+                    Ok(()) => {
+                        self.dirty_revocations = false;
+                        (revoked, Ok(()))
+                    }
+                    Err(e) => (revoked, Err(e)),
+                };
+            }
             return (revoked, Ok(()));
         }
         Self::normalize_rotations_after_revoke(&mut self.file, &revoked, now_unix);
@@ -697,6 +715,15 @@ impl TokenStore {
             }
         }
         if revoked.is_empty() {
+            if self.dirty_revocations {
+                return match Self::persist_file(&self.path, &self.file) {
+                    Ok(()) => {
+                        self.dirty_revocations = false;
+                        (revoked, Ok(()))
+                    }
+                    Err(e) => (revoked, Err(e)),
+                };
+            }
             return (revoked, Ok(()));
         }
         Self::normalize_rotations_after_revoke(&mut self.file, &revoked, now_unix);

@@ -147,6 +147,47 @@ impl SavedSessionsStore {
             .map(|e| e.banner.clone())
     }
 
+    /// Remove saved banner entries matching the same lookup precedence as `restore_banner`.
+    pub fn clear_banner_matching(
+        &mut self,
+        profile: &str,
+        agent: &str,
+        slot_hint: Option<&str>,
+        thread_id: Option<&str>,
+    ) -> Result<bool, SavedSessionsError> {
+        if let Some(tid) = thread_id
+            && tid.len() > MAX_THREAD_ID_LEN
+        {
+            return Err(SavedSessionsError::Invalid("thread_id exceeds 128 bytes"));
+        }
+        if let Some(hint) = slot_hint
+            && hint.len() > MAX_SLOT_HINT_LEN
+        {
+            return Err(SavedSessionsError::Invalid("slot_hint exceeds 128 bytes"));
+        }
+        let mut candidate = self.file.clone();
+        let before = candidate.entries.len();
+        candidate.entries.retain(|e| {
+            if e.profile != profile || e.agent != agent {
+                return true;
+            }
+            let matched = if let Some(tid) = thread_id {
+                e.thread_id.as_deref() == Some(tid)
+            } else if let Some(hint) = slot_hint {
+                e.thread_id.is_none() && e.slot_hint.as_deref() == Some(hint)
+            } else {
+                e.thread_id.is_none() && e.slot_hint.is_none()
+            };
+            !matched
+        });
+        let removed = candidate.entries.len() < before;
+        if removed {
+            Self::persist_file(&self.path, &candidate)?;
+            self.file = candidate;
+        }
+        Ok(removed)
+    }
+
     pub fn clear_banner(
         &mut self,
         profile: &str,
