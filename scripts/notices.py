@@ -25,7 +25,7 @@ def graph():
     return sorted(crates.values(), key=lambda x: (x[0]["name"], x[0]["version"]))
 
 
-def texts(p, apache, boost):
+def texts(p, apache, boost, unuit_root):
     root = Path(p["manifest_path"]).parent
     name = p["name"]
     paths = sorted(f for f in root.iterdir() if f.is_file() and
@@ -55,6 +55,14 @@ def texts(p, apache, boost):
                         lines.add(line.lstrip("/ "))
             if lines:
                 yield "Source headers", "\n".join(sorted(lines))
+        elif (
+            name in ("unuit-canvas", "unuit-line", "unuit-ui")
+            and p["license"].strip() == "MIT"
+            and p.get("repository")
+            and p.get("repository") == unuit_root[0]
+        ):
+            # Workspace sub-crates under adapters/* share the root LICENSE shipped with `unuit`.
+            yield "unuit/LICENSE", unuit_root[1]
         else:
             raise ValueError(f"Review missing license for {name}")
     for path in paths:
@@ -71,6 +79,14 @@ def generate():
                   for p, _ in packages if p["name"] == "anyhow")
     boost = next((Path(p["manifest_path"]).parent / "LICENSE-BOOST").read_text()
                  for p, _ in packages if p["name"] == "ryu")
+    unuit_root = next(
+        (
+            p.get("repository"),
+            (Path(p["manifest_path"]).parent / "LICENSE").read_text(encoding="utf-8-sig"),
+        )
+        for p, _ in packages
+        if p["name"] == "unuit"
+    )
     notes = {}
     doc = ["# Third-party notices", "",
            "Cargo.lock, default features, Linux GNU, Windows GNU and Windows MSVC x86-64.",
@@ -81,7 +97,7 @@ def generate():
            "|---|---|---|---|---|"]
     for p, targets in packages:
         refs = []
-        for source, data in texts(p, apache, boost):
+        for source, data in texts(p, apache, boost, unuit_root):
             data = "\n".join(line.rstrip() for line in data.strip().splitlines())
             if not data:
                 raise ValueError(source)

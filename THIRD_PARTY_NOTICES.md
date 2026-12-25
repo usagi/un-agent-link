@@ -323,9 +323,10 @@ text is supplied for a dual-licensed crate, Apache-2.0 is used.
 | unpm-build | 2.0.0 | Linux, Windows GNU, Windows MSVC | MIT | LICENSE (213) |
 | unsafe-libyaml | 0.2.11 | Linux, Windows GNU, Windows MSVC | MIT | LICENSE-MIT (4) |
 | untrusted | 0.9.0 | Linux, Windows GNU, Windows MSVC | ISC | LICENSE.txt (214) |
-| unuit | 1.0.0 | Linux, Windows GNU, Windows MSVC | MIT | LICENSE (213) |
-| unuit-field | 1.1.0 | Linux, Windows GNU, Windows MSVC | MIT | LICENSE (213) |
-| unuit-line | 1.0.0 | Linux, Windows GNU, Windows MSVC | MIT | LICENSE (213) |
+| unuit | 2.0.0 | Linux, Windows GNU, Windows MSVC | MIT | LICENSE (213) |
+| unuit-canvas | 2.3.1 | Linux, Windows GNU, Windows MSVC | MIT | unuit/LICENSE (213) |
+| unuit-line | 2.0.0 | Linux, Windows GNU, Windows MSVC | MIT | unuit/LICENSE (213) |
+| unuit-ui | 3.0.1 | Linux, Windows GNU, Windows MSVC | MIT | unuit/LICENSE (213) |
 | unzip-n | 0.1.4 | Linux, Windows GNU, Windows MSVC | MIT OR Apache-2.0 | LICENSE-APACHE (215), LICENSE-MIT (4) |
 | uuid | 1.29.3 | Linux, Windows GNU, Windows MSVC | Apache-2.0 OR MIT | LICENSE-APACHE (7), LICENSE-MIT (216) |
 | validated_struct | 2.2.0 | Linux, Windows GNU, Windows MSVC | EPL-2.0 OR Apache-2.0 | Apache-2.0 (11) |

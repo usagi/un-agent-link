@@ -21,10 +21,10 @@ cc = "1.15"
 
 [dependencies]
 png = { version = "0.18", optional = true }
-unuit-field = { version = "=1.1.0", features = ["i18n"] }
-unuit = { version = "=1.0.0", default-features = false, features = ["layout"], optional = true }
+unuit-ui = { version = "=3.0.1", default-features = false, features = ["i18n"] }
+unuit = { version = "=2.0.0", default-features = false, features = ["layout"], optional = true }
 softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"], optional = true }
-winit = { version = "0.30.13", default-features = false, optional = true }
+winit = { version = "0.30.13", default-features = false, features = ["x11", "rwh_06", "wayland", "wayland-dlopen"], optional = true }
 anyhow = "1"
 ring = "0.17"
 rpassword = "7"
@@ -54,7 +54,7 @@ time = { version = "0.3", optional = true }
 
 [features]
 default = ["zenoh", "gui"]
-gui = ["zenoh", "dep:png", "dep:unuit", "dep:softbuffer", "dep:winit", "unuit-field/shell", "unuit-field/workspace", "unuit-field/data"]
+gui = ["zenoh", "dep:png", "dep:unuit", "dep:softbuffer", "dep:winit", "unuit-ui/workspace", "unuit-ui/data", "unuit-ui/system-fonts", "unuit-ui/clipboard"]
 zenoh = ["dep:gethostname","dep:if-addrs","dep:zenoh", "un-agent-link-zenoh/zenoh-transport", "dep:x509-parser", "dep:base64", "dep:rustls", "dep:rcgen", "dep:zenoh-codec", "dep:zenoh-protocol", "dep:time"]
 
 [target.'cfg(unix)'.dependencies]

@@ -3,13 +3,13 @@ use super::Model;
 use crate::i18n::Lang;
 use std::f32::consts::TAU;
 use unuit::{Bounds, area};
-use unuit_field::{
-    Mode, native,
+use unuit_ui::{
+    Mode,
     software::Canvas,
     standard::{Prepared, Surface},
 };
 
-fn label(c: &mut Canvas<'_>, b: Bounds, s: &str, size: f32, color: u32) -> native::Result<()> {
+fn label(c: &mut Canvas<'_>, b: Bounds, s: &str, size: f32, color: u32) -> super::GuiResult<()> {
     if b.w <= 4. || b.h <= 4. {
         return Ok(());
     }
@@ -37,7 +37,7 @@ fn draw_dotted_line(
     }
 }
 
-pub(super) fn draw_topology(m: &Model, b: Bounds, c: &mut Canvas<'_>) -> native::Result<()> {
+pub(super) fn draw_topology(m: &Model, b: Bounds, c: &mut Canvas<'_>) -> super::GuiResult<()> {
     if b.w < 180. || b.h < 130. {
         return Ok(());
     }

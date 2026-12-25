@@ -3704,7 +3704,7 @@ dependencies = [
  "un-agent-link-protocol",
  "un-agent-link-zenoh",
  "unuit",
- "unuit-field",
+ "unuit-ui",
  "uuid",
  "windows-sys 0.61.2",
  "winit",
@@ -3821,32 +3821,42 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "unuit"
-version = "1.0.0"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d335a6d8255adfc4fa79a908c1afd6a817dab55f753cb42701c8ccc41f7491c"
+checksum = "6e4506cacf5857d5ff4f7ff3ef9a10a23513aae6cb20e8223c5c99007d6d1a26"
 
 [[package]]
-name = "unuit-field"
-version = "1.1.0"
+name = "unuit-canvas"
+version = "2.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "060fc5211ee214e15613550d602186a88f9275259d98f85418b2ece0fcfe1a2b"
+checksum = "1c7520abbc9d1984a564402b16cb9b40847579f6a201a1cbe655733da4eccca2"
 dependencies = [
  "ab_glyph",
- "arboard",
- "softbuffer",
  "unuit",
  "unuit-line",
- "winit",
 ]
 
 [[package]]
 name = "unuit-line"
-version = "1.0.0"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "216b4b4e12fc233748bb606b9bf4be050742d247b3e54a4d20e5a399154238c6"
+checksum = "dbe8c76b87d7c0c62814343f71f09f9b307220ecd1ebdf331dc89ba337632a07"
 dependencies = [
  "unicode-linebreak",
  "unicode-segmentation",
+]
+
+[[package]]
+name = "unuit-ui"
+version = "3.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5d38b0fb733519f92603418eb3f36fbf2bb1b2256fa671c357b9523ec23a25da"
+dependencies = [
+ "arboard",
+ "unuit",
+ "unuit-canvas",
+ "unuit-line",
+ "winit",
 ]
 
 [[package]]

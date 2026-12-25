@@ -1,4 +1,4 @@
-//! Desktop interface for UN-AgentLink built on `unuit-field` Workspace, Split, and Table.
+//! Desktop interface for UN-AgentLink built on `unuit-ui` Workspace, Split, and Table.
 mod host;
 pub(crate) mod icon;
 mod instance;
@@ -22,12 +22,14 @@ use std::{
     time::Duration,
 };
 use unuit::layout::Track;
-use unuit_field::{
+use unuit_ui::{
     Action, Choice, Column, Control, Editor, Field, Form, Input, PanelStyle, Record, Severity,
-    Split, Width, native,
+    Split, Width,
     software::Fonts,
     workspace::{Tool, Workspace},
 };
+
+pub type GuiResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub(super) type Id = u32;
 
@@ -2519,15 +2521,15 @@ fn set_field_text(form: &mut Form<Id>, id: Id, value: &str) {
     }
 }
 
-pub fn run(dir: Option<&str>) -> native::Result<()> {
+pub fn run(dir: Option<&str>) -> GuiResult<()> {
     run_with_tab(dir, Tab::Mesh, false)
 }
 
-pub fn run_monitor(dir: Option<&str>) -> native::Result<()> {
+pub fn run_monitor(dir: Option<&str>) -> GuiResult<()> {
     run_with_tab(dir, Tab::Mesh, true)
 }
 
-fn run_with_tab(dir: Option<&str>, preferred: Tab, explicit_tab: bool) -> native::Result<()> {
+fn run_with_tab(dir: Option<&str>, preferred: Tab, explicit_tab: bool) -> GuiResult<()> {
     if let Some(p) = dir
         && Editor::new(p.into()).is_err()
     {
@@ -2620,8 +2622,7 @@ mod tests {
 
         // Filter text stays intact on inactive tab when switching via DialogHost.
         set_field_text(&mut root, INP_SESSION_FILTER, "alpha-filter");
-        let mut host =
-            unuit_field::dialog::DialogHost::<Id, Arc<unuit_field::software::Run>>::default();
+        let mut host = unuit_ui::dialog::DialogHost::<Id, Arc<unuit_ui::software::Run>>::default();
         host.install(ws);
         assert!(host.select_tab(&mut root, TAB_LOG));
         assert_eq!(host.workspace().unwrap().active_tab(), Some(TAB_LOG));

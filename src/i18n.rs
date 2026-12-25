@@ -1,6 +1,6 @@
 //! Local interface only. Wire messages, error codes and reply preferences are independent.
 use std::sync::{LazyLock, OnceLock};
-use unuit_field::i18n::Catalog;
+use unuit_ui::i18n::Catalog;
 
 static CATALOG: LazyLock<Catalog<&'static str>> = LazyLock::new(|| {
     let rows = include_str!("messages.tsv").lines().map(|line| {

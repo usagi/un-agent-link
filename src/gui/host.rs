@@ -1,4 +1,4 @@
-//! Native desktop host powered by `unuit_field::dialog::DialogHost` + `Workspace` + `winit` + `softbuffer`.
+//! Native desktop host powered by `unuit_ui::dialog::DialogHost` + `Workspace` + `winit` + `softbuffer`.
 use super::{
     ACT_APPROVE, ACT_COPY_ADDR, ACT_COPY_LOG, ACT_COPY_SNIPPET, ACT_CREATE, ACT_INVITE, ACT_JOIN,
     ACT_MCP_APPLY, ACT_MCP_REMOVE, ACT_REFRESH_SETTINGS, ACT_RENEW_CERTS, ACT_SCAN, ACT_SERVICE,
@@ -16,10 +16,9 @@ use std::{
     sync::{Arc, mpsc},
 };
 use unuit::{Bounds, area, layout::LayoutError};
-use unuit_field::{
+use unuit_ui::{
     Clipboard, Form, Mode, Outcome, Placed, Severity, SystemClipboard,
     dialog::DialogHost,
-    native,
     software::{Canvas, Fonts, Run},
     standard::{PaintError, Surface},
 };
@@ -154,7 +153,7 @@ impl App {
         }
     }
 
-    fn open(&mut self, events: &ActiveEventLoop) -> native::Result<()> {
+    fn open(&mut self, events: &ActiveEventLoop) -> super::GuiResult<()> {
         let (init_w, init_h) = self
             .saved_geom
             .as_ref()
@@ -252,7 +251,7 @@ impl App {
         }
     }
 
-    fn draw_footer(model: &Model, b: Bounds, c: &mut Canvas<'_>) -> native::Result<()> {
+    fn draw_footer(model: &Model, b: Bounds, c: &mut Canvas<'_>) -> super::GuiResult<()> {
         let pal = model.palette();
         if let Some((sev, msg)) = model.footer_notice() {
             let (symbol, accent, fill) = match sev {
@@ -300,7 +299,7 @@ impl App {
         width: usize,
         height: usize,
         scale: f32,
-    ) -> native::Result<()> {
+    ) -> super::GuiResult<()> {
         let logical_w = width as f32 / scale;
         let logical_h = height as f32 / scale;
         let workspace_area = area(
@@ -347,7 +346,7 @@ impl App {
         Ok(())
     }
 
-    fn paint_frame(&mut self) -> native::Result<()> {
+    fn paint_frame(&mut self) -> super::GuiResult<()> {
         let Some(out) = self.output.as_mut() else {
             return Ok(());
         };
@@ -624,7 +623,7 @@ impl App {
         }
     }
 
-    fn dispatch(&mut self, events: &ActiveEventLoop, event: WindowEvent) -> native::Result<()> {
+    fn dispatch(&mut self, events: &ActiveEventLoop, event: WindowEvent) -> super::GuiResult<()> {
         use WindowEvent::*;
         let Some(out) = self.output.as_ref() else {
             return Ok(());
@@ -774,7 +773,7 @@ pub(super) fn run(
     fonts: Fonts,
     profile_dir: PathBuf,
     saved_geom: Option<instance::WindowGeometry>,
-) -> native::Result<()> {
+) -> super::GuiResult<()> {
     let events = EventLoop::<HostEvent>::with_user_event().build()?;
     events.set_control_flow(ControlFlow::Wait);
     let wake = events.create_proxy();

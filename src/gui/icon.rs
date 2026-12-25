@@ -1,4 +1,4 @@
-use super::native;
+use super::GuiResult;
 use std::sync::LazyLock;
 
 const PNG: &[u8] = include_bytes!("../../assets/un-agent-link.png");
@@ -16,7 +16,7 @@ fn decode(bytes: &[u8]) -> Vec<u8> {
     rgba
 }
 
-pub(super) fn window() -> native::Result<winit::window::Icon> {
+pub(super) fn window() -> GuiResult<winit::window::Icon> {
     Ok(winit::window::Icon::from_rgba(RGBA.clone(), 256, 256)?)
 }
 
