@@ -10,6 +10,8 @@ const SYSTEMD_UNIT_NAME: &str = "un-agent-link.service";
 const LAUNCHD_LABEL: &str = "network.usagi.un-agent-link";
 #[cfg(windows)]
 const WIN_TASK_NAME: &str = "UN-AgentLink";
+#[cfg(windows)]
+const WIN_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
 #[cfg(any(test, target_os = "linux"))]
 pub fn render_systemd_unit(exe: &Path, dir: &Path) -> String {
@@ -30,6 +32,27 @@ RestartSec=3\n\
 [Install]\n\
 WantedBy=default.target\n"
     )
+}
+
+#[cfg(any(test, windows))]
+pub fn render_windows_run_command(exe: &Path, dir: &Path) -> String {
+    format!("\"{}\" start --dir \"{}\"", exe.display(), dir.display())
+}
+
+#[cfg(any(test, windows))]
+pub(crate) fn parse_windows_run_command(content: &str) -> Option<(String, String)> {
+    let line = content
+        .lines()
+        .map(str::trim)
+        .find(|l| l.contains(" start --dir "))?;
+    let val = if let Some((_, after)) = line.split_once("REG_SZ") {
+        after.trim()
+    } else {
+        line
+    };
+    let inner = val.strip_prefix('"')?.strip_suffix('"')?;
+    let (exe, dir) = inner.split_once("\" start --dir \"")?;
+    Some((exe.to_owned(), dir.to_owned()))
 }
 
 #[cfg(any(test, windows))]
@@ -97,6 +120,95 @@ fn vbs_path(dir: &Path) -> PathBuf {
     dir.join("start-hidden.vbs")
 }
 
+#[cfg(windows)]
+fn query_windows_run_stdout() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("reg")
+        .args(["query", WIN_RUN_KEY, "/v", WIN_TASK_NAME])
+        .creation_flags(0x0800_0000)
+        .output()
+        .ok()?;
+    if out.status.success() {
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn query_windows_legacy_task() -> bool {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("schtasks")
+        .args(["/Query", "/TN", WIN_TASK_NAME])
+        .creation_flags(0x0800_0000)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+#[cfg(feature = "gui")]
+pub fn start_daemon_detached(dir: &Path) -> Result<bool> {
+    if std::env::var_os("UAL_SERVICE_DRY_RUN").is_some() {
+        return Ok(false);
+    }
+    #[cfg(feature = "zenoh")]
+    if crate::cluster::fetch_activity(dir).is_ok() {
+        return Ok(false);
+    }
+    let abs_dir = std::path::absolute(dir)?;
+    let exe = std::env::current_exe().context("cannot determine current executable path")?;
+    #[cfg(target_os = "linux")]
+    {
+        if unit_path().ok().is_some_and(|p| p.is_file())
+            && std::process::Command::new("systemctl")
+                .args(["--user", "start", SYSTEMD_UNIT_NAME])
+                .status()
+                .is_ok_and(|s| s.success())
+        {
+            return Ok(true);
+        }
+        std::process::Command::new(&exe)
+            .args(["start", "--dir"])
+            .arg(&abs_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .context("failed to start background daemon")?;
+        Ok(true)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new(&exe)
+            .args(["start", "--dir"])
+            .arg(&abs_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000 | 0x0000_0008)
+            .spawn()
+            .context("failed to start background daemon")?;
+        Ok(true)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new(&exe)
+            .args(["start", "--dir"])
+            .arg(&abs_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .context("failed to start background daemon")?;
+        Ok(true)
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    {
+        let _ = (&exe, &abs_dir);
+        Ok(false)
+    }
+}
+
 pub fn status(dir: &Path) -> Result<Value> {
     let _ = dir;
     #[cfg(target_os = "linux")]
@@ -122,19 +234,18 @@ pub fn status(dir: &Path) -> Result<Value> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let out = std::process::Command::new("schtasks")
-            .args(["/Query", "/TN", WIN_TASK_NAME])
-            .creation_flags(0x0800_0000)
-            .output();
-        let installed = out.is_ok_and(|o| o.status.success());
-        let vbs = vbs_path(dir);
+        let _ = dir;
+        let hkcu_run = query_windows_run_stdout().is_some();
+        let legacy_schtasks = query_windows_legacy_task();
+        let installed = hkcu_run || legacy_schtasks;
         Ok(json!({
-            "platform": "windows-schtasks",
+            "platform": "windows-hkcu-run",
             "installed": installed,
             "enabled": installed,
+            "hkcu_run": hkcu_run,
+            "legacy_schtasks": legacy_schtasks,
             "task": WIN_TASK_NAME,
-            "path": vbs.display().to_string(),
+            "path": WIN_RUN_KEY,
         }))
     }
     #[cfg(target_os = "macos")]
@@ -184,28 +295,40 @@ pub fn install(dir: &Path) -> Result<Value> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        std::fs::create_dir_all(&abs_dir)?;
-        let vbs = vbs_path(&abs_dir);
-        std::fs::write(&vbs, render_windows_vbs(&exe, &abs_dir))?;
-        let tr = format!("wscript.exe //B //NoLogo \"{}\"", vbs.display());
-        let create = std::process::Command::new("schtasks")
+        let cmd = render_windows_run_command(&exe, &abs_dir);
+        let out = std::process::Command::new("reg")
             .args([
-                "/Create",
-                "/F",
-                "/SC",
-                "ONLOGON",
-                "/TN",
+                "add",
+                WIN_RUN_KEY,
+                "/v",
                 WIN_TASK_NAME,
-                "/TR",
-                &tr,
+                "/t",
+                "REG_SZ",
+                "/d",
+                &cmd,
+                "/f",
             ])
             .creation_flags(0x0800_0000)
-            .status()?;
-        ensure!(create.success(), "schtasks /Create failed");
-        let _ = std::process::Command::new("schtasks")
-            .args(["/Run", "/TN", WIN_TASK_NAME])
-            .creation_flags(0x0800_0000)
-            .status();
+            .output()
+            .context("failed to run reg add")?;
+        ensure!(
+            out.status.success(),
+            "reg add failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+        // Best-effort cleanup of legacy schtasks entry and start-hidden.vbs wrapper.
+        if query_windows_legacy_task() {
+            let _ = std::process::Command::new("schtasks")
+                .args(["/Delete", "/F", "/TN", WIN_TASK_NAME])
+                .creation_flags(0x0800_0000)
+                .output();
+        }
+        let vbs = vbs_path(&abs_dir);
+        if vbs.is_file() {
+            let _ = std::fs::remove_file(&vbs);
+        }
+        #[cfg(feature = "gui")]
+        let _ = start_daemon_detached(&abs_dir);
         status(&abs_dir)
     }
     #[cfg(target_os = "macos")]
@@ -249,17 +372,39 @@ pub fn uninstall(dir: &Path) -> Result<Value> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("schtasks")
-            .args(["/End", "/TN", WIN_TASK_NAME])
-            .creation_flags(0x0800_0000)
-            .status();
-        let _ = std::process::Command::new("schtasks")
-            .args(["/Delete", "/F", "/TN", WIN_TASK_NAME])
-            .creation_flags(0x0800_0000)
-            .status();
+        if query_windows_run_stdout().is_some() {
+            let out = std::process::Command::new("reg")
+                .args(["delete", WIN_RUN_KEY, "/v", WIN_TASK_NAME, "/f"])
+                .creation_flags(0x0800_0000)
+                .output()
+                .context("failed to run reg delete")?;
+            ensure!(
+                out.status.success(),
+                "reg delete failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
         let vbs = vbs_path(dir);
         if vbs.is_file() {
             let _ = std::fs::remove_file(&vbs);
+        }
+        if query_windows_legacy_task() {
+            let _ = std::process::Command::new("schtasks")
+                .args(["/End", "/TN", WIN_TASK_NAME])
+                .creation_flags(0x0800_0000)
+                .output();
+            let del = std::process::Command::new("schtasks")
+                .args(["/Delete", "/F", "/TN", WIN_TASK_NAME])
+                .creation_flags(0x0800_0000)
+                .output()
+                .context("failed to run schtasks /Delete")?;
+            if !del.status.success() && query_windows_legacy_task() {
+                let err_text = String::from_utf8_lossy(&del.stderr);
+                let detail = err_text.trim();
+                anyhow::bail!(
+                    "旧タスク {WIN_TASK_NAME} を削除できませんでした（管理者権限で作成された可能性があります）: {detail} — 管理者権限で `schtasks /Delete /F /TN {WIN_TASK_NAME}` を実行してください"
+                );
+            }
         }
         status(dir)
     }
@@ -284,6 +429,7 @@ pub enum ServiceSyncOutcome {
     UpToDate,
     DifferentProfile,
     Updated(Value),
+    Started,
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -396,13 +542,34 @@ pub fn sync_installed_executable(dir: &Path) -> Result<ServiceSyncOutcome> {
     if std::env::var_os("UAL_SERVICE_DRY_RUN").is_some() {
         return Ok(ServiceSyncOutcome::UpToDate);
     }
-    let st = status(dir)?;
-    if st["installed"] != true {
-        return Ok(ServiceSyncOutcome::NotInstalled);
-    }
+    let abs_dir = std::path::absolute(dir)?;
+    let st = status(&abs_dir)?;
     let current_exe =
         std::env::current_exe().context("cannot determine current executable path")?;
-    let abs_dir = std::path::absolute(dir)?;
+    if st["installed"] != true {
+        if start_daemon_detached(&abs_dir)? {
+            return Ok(ServiceSyncOutcome::Started);
+        }
+        return Ok(ServiceSyncOutcome::NotInstalled);
+    }
+    #[cfg(windows)]
+    if st["hkcu_run"] != true && st["legacy_schtasks"] == true {
+        let vbs = vbs_path(&abs_dir);
+        let matches_profile = std::fs::read_to_string(&vbs)
+            .ok()
+            .and_then(|s| parse_windows_vbs(&s))
+            .is_some_and(|(_, rec_dir)| {
+                rec_dir.eq_ignore_ascii_case(&abs_dir.display().to_string())
+            });
+        if matches_profile {
+            let updated = install(&abs_dir)?;
+            return Ok(ServiceSyncOutcome::Updated(updated));
+        }
+        if start_daemon_detached(&abs_dir)? {
+            return Ok(ServiceSyncOutcome::Started);
+        }
+        return Ok(ServiceSyncOutcome::DifferentProfile);
+    }
     let parsed = {
         #[cfg(target_os = "linux")]
         {
@@ -413,10 +580,7 @@ pub fn sync_installed_executable(dir: &Path) -> Result<ServiceSyncOutcome> {
         }
         #[cfg(windows)]
         {
-            let vbs = vbs_path(&abs_dir);
-            std::fs::read_to_string(&vbs)
-                .ok()
-                .and_then(|s| parse_windows_vbs(&s))
+            query_windows_run_stdout().and_then(|s| parse_windows_run_command(&s))
         }
         #[cfg(target_os = "macos")]
         {
@@ -427,6 +591,9 @@ pub fn sync_installed_executable(dir: &Path) -> Result<ServiceSyncOutcome> {
         }
     };
     let Some((rec_exe, rec_dir)) = parsed else {
+        if start_daemon_detached(&abs_dir)? {
+            return Ok(ServiceSyncOutcome::Started);
+        }
         return Ok(ServiceSyncOutcome::DifferentProfile);
     };
     let case_insensitive = cfg!(windows);
@@ -436,13 +603,19 @@ pub fn sync_installed_executable(dir: &Path) -> Result<ServiceSyncOutcome> {
         rec_dir == abs_dir.display().to_string()
     };
     if !dir_matches {
+        if start_daemon_detached(&abs_dir)? {
+            return Ok(ServiceSyncOutcome::Started);
+        }
         return Ok(ServiceSyncOutcome::DifferentProfile);
     }
-    if !service_path_needs_sync(&rec_exe, &rec_dir, &current_exe, &abs_dir, case_insensitive) {
-        return Ok(ServiceSyncOutcome::UpToDate);
+    if service_path_needs_sync(&rec_exe, &rec_dir, &current_exe, &abs_dir, case_insensitive) {
+        let updated = install(&abs_dir)?;
+        return Ok(ServiceSyncOutcome::Updated(updated));
     }
-    let updated = install(&abs_dir)?;
-    Ok(ServiceSyncOutcome::Updated(updated))
+    if start_daemon_detached(&abs_dir)? {
+        return Ok(ServiceSyncOutcome::Started);
+    }
+    Ok(ServiceSyncOutcome::UpToDate)
 }
 
 #[cfg(test)]
@@ -477,6 +650,27 @@ mod tests {
         );
         assert_eq!(
             parse_windows_vbs(&vbs),
+            Some((
+                r"C:\App\un-agent-link.exe".into(),
+                r"C:\Users\alice\AppData\Local\un-agent-link".into()
+            ))
+        );
+        let run_cmd = render_windows_run_command(
+            Path::new(r"C:\App\un-agent-link.exe"),
+            Path::new(r"C:\Users\alice\AppData\Local\un-agent-link"),
+        );
+        assert_eq!(
+            parse_windows_run_command(&run_cmd),
+            Some((
+                r"C:\App\un-agent-link.exe".into(),
+                r"C:\Users\alice\AppData\Local\un-agent-link".into()
+            ))
+        );
+        let reg_out = format!(
+            "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n    UN-AgentLink    REG_SZ    {run_cmd}\r\n\r\n"
+        );
+        assert_eq!(
+            parse_windows_run_command(&reg_out),
             Some((
                 r"C:\App\un-agent-link.exe".into(),
                 r"C:\Users\alice\AppData\Local\un-agent-link".into()

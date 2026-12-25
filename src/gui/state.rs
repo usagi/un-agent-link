@@ -29,7 +29,10 @@ pub fn can_preview_mcp(path: &str, busy: bool) -> bool {
 pub fn can_apply_mcp(status: &McpAppStatus, path: &str, busy: bool) -> bool {
     !busy
         && !path.trim().is_empty()
-        && matches!(status, McpAppStatus::Missing | McpAppStatus::NotRegistered)
+        && matches!(
+            status,
+            McpAppStatus::Missing | McpAppStatus::NotRegistered | McpAppStatus::Conflict(_)
+        )
 }
 
 pub fn can_remove_mcp(status: &McpAppStatus, busy: bool) -> bool {
@@ -206,7 +209,7 @@ mod tests {
         assert!(can_apply_mcp(&McpAppStatus::Missing, "x", false));
         assert!(can_apply_mcp(&McpAppStatus::NotRegistered, "x", false));
         assert!(!can_apply_mcp(&McpAppStatus::Registered, "x", false));
-        assert!(!can_apply_mcp(&conflict, "x", false));
+        assert!(can_apply_mcp(&conflict, "x", false));
         assert!(!can_apply_mcp(&McpAppStatus::NotRegistered, "x", true));
 
         assert!(can_remove_mcp(&McpAppStatus::Registered, false));

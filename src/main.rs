@@ -1,3 +1,4 @@
+#![cfg_attr(all(windows, feature = "gui"), windows_subsystem = "windows")]
 mod adapters;
 #[cfg(all(feature = "zenoh", any(unix, windows)))]
 mod cluster;
@@ -1239,6 +1240,25 @@ fn run_default_client_cli(args: &[&str]) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(all(windows, feature = "gui"))]
+    {
+        let args_peek: Vec<String> = env::args().skip(1).collect();
+        let wants_gui =
+            args_peek.is_empty() || matches!(args_peek.first().map(String::as_str), Some("--gui"));
+        if !wants_gui {
+            use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+            use windows_sys::Win32::System::Console::{
+                ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+            };
+            // SAFETY: Win32 console attachment only runs when stdout is not already redirected/piped.
+            unsafe {
+                let out = GetStdHandle(STD_OUTPUT_HANDLE);
+                if out.is_null() || out == INVALID_HANDLE_VALUE {
+                    let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+                }
+            }
+        }
+    }
     if let Err(error) = un_agent_link::install::check_startup() {
         eprintln!("{error}");
         return ExitCode::FAILURE;

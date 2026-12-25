@@ -61,7 +61,33 @@ fn save_new(path: &Path, data: &str) -> Result<()> {
     Ok(())
 }
 
-fn json_edit(raw: &str, wanted: &str, remove: bool) -> Result<Option<String>> {
+fn json_server_matches(old: &Value, target: &Value, remove: bool) -> bool {
+    let (Some(old_obj), Some(target_obj)) = (old.as_object(), target.as_object()) else {
+        return false;
+    };
+    if target_obj.len() != 2 {
+        return false;
+    }
+    for (k, v) in old_obj {
+        match k.as_str() {
+            "command" | "args" => {}
+            "disabled" => {
+                if remove {
+                    if !v.is_boolean() {
+                        return false;
+                    }
+                } else if v.as_bool() != Some(false) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    old_obj.get("command") == target_obj.get("command")
+        && old_obj.get("args") == target_obj.get("args")
+}
+
+fn json_edit(raw: &str, wanted: &str, remove: bool, replace: bool) -> Result<Option<String>> {
     let mut doc = parse_object(raw)?;
     let mut servers = doc
         .get("mcpServers")
@@ -71,15 +97,21 @@ fn json_edit(raw: &str, wanted: &str, remove: bool) -> Result<Option<String>> {
     let snippet: Value = serde_json::from_str(wanted)?;
     let target = &snippet["mcpServers"][SERVER_NAME];
     if let Some(old) = servers.get(SERVER_NAME) {
-        let record = parse_object(old.get())?;
-        ensure!(
-            record.len() == 2 && serde_json::from_str::<Value>(old.get())? == *target,
-            "conflicting MCP registration; file unchanged"
-        );
-        if !remove {
-            return Ok(None);
+        let _ = parse_object(old.get())?;
+        let old_val: Value = serde_json::from_str(old.get())?;
+        let matches = json_server_matches(&old_val, target, remove);
+        if replace && !remove {
+            if matches {
+                return Ok(None);
+            }
+            servers.insert(SERVER_NAME.into(), serde_json::value::to_raw_value(target)?);
+        } else {
+            ensure!(matches, "conflicting MCP registration; file unchanged");
+            if !remove {
+                return Ok(None);
+            }
+            servers.remove(SERVER_NAME);
         }
-        servers.remove(SERVER_NAME);
     } else if remove {
         return Ok(None);
     } else {
@@ -132,7 +164,12 @@ fn toml_server_matches(old: &toml_edit::Item, target: &toml_edit::Item, remove: 
             .all(|(a, b)| a.as_str().is_some() && a.as_str() == b.as_str())
 }
 
-fn toml_edit_server(raw: &str, wanted: &str, remove: bool) -> Result<Option<String>> {
+fn toml_edit_server(
+    raw: &str,
+    wanted: &str,
+    remove: bool,
+    replace: bool,
+) -> Result<Option<String>> {
     let mut doc = raw
         .parse::<DocumentMut>()
         .map_err(|_| anyhow::anyhow!("invalid MCP TOML"))?;
@@ -152,14 +189,19 @@ fn toml_edit_server(raw: &str, wanted: &str, remove: bool) -> Result<Option<Stri
         .as_table_mut()
         .context("invalid MCP server table")?;
     if let Some(old) = servers.get(SERVER_NAME) {
-        ensure!(
-            toml_server_matches(old, target, remove),
-            "conflicting MCP registration; file unchanged"
-        );
-        if !remove {
-            return Ok(None);
+        let matches = toml_server_matches(old, target, remove);
+        if replace && !remove {
+            if matches {
+                return Ok(None);
+            }
+            servers.insert(SERVER_NAME, target.clone());
+        } else {
+            ensure!(matches, "conflicting MCP registration; file unchanged");
+            if !remove {
+                return Ok(None);
+            }
+            servers.remove(SERVER_NAME);
         }
-        servers.remove(SERVER_NAME);
     } else if remove {
         return Ok(None);
     } else {
@@ -241,8 +283,9 @@ pub fn print_snippet(dir: &Path, agent: &str, toml: bool) -> Result<String> {
 /// Preview, apply, or remove the UN-AgentLink MCP server entry in a client settings file.
 pub fn change(dir: &Path, app: &str, op: &str, file: &Path) -> Result<Value> {
     ensure!(
-        crate::cluster::valid_node_name(app) && matches!(op, "diff" | "apply" | "remove"),
-        "expected APP diff|apply|remove FILE"
+        crate::cluster::valid_node_name(app)
+            && matches!(op, "diff" | "apply" | "replace" | "remove"),
+        "expected APP diff|apply|replace|remove FILE"
     );
     let agent = if app == "claude-desktop" {
         "claude"
@@ -277,10 +320,12 @@ pub fn change(dir: &Path, app: &str, op: &str, file: &Path) -> Result<Value> {
         _ => "{}",
     };
     let remove = op == "remove";
+    let replace = op == "replace";
+    let had_existing = existing.is_some();
     let result = if toml {
-        toml_edit_server(raw, &wanted, remove)?
+        toml_edit_server(raw, &wanted, remove, replace)?
     } else {
-        json_edit(raw, &wanted, remove)?
+        json_edit(raw, &wanted, remove, replace)?
     };
     let Some(data) = result else {
         return Ok(json!({"change": "none"}));
@@ -298,7 +343,13 @@ pub fn change(dir: &Path, app: &str, op: &str, file: &Path) -> Result<Value> {
         save_new(&path, &data)?;
     }
     Ok(json!({
-        "change": if remove { "removed" } else { "added" },
+        "change": if remove {
+            "removed"
+        } else if replace && had_existing {
+            "replaced"
+        } else {
+            "added"
+        },
         "app": app,
     }))
 }
@@ -315,10 +366,10 @@ mod tests {
             r#"{"mcpServers":{"x":0,"x":1}}"#,
             r#"{"mcpServers":{"un-agent-link":{"command":"changed","command":"sample","args":[]}}}"#,
         ] {
-            assert!(json_edit(raw, entry, true).is_err());
+            assert!(json_edit(raw, entry, true, false).is_err());
         }
         let n = "12345678901234567890123456789";
-        let output = json_edit(&format!("{{\"extra\":{n}}}"), entry, false)
+        let output = json_edit(&format!("{{\"extra\":{n}}}"), entry, false, false)
             .unwrap()
             .unwrap();
         assert!(output.contains(n));
@@ -353,11 +404,11 @@ command = "other-tool"
 args = []
 "#;
         assert!(
-            toml_edit_server(double_quoted, wanted, false)
+            toml_edit_server(double_quoted, wanted, false, false)
                 .unwrap()
                 .is_none()
         );
-        let removed = toml_edit_server(double_quoted, wanted, true)
+        let removed = toml_edit_server(double_quoted, wanted, true, false)
             .unwrap()
             .unwrap();
         let parsed = removed.parse::<DocumentMut>().unwrap();
@@ -371,11 +422,11 @@ args = []
 un-agent-link = { command = "C:\\Apps\\un-agent-link.exe", args = ["--config", "C:\\Apps\\codex.json", "mcp"] }
 "#;
         assert!(
-            toml_edit_server(inline_table, wanted, false)
+            toml_edit_server(inline_table, wanted, false, false)
                 .unwrap()
                 .is_none()
         );
-        let removed_inline = toml_edit_server(inline_table, wanted, true)
+        let removed_inline = toml_edit_server(inline_table, wanted, true, false)
             .unwrap()
             .unwrap();
         let parsed_inline = removed_inline.parse::<DocumentMut>().unwrap();
@@ -391,11 +442,11 @@ command = "other-tool"
 args = []
 "#;
         assert!(
-            toml_edit_server(with_enabled_true, wanted, false)
+            toml_edit_server(with_enabled_true, wanted, false, false)
                 .unwrap()
                 .is_none()
         );
-        let removed_enabled = toml_edit_server(with_enabled_true, wanted, true)
+        let removed_enabled = toml_edit_server(with_enabled_true, wanted, true, false)
             .unwrap()
             .unwrap();
         let parsed_enabled = removed_enabled.parse::<DocumentMut>().unwrap();
@@ -410,12 +461,12 @@ command = "C:\\Apps\\un-agent-link.exe"
 args = ["--config","C:\\Apps\\codex.json","mcp"]
 enabled = false
 "#;
-        let err = toml_edit_server(with_enabled_false, wanted, false).unwrap_err();
+        let err = toml_edit_server(with_enabled_false, wanted, false, false).unwrap_err();
         assert_eq!(
             err.to_string(),
             "conflicting MCP registration; file unchanged"
         );
-        let removed_disabled = toml_edit_server(with_enabled_false, wanted, true)
+        let removed_disabled = toml_edit_server(with_enabled_false, wanted, true, false)
             .unwrap()
             .unwrap();
         let parsed_disabled = removed_disabled.parse::<DocumentMut>().unwrap();
@@ -450,7 +501,7 @@ args = ["--config", 123, "mcp"]
 "#,
         ] {
             for remove in [false, true] {
-                let err = toml_edit_server(raw, wanted, remove).unwrap_err();
+                let err = toml_edit_server(raw, wanted, remove, false).unwrap_err();
                 assert_eq!(
                     err.to_string(),
                     "conflicting MCP registration; file unchanged"
@@ -481,5 +532,90 @@ args = ["--config", 123, "mcp"]
 
         let removed = change(&profile, "antigravity", "remove", &cfg).unwrap();
         assert_eq!(removed["change"], "removed");
+    }
+
+    #[test]
+    fn json_disabled_flag_and_replace_repair_preserve_unrelated_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        let app_dir = tmp.path().join("app");
+        fs::create_dir_all(&profile).unwrap();
+        fs::create_dir_all(&app_dir).unwrap();
+        let cfg = app_dir.join("mcp_config.json");
+
+        let snippet: Value =
+            serde_json::from_str(&print_snippet(&profile, "antigravity", false).unwrap()).unwrap();
+        let mut entry_disabled_false = snippet["mcpServers"][SERVER_NAME].clone();
+        entry_disabled_false["disabled"] = json!(false);
+        let raw_false = serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "other": { "command": "other-bin", "args": [] },
+                SERVER_NAME: entry_disabled_false,
+            }
+        }))
+        .unwrap();
+        fs::write(&cfg, raw_false).unwrap();
+        assert_eq!(
+            change(&profile, "antigravity", "diff", &cfg).unwrap()["change"],
+            "none"
+        );
+        assert_eq!(
+            change(&profile, "antigravity", "remove", &cfg).unwrap()["change"],
+            "removed"
+        );
+
+        let mut entry_disabled_true = snippet["mcpServers"][SERVER_NAME].clone();
+        entry_disabled_true["disabled"] = json!(true);
+        let raw_true = serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "other": { "command": "other-bin", "args": [] },
+                SERVER_NAME: entry_disabled_true,
+            }
+        }))
+        .unwrap();
+        fs::write(&cfg, raw_true).unwrap();
+        assert!(change(&profile, "antigravity", "diff", &cfg).is_err());
+        assert_eq!(
+            change(&profile, "antigravity", "remove", &cfg).unwrap()["change"],
+            "removed"
+        );
+
+        let big = "12345678901234567890123456789";
+        let raw_conflict = format!(
+            "{{\"extra\":{big},\"mcpServers\":{{\"other\":{{\"command\":\"other-bin\",\"args\":[]}},\"un-agent-link\":{{\"command\":\"old.exe\",\"args\":[]}}}}}}"
+        );
+        fs::write(&cfg, raw_conflict).unwrap();
+        assert!(change(&profile, "antigravity", "apply", &cfg).is_err());
+        let replaced = change(&profile, "antigravity", "replace", &cfg).unwrap();
+        assert_eq!(replaced["change"], "replaced");
+        let after = fs::read_to_string(&cfg).unwrap();
+        assert!(after.contains(big));
+        assert!(after.contains("other-bin"));
+        assert_eq!(
+            change(&profile, "antigravity", "diff", &cfg).unwrap()["change"],
+            "none"
+        );
+
+        let toml_cfg = app_dir.join("config.toml");
+        fs::write(
+            &toml_cfg,
+            "[mcp_servers.un-agent-link]\ncommand = \"old.exe\"\nargs = []\n\n[mcp_servers.other]\ncommand = \"other-tool\"\nargs = []\n",
+        )
+        .unwrap();
+        assert!(change(&profile, "codex", "apply", &toml_cfg).is_err());
+        let trep = change(&profile, "codex", "replace", &toml_cfg).unwrap();
+        assert_eq!(trep["change"], "replaced");
+        let tdoc = fs::read_to_string(&toml_cfg)
+            .unwrap()
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert_eq!(
+            tdoc["mcp_servers"]["other"]["command"].as_str(),
+            Some("other-tool")
+        );
+        assert_eq!(
+            change(&profile, "codex", "diff", &toml_cfg).unwrap()["change"],
+            "none"
+        );
     }
 }

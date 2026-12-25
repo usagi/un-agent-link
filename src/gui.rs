@@ -203,6 +203,7 @@ enum ReplyPayload {
         service_warning: Option<String>,
     },
     ServiceSynced(bool),
+    DaemonStarted,
     InviteCode(String),
     InviteDone(Vec<String>),
     WaitingList(Vec<WaitingNode>),
@@ -1247,6 +1248,11 @@ impl Model {
                     "! Conflict — existing file left untouched".into()
                 });
                 lines.push(format!("! {reason}"));
+                lines.push(if ja {
+                    "「設定を上書き修復」で un-agent-link の設定だけ更新できます（他の設定は保持されます）".into()
+                } else {
+                    "Click 'Overwrite & repair' to update only the un-agent-link entry (other settings are preserved)".into()
+                });
                 if !copy_snippet.is_empty() {
                     lines.push(if ja {
                         "期待される設定:".into()
@@ -1730,7 +1736,20 @@ impl Model {
                 6,
             )
             .unwrap(),
-            action_ctl(ACT_MCP_APPLY, self.t("apply"), true, can_apply),
+            action_ctl(
+                ACT_MCP_APPLY,
+                if matches!(self.mcp_preview.status, state::McpAppStatus::Conflict(_)) {
+                    if ja {
+                        "設定を上書き修復"
+                    } else {
+                        "Overwrite & repair"
+                    }
+                } else {
+                    self.t("apply")
+                },
+                true,
+                can_apply,
+            ),
             action_ctl(ACT_MCP_REMOVE, self.t("removeMcp"), false, can_remove),
             action_ctl(
                 ACT_COPY_SNIPPET,
@@ -2022,6 +2041,19 @@ impl Model {
         let _ = form.replace_records(TBL_APPS, self.app_records());
         let _ = form.replace_records(TBL_APP_INFO, self.app_info_records());
         let _ = form.replace_records(TBL_MCP_PREVIEW, self.preview_records());
+        let ja = self.lang == Lang::Ja;
+        form.set_action_label(
+            ACT_MCP_APPLY,
+            if matches!(self.mcp_preview.status, state::McpAppStatus::Conflict(_)) {
+                if ja {
+                    "設定を上書き修復"
+                } else {
+                    "Overwrite & repair"
+                }
+            } else {
+                self.t("apply")
+            },
+        );
         form.set_enabled(
             ACT_MCP_APPLY,
             state::can_apply_mcp(&self.mcp_preview.status, &self.mcp_file_path, self.busy),
@@ -2156,6 +2188,14 @@ impl Model {
                     "Updated autostart service to the current executable"
                 };
                 self.info = Some((Severity::Info, msg.into()));
+            }
+            Ok(ReplyPayload::DaemonStarted) => {
+                let msg = if self.lang == Lang::Ja {
+                    "バックグラウンドデーモンを起動しました（ウィンドウを閉じてもトレイに常駐します）"
+                } else {
+                    "Background daemon started (stays active in tray after closing this window)"
+                };
+                self.info = Some((Severity::Success, msg.into()));
             }
             Ok(ReplyPayload::InviteCode(code)) => {
                 self.active_invite = Some(code);
@@ -2475,7 +2515,16 @@ fn spawn_job(job: Job, m: &mut Model, reply: ReplySender) {
                 if draft.mcp_file.is_empty() {
                     Err("Select or enter the application settings file path".into())
                 } else {
-                    mcp_register::change(&dir, &draft.app, "apply", Path::new(&draft.mcp_file))
+                    let target_file = Path::new(&draft.mcp_file);
+                    let op = if matches!(
+                        state::inspect_mcp_status(&dir, &draft.app, target_file),
+                        state::McpAppStatus::Conflict(_)
+                    ) {
+                        "replace"
+                    } else {
+                        "apply"
+                    };
+                    mcp_register::change(&dir, &draft.app, op, target_file)
                         .map(|_| ReplyPayload::McpApplied)
                         .map_err(|e| e.to_string())
                 }
@@ -2570,6 +2619,18 @@ fn trigger_service_path_sync(m: &Model, reply: &ReplySender) {
                 std::thread::sleep(Duration::from_millis(300));
                 let snap = cluster::fetch_activity(&dir).ok();
                 let _ = tx.post((None, Ok(ReplyPayload::ActivityTick(snap))));
+            }
+            Ok(crate::service::ServiceSyncOutcome::Started) => {
+                let mut snap = None;
+                for _ in 0..10 {
+                    if let Ok(s) = cluster::fetch_activity(&dir) {
+                        snap = Some(s);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                let _ = tx.post((None, Ok(ReplyPayload::ActivityTick(snap))));
+                let _ = tx.post((None, Ok(ReplyPayload::DaemonStarted)));
             }
             Ok(
                 crate::service::ServiceSyncOutcome::NotInstalled
@@ -2887,7 +2948,7 @@ mod tests {
         ));
         assert!(m.mcp_preview.lines.iter().any(|l| l.contains("Conflict")));
         let f = m.build_apps_form();
-        assert!(!f.enabled(ACT_MCP_APPLY));
+        assert!(f.enabled(ACT_MCP_APPLY));
         assert!(!f.enabled(ACT_MCP_REMOVE));
     }
 

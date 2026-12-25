@@ -704,7 +704,11 @@ impl ApplicationHandler<HostEvent> for App {
                     if job.is_none() {
                         if matches!(res, Ok(ReplyPayload::ActivityTick(Some(_)))) {
                             had_snapshot = true;
-                        } else if matches!(res, Ok(ReplyPayload::ServiceSynced(_)) | Err(_)) {
+                        } else if matches!(
+                            res,
+                            Ok(ReplyPayload::ServiceSynced(_) | ReplyPayload::DaemonStarted)
+                                | Err(_)
+                        ) {
                             had_non_tick = true;
                         }
                     } else {
