@@ -1,10 +1,15 @@
 //! Protocol v2 isolated persistence layer, loopback Streamable HTTP MCP server,
-//! per-agent Bearer token store, saved-sessions v2, and client config dialects.
+//! per-agent Bearer token store, saved-sessions v2, client config dialects,
+//! daemon runtime dispatcher, TCP onboarding, live TLS reload, and CLI contract.
 
 pub mod artifact_journal;
+pub mod cli_contract;
 pub mod floor;
 pub mod mcp_dialects;
 pub mod mcp_http;
+pub mod onboarding;
+pub mod reload;
+pub mod runtime;
 pub mod saved_sessions;
 pub mod store;
 pub mod tokens;
@@ -15,6 +20,10 @@ pub use artifact_journal::{
     StagedArtifactHandle, reconcile_artifacts_on_startup, stage_and_commit_artifact,
     stage_artifact_up_to_rename,
 };
+pub use cli_contract::{
+    CLI_CONTRACT_VERSION, DoctorV2Report, TransportDiagSummary, WorkerJsonError,
+    WorkerJsonResponse, build_doctor_v2_report,
+};
 pub use floor::{ExternalFloorMarker, FloorError, read_floor, write_floor_atomic};
 pub use mcp_dialects::{
     ChangeKind, ClientDialect, DialectEditResult, DialectError, EditOp, EditOptions, TransportSpec,
@@ -24,6 +33,20 @@ pub use mcp_http::{
     DEFAULT_ARTIFACT_SLICE_BYTES, DEFAULT_MCP_HTTP_PORT, MAX_ARTIFACT_SLICE_BYTES,
     MAX_HTTP_BODY_BYTES, MAX_HTTP_HEADER_BYTES, McpHttpConfig, McpHttpError, McpHttpHandle,
     McpHttpServer, system_now_unix,
+};
+pub use onboarding::{
+    ApproveAdminParams, InviteIssuerParams, InviteJoinerParams, ONBOARDING_IO_TIMEOUT,
+    OnboardingTransportError, SAS_CONFIRM_TIMEOUT, read_frame, run_approve_admin_tcp,
+    run_approve_waiter_tcp, run_invite_issuer_tcp, run_invite_joiner_tcp, write_frame,
+};
+#[cfg(feature = "zenoh")]
+pub use reload::execute_live_reload;
+pub use reload::{load_reload_backoff, save_reload_backoff, should_auto_renew};
+#[cfg(feature = "zenoh")]
+pub use runtime::spawn_zenoh_workers;
+pub use runtime::{
+    DaemonIdentity, InboundAction, PeerDirectory, PeerSnapshotRecord, SseNotifier,
+    StateSyncStepOutcome, V2DaemonRuntime, WorkerHandles, spawn_in_memory_workers,
 };
 pub use saved_sessions::{
     DEFAULT_SAVED_SESSION_TTL_SECS, MAX_SAVED_SESSIONS, SAVED_SESSIONS_VERSION, SavedSessionEntry,
