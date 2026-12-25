@@ -281,7 +281,20 @@ async fn multi_node_in_memory_bus_4queue_e2e() {
     let beta_put = beta_rt.build_info_snapshot_put(NOW).unwrap();
     admin_bus.put_info(admin_put).await.unwrap();
     beta_bus.put_info(beta_put).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    let peer_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < peer_deadline {
+        let beta_has_admin = beta_rt
+            .peers
+            .read()
+            .unwrap()
+            .get(&node("alpha-admin"))
+            .is_some();
+        let admin_has_beta = admin_rt.peers.read().unwrap().get(&node("beta")).is_some();
+        if beta_has_admin && admin_has_beta {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(
         beta_rt
             .peers

@@ -928,6 +928,22 @@ fn authorize_path(path: &str, token_agent: &str) -> Result<String, (u16, &'stati
     Err((404, "Not Found"))
 }
 
+async fn graceful_close(stream: &mut TcpStream) {
+    let _ = stream.shutdown().await;
+    let mut drain = [0u8; 1024];
+    let deadline = Instant::now() + Duration::from_millis(50);
+    let mut drained = 0usize;
+    while drained < 65_536 {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match tokio::time::timeout(rem, stream.read(&mut drain)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => drained += n,
+        }
+    }
+}
+
 async fn write_http_json(
     stream: &mut TcpStream,
     status: u16,
@@ -951,7 +967,9 @@ async fn write_http_json(
         stream.flush().await
     })
     .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "http write timed out"))?
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "http write timed out"))??;
+    graceful_close(stream).await;
+    Ok(())
 }
 
 async fn write_http_empty(
@@ -972,7 +990,9 @@ async fn write_http_empty(
         stream.flush().await
     })
     .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "http write timed out"))?
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "http write timed out"))??;
+    graceful_close(stream).await;
+    Ok(())
 }
 
 async fn handle_connection(mut stream: TcpStream, shared: Arc<SharedState>) -> io::Result<()> {
