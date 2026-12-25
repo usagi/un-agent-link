@@ -1,0 +1,997 @@
+//! Phase 4A integration tests:
+//! - Durable outbox worker end-to-end delivery (`ask`, `reply`, zstd-compressed `artifact`)
+//! - Stale `in_flight` lease reclamation & stale worker result discarding
+//! - ACK loss (`DropReply`) idempotent retry with `DeliveryState::Uncertain` -> `Delivered`
+//! - Auto-refresh on `StaleRecipientKey` after peer X25519 key rotation past grace window
+//! - Offline peer isolation while healthy peer delivers immediately
+//! - Outbox row-count & byte capacity limits (`QuotaExceeded`)
+//! - Failed artifact outbox re-enqueue on explicit retry
+//! - Periodic stale artifact reconciliation + orphan `.bin` sweep
+//! - Issuance floor digest inclusion check during `RecoverySyncOnly` recovery
+
+use rusqlite::Connection;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use un_agent_link::v2::{
+    ArtifactJournalConfig, ArtifactStoreOutcome, AskRetryRequest, ConsultationState,
+    DEFAULT_OUTBOX_IN_FLIGHT_LEASE_SECS, DaemonIdentity, DeliveryState, ExternalFloorMarker,
+    MAX_PENDING_OUTBOX_ROWS, OutboxKind, OutboxState, OutboxWorkerConfig, V2DaemonRuntime, V2Store,
+    V2StoreError, process_due_outbox_once, read_floor, reconcile_stale_artifacts_periodic,
+    spawn_in_memory_workers, spawn_outbox_worker, stage_and_commit_artifact_with_outbox_shared,
+    write_floor_atomic,
+};
+use un_agent_link_protocol::cert::{LeafExtV2, LeafIssueParams, generate_ca, issue_leaf_cert};
+use un_agent_link_protocol::crypto::{Ed25519Keypair, X25519Secret, sha256};
+use un_agent_link_protocol::identity::{
+    CertSerial, ClusterId, MailboxId, NodeName, RequestId, SafeFilename, pubkey_sha256,
+};
+use un_agent_link_protocol::payloads::ArtifactV2;
+use un_agent_link_protocol::state::{DaemonTrustState, IssuanceEventV2, IssuanceKind};
+use un_agent_link_protocol::{HPKE_KEY_GRACE_SECS, Purpose};
+use un_agent_link_zenoh::{
+    FaultAction, FaultPlan, InMemoryBus, InboundQueuesConfig, OutboundSchedulerConfig,
+    PreAuthRateLimitConfig,
+};
+
+const NOW: u64 = 1_800_000_000;
+
+fn cluster_id() -> ClusterId {
+    ClusterId([0x4A; 16])
+}
+
+fn node(name: &str) -> NodeName {
+    NodeName::parse(name).unwrap()
+}
+
+fn mb(name: &str) -> MailboxId {
+    MailboxId::parse(name).unwrap()
+}
+
+fn rid(hex32: &str) -> RequestId {
+    RequestId::parse(hex32).unwrap()
+}
+
+fn serial(n: u8) -> CertSerial {
+    let mut b = [0u8; 16];
+    b[15] = n;
+    CertSerial::from_bytes(b).unwrap()
+}
+
+fn make_identity(
+    ca: &un_agent_link_protocol::cert::GeneratedCa,
+    name: &str,
+    ser: u8,
+) -> DaemonIdentity {
+    let ed = Ed25519Keypair::generate().unwrap();
+    let x = X25519Secret::generate().unwrap();
+    let init_pk = pubkey_sha256(&ed.public_bytes());
+    let ext = LeafExtV2 {
+        cert_seq: 0,
+        enc_x25519_pub: x.public_bytes(),
+        initial_pubkey_sha256: init_pk,
+    };
+    let leaf_der = issue_leaf_cert(LeafIssueParams {
+        ca_cert_der: &ca.cert_der,
+        ca_key: &ca.keypair,
+        node_name: &node(name),
+        leaf_ed25519_pub: &ed.public_bytes(),
+        ext: &ext,
+        serial: serial(ser),
+        not_before_unix: NOW - 60,
+        not_after_unix: NOW + 90 * 86_400,
+    })
+    .unwrap();
+    DaemonIdentity {
+        cluster_id: cluster_id(),
+        local_node: node(name),
+        ca_cert_der: ca.cert_der.clone(),
+        ca_pub: ca.keypair.public_bytes(),
+        leaf_cert_der: leaf_der,
+        ed25519_key: ed,
+        active_x25519: x,
+        previous_x25519: None,
+        ca_key: None,
+        node_description: format!("{name} test node"),
+        tags: vec!["lab".to_owned()],
+        fixed_mailboxes: vec![mb("codex"), mb("claude")],
+    }
+}
+
+fn make_runtime(dir: &tempfile::TempDir, sub: &str, id: DaemonIdentity) -> Arc<V2DaemonRuntime> {
+    let base = dir.path().join(sub);
+    let mut store = V2Store::open(
+        base.join("ual-v2.sqlite3"),
+        base.join("trust-floor.json"),
+        id.cluster_id,
+        id.local_node.clone(),
+        id.ca_pub,
+        DaemonTrustState::Healthy,
+    )
+    .unwrap();
+    store.mark_initialized().unwrap();
+    Arc::new(V2DaemonRuntime::new(
+        store,
+        id,
+        ArtifactJournalConfig::new(base.join("artifacts")),
+    ))
+}
+
+#[tokio::test]
+async fn outbox_worker_delivers_ask_reply_and_compressed_artifact_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400).unwrap();
+    let alpha_rt = make_runtime(&dir, "alpha", make_identity(&ca, "alpha", 1));
+    let beta_rt = make_runtime(&dir, "beta", make_identity(&ca, "beta", 2));
+
+    let sse_events: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let sse_ref = sse_events.clone();
+    beta_rt.set_sse_notifier(Arc::new(move |agent, msg| {
+        sse_ref
+            .lock()
+            .unwrap()
+            .push((agent.to_owned(), msg.to_owned()));
+    }));
+
+    let bus = InMemoryBus::new(cluster_id());
+    let alpha_net = Arc::new(
+        bus.register_node(
+            node("alpha"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let beta_net = Arc::new(
+        bus.register_node(
+            node("beta"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+
+    let clock = Arc::new(AtomicU64::new(NOW));
+    let clk_a = clock.clone();
+    let clk_b = clock.clone();
+    let _wa = spawn_in_memory_workers(
+        alpha_net.clone(),
+        alpha_rt.clone(),
+        Arc::new(move || clk_a.load(Ordering::Relaxed)),
+    );
+    let _wb = spawn_in_memory_workers(
+        beta_net.clone(),
+        beta_rt.clone(),
+        Arc::new(move || clk_b.load(Ordering::Relaxed)),
+    );
+
+    let req_id = rid("a1000000000000000000000000000001");
+    alpha_rt
+        .store
+        .lock()
+        .unwrap()
+        .create_local_ask_with_retry(AskRetryRequest {
+            profile: "default",
+            agent: "codex",
+            retry_key: Some("rk-4a-1"),
+            request_id: &req_id,
+            transfer_id: [0x11; 16],
+            target_node: &node("beta"),
+            from_mailbox_id: &mb("codex"),
+            to_mailbox_id: &mb("claude"),
+            body_utf8: "hello from outbox worker",
+            from_banner: Some("alpha-banner"),
+            ttl_secs: 600,
+            now_unix: NOW,
+        })
+        .unwrap();
+
+    let cfg = OutboxWorkerConfig {
+        poll_interval: Duration::from_millis(30),
+        rpc_timeout: Duration::from_secs(2),
+        ..OutboxWorkerConfig::default()
+    };
+    let clk_oa = clock.clone();
+    let oa = spawn_outbox_worker(
+        alpha_rt.clone(),
+        alpha_net.clone(),
+        cfg.clone(),
+        Arc::new(move || clk_oa.load(Ordering::Relaxed)),
+        None,
+    );
+    let clk_ob = clock.clone();
+    let ob = spawn_outbox_worker(
+        beta_rt.clone(),
+        beta_net.clone(),
+        cfg.clone(),
+        Arc::new(move || clk_ob.load(Ordering::Relaxed)),
+        None,
+    );
+    oa.notify.notify_one();
+
+    // Wait for beta to receive the ask (alpha auto-discovers beta's cert via Info query!).
+    let mut got_ask = false;
+    for _ in 0..50 {
+        if beta_rt
+            .store
+            .lock()
+            .unwrap()
+            .get_consultation(&node("alpha"), &req_id)
+            .unwrap()
+            .is_some()
+        {
+            got_ask = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(got_ask, "beta should receive ask via outbox worker");
+    assert!(!sse_events.lock().unwrap().is_empty());
+
+    // Confirm alpha's ask outbox reached Delivered.
+    for _ in 0..30 {
+        let state = alpha_rt
+            .store
+            .lock()
+            .unwrap()
+            .list_outbox_for_request(&node("alpha"), &req_id)
+            .unwrap()[0]
+            .state;
+        if state == OutboxState::Delivered {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        alpha_rt
+            .store
+            .lock()
+            .unwrap()
+            .get_consultation(&node("alpha"), &req_id)
+            .unwrap()
+            .unwrap()
+            .delivery_state,
+        DeliveryState::Delivered
+    );
+
+    // Enqueue a compressible outbound artifact on alpha and verify delivery to beta.
+    let art_bytes = vec![b'Z'; 4096];
+    let art_sha = sha256(&art_bytes);
+    let art = ArtifactV2 {
+        request_id: req_id.clone(),
+        safe_filename: SafeFilename::parse("payload.txt").unwrap(),
+        sha256: art_sha,
+        content: art_bytes,
+    };
+    assert!(matches!(
+        stage_and_commit_artifact_with_outbox_shared(
+            &alpha_rt.store,
+            &alpha_rt.artifact_cfg,
+            &node("alpha"),
+            &node("alpha"),
+            &art,
+            Some(&node("beta")),
+            NOW,
+        )
+        .unwrap(),
+        ArtifactStoreOutcome::Committed(_)
+    ));
+    oa.notify.notify_one();
+
+    let mut got_art = false;
+    for _ in 0..50 {
+        if let Some(meta) = beta_rt
+            .store
+            .lock()
+            .unwrap()
+            .get_committed_artifact(&node("alpha"), &req_id, "payload.txt")
+            .unwrap()
+        {
+            assert_eq!(meta.sha256, art_sha);
+            assert_eq!(meta.size_bytes, 4096);
+            got_art = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(got_art, "beta should receive compressed artifact");
+
+    // Beta replies -> outbox worker delivers reply back to alpha.
+    beta_rt
+        .store
+        .lock()
+        .unwrap()
+        .reply_local_consultation(
+            &mb("claude"),
+            &node("alpha"),
+            &req_id,
+            "reply delivered via outbox worker",
+            [0x22; 16],
+            NOW + 1,
+        )
+        .unwrap();
+    clock.store(NOW + 1, Ordering::Relaxed);
+    ob.notify.notify_one();
+
+    let mut got_reply = false;
+    for _ in 0..50 {
+        if let Some(c) = alpha_rt
+            .store
+            .lock()
+            .unwrap()
+            .get_consultation(&node("alpha"), &req_id)
+            .unwrap()
+            && c.state == ConsultationState::Answered
+        {
+            assert_eq!(
+                c.answer_utf8.as_deref(),
+                Some("reply delivered via outbox worker")
+            );
+            got_reply = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(got_reply, "alpha should receive reply via outbox worker");
+
+    oa.abort_all();
+    ob.abort_all();
+}
+
+#[tokio::test]
+async fn outbox_worker_handles_stale_in_flight_reclaim_ack_loss_and_stale_recipient_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400).unwrap();
+    let alpha_rt = make_runtime(&dir, "alpha", make_identity(&ca, "alpha", 1));
+    let beta_rt = make_runtime(&dir, "beta", make_identity(&ca, "beta", 2));
+
+    let bus = InMemoryBus::new(cluster_id());
+    let alpha_net = Arc::new(
+        bus.register_node(
+            node("alpha"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let beta_net = Arc::new(
+        bus.register_node(
+            node("beta"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+
+    let clock = Arc::new(AtomicU64::new(NOW));
+    let clk_b = clock.clone();
+    let _wb = spawn_in_memory_workers(
+        beta_net.clone(),
+        beta_rt.clone(),
+        Arc::new(move || clk_b.load(Ordering::Relaxed)),
+    );
+
+    // 1. Stale in_flight lease reclamation & stale worker discarding.
+    let req1 = rid("b1000000000000000000000000000001");
+    alpha_rt
+        .store
+        .lock()
+        .unwrap()
+        .create_local_ask_with_retry(AskRetryRequest {
+            profile: "default",
+            agent: "codex",
+            retry_key: None,
+            request_id: &req1,
+            transfer_id: [0x31; 16],
+            target_node: &node("beta"),
+            from_mailbox_id: &mb("codex"),
+            to_mailbox_id: &mb("claude"),
+            body_utf8: "reclaim test",
+            from_banner: None,
+            ttl_secs: 600,
+            now_unix: NOW,
+        })
+        .unwrap();
+    let crashed_claim = alpha_rt
+        .store
+        .lock()
+        .unwrap()
+        .claim_due_outbox(10, NOW)
+        .unwrap();
+    assert_eq!(crashed_claim.len(), 1);
+    assert_eq!(crashed_claim[0].attempts, 1);
+
+    // Before lease expiry, nothing is reclaimed.
+    assert_eq!(
+        alpha_rt
+            .store
+            .lock()
+            .unwrap()
+            .reclaim_stale_in_flight_outbox(DEFAULT_OUTBOX_IN_FLIGHT_LEASE_SECS, NOW + 10)
+            .unwrap(),
+        0
+    );
+    // Past lease expiry, row returns to pending.
+    let reclaim_at = NOW + DEFAULT_OUTBOX_IN_FLIGHT_LEASE_SECS + 1;
+    clock.store(reclaim_at, Ordering::Relaxed);
+    assert_eq!(
+        alpha_rt
+            .store
+            .lock()
+            .unwrap()
+            .reclaim_stale_in_flight_outbox(DEFAULT_OUTBOX_IN_FLIGHT_LEASE_SECS, reclaim_at)
+            .unwrap(),
+        1
+    );
+
+    let cfg = OutboxWorkerConfig {
+        rpc_timeout: Duration::from_secs(2),
+        base_backoff_secs: 1,
+        ..OutboxWorkerConfig::default()
+    };
+    let clk_o = clock.clone();
+    let s1 = process_due_outbox_once(
+        alpha_rt.clone(),
+        alpha_net.clone(),
+        &cfg,
+        Arc::new(move || clk_o.load(Ordering::Relaxed)),
+    )
+    .await;
+    assert_eq!(s1.claimed, 1);
+    assert_eq!(s1.delivered, 1);
+
+    // Late completion from the crashed attempt (attempts = 1) MUST be ignored.
+    assert!(
+        !alpha_rt
+            .store
+            .lock()
+            .unwrap()
+            .mark_outbox_delivered(crashed_claim[0].id, 1, reclaim_at + 5)
+            .unwrap()
+    );
+
+    // 2. ACK loss (DropReply) -> retries cleanly as Uncertain, then Duplicate -> Delivered.
+    let req2 = rid("b2000000000000000000000000000002");
+    alpha_rt
+        .store
+        .lock()
+        .unwrap()
+        .create_local_ask_with_retry(AskRetryRequest {
+            profile: "default",
+            agent: "codex",
+            retry_key: None,
+            request_id: &req2,
+            transfer_id: [0x32; 16],
+            target_node: &node("beta"),
+            from_mailbox_id: &mb("codex"),
+            to_mailbox_id: &mb("claude"),
+            body_utf8: "drop ack once",
+            from_banner: None,
+            ttl_secs: 600,
+            now_unix: reclaim_at,
+        })
+        .unwrap();
+    bus.set_faults(FaultPlan::new(vec![FaultAction::DropReply {
+        purpose: Some(Purpose::Deliver),
+    }]));
+    let clk_o = clock.clone();
+    let s_drop = process_due_outbox_once(
+        alpha_rt.clone(),
+        alpha_net.clone(),
+        &cfg,
+        Arc::new(move || clk_o.load(Ordering::Relaxed)),
+    )
+    .await;
+    assert_eq!(s_drop.retried, 1);
+    assert_eq!(
+        alpha_rt
+            .store
+            .lock()
+            .unwrap()
+            .get_consultation(&node("alpha"), &req2)
+            .unwrap()
+            .unwrap()
+            .delivery_state,
+        DeliveryState::Uncertain
+    );
+    bus.set_faults(FaultPlan::default());
+    clock.store(reclaim_at + 5, Ordering::Relaxed);
+    let clk_o = clock.clone();
+    let s_ok = process_due_outbox_once(
+        alpha_rt.clone(),
+        alpha_net.clone(),
+        &cfg,
+        Arc::new(move || clk_o.load(Ordering::Relaxed)),
+    )
+    .await;
+    assert_eq!(s_ok.delivered, 1);
+    assert_eq!(
+        alpha_rt
+            .store
+            .lock()
+            .unwrap()
+            .get_consultation(&node("alpha"), &req2)
+            .unwrap()
+            .unwrap()
+            .delivery_state,
+        DeliveryState::Delivered
+    );
+
+    // 3. StaleRecipientKey after peer rotates X25519 key past grace -> auto-refreshes & delivers.
+    let rotate_at = reclaim_at + 10;
+    let (new_ed, new_x, new_cert) = {
+        let old_b = beta_rt.identity.read().unwrap();
+        let new_ed = Ed25519Keypair::generate().unwrap();
+        let new_x = X25519Secret::generate().unwrap();
+        let init_pk = pubkey_sha256(&old_b.ed25519_key.public_bytes());
+        let ext = LeafExtV2 {
+            cert_seq: 1,
+            enc_x25519_pub: new_x.public_bytes(),
+            initial_pubkey_sha256: init_pk,
+        };
+        let cert = issue_leaf_cert(LeafIssueParams {
+            ca_cert_der: &ca.cert_der,
+            ca_key: &ca.keypair,
+            node_name: &node("beta"),
+            leaf_ed25519_pub: &new_ed.public_bytes(),
+            ext: &ext,
+            serial: serial(22),
+            not_before_unix: NOW - 60,
+            not_after_unix: NOW + 90 * 86_400,
+        })
+        .unwrap();
+        (new_ed, new_x, cert)
+    };
+    beta_rt
+        .identity
+        .write()
+        .unwrap()
+        .rotate_identity(new_cert, new_ed, new_x, rotate_at);
+    let after_grace = rotate_at + HPKE_KEY_GRACE_SECS + 5;
+    beta_rt
+        .identity
+        .write()
+        .unwrap()
+        .expire_previous_x25519(after_grace);
+    clock.store(after_grace, Ordering::Relaxed);
+
+    let req3 = rid("b3000000000000000000000000000003");
+    alpha_rt
+        .store
+        .lock()
+        .unwrap()
+        .create_local_ask_with_retry(AskRetryRequest {
+            profile: "default",
+            agent: "codex",
+            retry_key: None,
+            request_id: &req3,
+            transfer_id: [0x33; 16],
+            target_node: &node("beta"),
+            from_mailbox_id: &mb("codex"),
+            to_mailbox_id: &mb("claude"),
+            body_utf8: "after key rotation",
+            from_banner: None,
+            ttl_secs: 600,
+            now_unix: after_grace,
+        })
+        .unwrap();
+    // First attempt hits StaleRecipientKey, refreshes beta's InfoSnapshotV2, and schedules retry.
+    let clk_o = clock.clone();
+    let s_stale = process_due_outbox_once(
+        alpha_rt.clone(),
+        alpha_net.clone(),
+        &cfg,
+        Arc::new(move || clk_o.load(Ordering::Relaxed)),
+    )
+    .await;
+    assert_eq!(s_stale.retried, 1);
+
+    clock.store(after_grace + 2, Ordering::Relaxed);
+    let clk_o = clock.clone();
+    let s_after = process_due_outbox_once(
+        alpha_rt.clone(),
+        alpha_net.clone(),
+        &cfg,
+        Arc::new(move || clk_o.load(Ordering::Relaxed)),
+    )
+    .await;
+    assert_eq!(s_after.delivered, 1);
+    assert!(
+        beta_rt
+            .store
+            .lock()
+            .unwrap()
+            .get_consultation(&node("alpha"), &req3)
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn outbox_worker_isolates_offline_peer_and_enforces_capacity_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400).unwrap();
+    let alpha_rt = make_runtime(&dir, "alpha", make_identity(&ca, "alpha", 1));
+    let beta_rt = make_runtime(&dir, "beta", make_identity(&ca, "beta", 2));
+    let gamma_rt = make_runtime(&dir, "gamma", make_identity(&ca, "gamma", 3));
+
+    let bus = InMemoryBus::new(cluster_id());
+    let alpha_net = Arc::new(
+        bus.register_node(
+            node("alpha"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let beta_net = Arc::new(
+        bus.register_node(
+            node("beta"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let gamma_net = Arc::new(
+        bus.register_node(
+            node("gamma"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let clock = Arc::new(AtomicU64::new(NOW));
+    let cb = clock.clone();
+    let cg = clock.clone();
+    let _wb = spawn_in_memory_workers(
+        beta_net,
+        beta_rt.clone(),
+        Arc::new(move || cb.load(Ordering::Relaxed)),
+    );
+    let _wg = spawn_in_memory_workers(
+        gamma_net,
+        gamma_rt.clone(),
+        Arc::new(move || cg.load(Ordering::Relaxed)),
+    );
+
+    bus.partition(&node("alpha"), &node("beta"));
+    let req_beta = rid("c1000000000000000000000000000001");
+    let req_gamma = rid("c2000000000000000000000000000002");
+    {
+        let mut s = alpha_rt.store.lock().unwrap();
+        s.create_local_ask_with_retry(AskRetryRequest {
+            profile: "default",
+            agent: "codex",
+            retry_key: None,
+            request_id: &req_beta,
+            transfer_id: [0x41; 16],
+            target_node: &node("beta"),
+            from_mailbox_id: &mb("codex"),
+            to_mailbox_id: &mb("claude"),
+            body_utf8: "to offline beta",
+            from_banner: None,
+            ttl_secs: 600,
+            now_unix: NOW,
+        })
+        .unwrap();
+        s.create_local_ask_with_retry(AskRetryRequest {
+            profile: "default",
+            agent: "codex",
+            retry_key: None,
+            request_id: &req_gamma,
+            transfer_id: [0x42; 16],
+            target_node: &node("gamma"),
+            from_mailbox_id: &mb("codex"),
+            to_mailbox_id: &mb("claude"),
+            body_utf8: "to healthy gamma",
+            from_banner: None,
+            ttl_secs: 600,
+            now_unix: NOW,
+        })
+        .unwrap();
+    }
+
+    let cfg = OutboxWorkerConfig {
+        rpc_timeout: Duration::from_millis(250),
+        max_attempts: 2,
+        ..OutboxWorkerConfig::default()
+    };
+    let clk_o = clock.clone();
+    let stats = process_due_outbox_once(
+        alpha_rt.clone(),
+        alpha_net.clone(),
+        &cfg,
+        Arc::new(move || clk_o.load(Ordering::Relaxed)),
+    )
+    .await;
+    assert_eq!(stats.delivered, 1);
+    assert_eq!(stats.retried, 1);
+    assert!(
+        gamma_rt
+            .store
+            .lock()
+            .unwrap()
+            .get_consultation(&node("alpha"), &req_gamma)
+            .unwrap()
+            .is_some()
+    );
+
+    // Failed artifact outbox row MUST be re-enqueued to pending on explicit outbound retry.
+    let art_bytes = b"retry-failed-artifact".to_vec();
+    let art = ArtifactV2 {
+        request_id: req_beta.clone(),
+        safe_filename: SafeFilename::parse("retry.bin").unwrap(),
+        sha256: sha256(&art_bytes),
+        content: art_bytes,
+    };
+    assert!(matches!(
+        stage_and_commit_artifact_with_outbox_shared(
+            &alpha_rt.store,
+            &alpha_rt.artifact_cfg,
+            &node("alpha"),
+            &node("alpha"),
+            &art,
+            Some(&node("beta")),
+            NOW,
+        )
+        .unwrap(),
+        ArtifactStoreOutcome::Committed(_)
+    ));
+    let raw_db = Connection::open(dir.path().join("alpha/ual-v2.sqlite3")).unwrap();
+    raw_db
+        .execute(
+            "UPDATE outbox SET state = 'failed' WHERE kind = 'artifact'",
+            [],
+        )
+        .unwrap();
+    assert!(matches!(
+        stage_and_commit_artifact_with_outbox_shared(
+            &alpha_rt.store,
+            &alpha_rt.artifact_cfg,
+            &node("alpha"),
+            &node("alpha"),
+            &art,
+            Some(&node("beta")),
+            NOW + 5,
+        )
+        .unwrap(),
+        ArtifactStoreOutcome::Duplicate(_)
+    ));
+    let art_rows: Vec<_> = alpha_rt
+        .store
+        .lock()
+        .unwrap()
+        .list_outbox_for_request(&node("alpha"), &req_beta)
+        .unwrap()
+        .into_iter()
+        .filter(|o| o.kind == OutboxKind::Artifact)
+        .collect();
+    assert_eq!(art_rows.len(), 1);
+    assert_eq!(art_rows[0].state, OutboxState::Pending);
+
+    // Heal partition and verify both beta's ask and re-enqueued artifact deliver.
+    bus.heal(&node("alpha"), &node("beta"));
+    clock.store(NOW + 10, Ordering::Relaxed);
+    let clk_o = clock.clone();
+    let healed_stats = process_due_outbox_once(
+        alpha_rt.clone(),
+        alpha_net.clone(),
+        &cfg,
+        Arc::new(move || clk_o.load(Ordering::Relaxed)),
+    )
+    .await;
+    assert_eq!(healed_stats.delivered, 2);
+    assert!(
+        beta_rt
+            .store
+            .lock()
+            .unwrap()
+            .get_committed_artifact(&node("alpha"), &req_beta, "retry.bin")
+            .unwrap()
+            .is_some()
+    );
+
+    // Enforce MAX_PENDING_OUTBOX_ROWS capacity limit cleanly.
+    let cap_dir = tempfile::tempdir().unwrap();
+    let cap_rt = make_runtime(&cap_dir, "cap", make_identity(&ca, "cap", 9));
+    {
+        let cap_db = Connection::open(cap_dir.path().join("cap/ual-v2.sqlite3")).unwrap();
+        for i in 0..MAX_PENDING_OUTBOX_ROWS {
+            cap_db
+                .execute(
+                    "INSERT INTO outbox (
+                        kind, target_node, asker_node, request_id, transfer_id, safe_filename,
+                        payload_json, state, attempts, next_attempt_at, created_at, updated_at
+                    ) VALUES ('ask', 'peer', 'cap', ?1, NULL, NULL, '{}', 'pending', 0, ?2, ?2, ?2)",
+                    rusqlite::params![format!("{i:032x}"), NOW as i64],
+                )
+                .unwrap();
+        }
+    }
+    let overflow_res = cap_rt
+        .store
+        .lock()
+        .unwrap()
+        .create_local_ask_with_retry(AskRetryRequest {
+            profile: "default",
+            agent: "codex",
+            retry_key: None,
+            request_id: &rid("f0000000000000000000000000000001"),
+            transfer_id: [0x99; 16],
+            target_node: &node("peer"),
+            from_mailbox_id: &mb("codex"),
+            to_mailbox_id: &mb("claude"),
+            body_utf8: "should hit quota",
+            from_banner: None,
+            ttl_secs: 600,
+            now_unix: NOW,
+        });
+    assert!(matches!(overflow_res, Err(V2StoreError::QuotaExceeded)));
+}
+
+#[test]
+fn periodic_stale_artifact_reconciliation_and_issuance_floor_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400).unwrap();
+    let db = dir.path().join("ual-v2.sqlite3");
+    let floor = dir.path().join("trust-floor.json");
+    let art_cfg = ArtifactJournalConfig::new(dir.path().join("artifacts"));
+    std::fs::create_dir_all(&art_cfg.root_dir).unwrap();
+
+    // 1. Stale `writing` row and orphan `.bin` file swept by `reconcile_stale_artifacts_periodic`.
+    {
+        let mut s = V2Store::open(
+            &db,
+            &floor,
+            cluster_id(),
+            node("alpha"),
+            ca.keypair.public_bytes(),
+            DaemonTrustState::Healthy,
+        )
+        .unwrap();
+        s.mark_initialized().unwrap();
+        let raw_db = Connection::open(&db).unwrap();
+        raw_db
+            .execute(
+                "INSERT INTO artifacts (
+                    sender_node, asker_node, request_id, safe_filename, sha256, size_bytes,
+                    opaque_name, temp_name, outbound_target_node, state, created_at
+                ) VALUES ('alpha', 'alpha', '0123456789abcdef0123456789abcdef', 'stuck.bin',
+                          ?1, 10, 'stuck-0001.bin', '.tmp-stuck', NULL, 'writing', ?2)",
+                rusqlite::params![[0xAAu8; 32].as_slice(), (NOW - 600) as i64],
+            )
+            .unwrap();
+        std::fs::write(art_cfg.root_dir.join("orphan-deadbeef.bin"), b"garbage").unwrap();
+        let rep = reconcile_stale_artifacts_periodic(&mut s, &art_cfg, NOW, 0).unwrap();
+        assert_eq!(rep.cleaned_incomplete, 1);
+        assert_eq!(rep.removed_orphan_files, 1);
+        assert!(!art_cfg.root_dir.join("orphan-deadbeef.bin").exists());
+    }
+
+    // 2. Issuance floor digest inclusion during RecoverySyncOnly:
+    //    having count >= floor WITHOUT a required previous issuance digest MUST be rejected.
+    let iss1 = IssuanceEventV2::sign(
+        &ca.keypair,
+        cluster_id(),
+        node("n1"),
+        [0x10; 32],
+        [0x10; 32],
+        serial(10),
+        0,
+        IssuanceKind::Enroll,
+        NOW + 86_400,
+        node("alpha"),
+        1,
+        NOW,
+    )
+    .unwrap();
+    let iss2 = IssuanceEventV2::sign(
+        &ca.keypair,
+        cluster_id(),
+        node("n2"),
+        [0x20; 32],
+        [0x20; 32],
+        serial(11),
+        0,
+        IssuanceKind::Enroll,
+        NOW + 86_400,
+        node("alpha"),
+        1,
+        NOW,
+    )
+    .unwrap();
+    let iss3 = IssuanceEventV2::sign(
+        &ca.keypair,
+        cluster_id(),
+        node("n3"),
+        [0x30; 32],
+        [0x30; 32],
+        serial(12),
+        0,
+        IssuanceKind::Enroll,
+        NOW + 86_400,
+        node("alpha"),
+        1,
+        NOW,
+    )
+    .unwrap();
+
+    let rec_dir = tempfile::tempdir().unwrap();
+    let rdb = rec_dir.path().join("r.sqlite3");
+    let rfloor = rec_dir.path().join("r-floor.json");
+    let saved_marker: ExternalFloorMarker;
+    {
+        let mut s = V2Store::open(
+            &rdb,
+            &rfloor,
+            cluster_id(),
+            node("alpha"),
+            ca.keypair.public_bytes(),
+            DaemonTrustState::Healthy,
+        )
+        .unwrap();
+        s.mark_initialized().unwrap();
+        s.insert_issuance(iss1.clone()).unwrap();
+        saved_marker = read_floor(&rfloor).unwrap().unwrap();
+        assert_eq!(saved_marker.required_issuance_digests_hex.len(), 1);
+    }
+
+    // Create a DB containing {iss2, iss3} (count 2 > floor 1, but MISSING iss1!) and pair it with saved_marker.
+    let mut forged_store_dir = tempfile::tempdir().unwrap();
+    let fdb = forged_store_dir.path().join("f.sqlite3");
+    let ffloor = forged_store_dir.path().join("f-floor.json");
+    {
+        let mut s = V2Store::open(
+            &fdb,
+            &ffloor,
+            cluster_id(),
+            node("alpha"),
+            ca.keypair.public_bytes(),
+            DaemonTrustState::Healthy,
+        )
+        .unwrap();
+        s.mark_initialized().unwrap();
+        s.insert_issuance(iss2).unwrap();
+        s.insert_issuance(iss3).unwrap();
+    }
+    write_floor_atomic(&ffloor, &saved_marker).unwrap();
+
+    let mut recovered = V2Store::open(
+        &fdb,
+        &ffloor,
+        cluster_id(),
+        node("alpha"),
+        ca.keypair.public_bytes(),
+        DaemonTrustState::Healthy,
+    )
+    .unwrap();
+    assert_eq!(recovered.trust_state(), DaemonTrustState::RecoverySyncOnly);
+    recovered.mark_verified_sync_completed().unwrap();
+    assert!(matches!(
+        recovered.complete_recovery_sync(false, NOW),
+        Err(V2StoreError::TrustStateViolation(_))
+    ));
+
+    // Once iss1 is synced, recovery succeeds cleanly.
+    recovered.insert_issuance(iss1).unwrap();
+    assert_eq!(
+        recovered.complete_recovery_sync(false, NOW).unwrap(),
+        un_agent_link::v2::RecoveryCompletion::Recovered
+    );
+    assert_eq!(recovered.trust_state(), DaemonTrustState::Healthy);
+    let _ = &mut forged_store_dir;
+}

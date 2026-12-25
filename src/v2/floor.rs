@@ -30,6 +30,8 @@ pub struct PendingFloorMarker {
     pub last_checkpoint_cbor_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_revocation_digests_hex: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_issuance_digests_hex: Vec<String>,
 }
 
 impl PendingFloorMarker {
@@ -51,7 +53,13 @@ impl PendingFloorMarker {
             issuance_set_hash_hex: to_lower_hex(&issuance_set_hash),
             last_checkpoint_cbor_hex: last_checkpoint_cbor.map(to_lower_hex),
             required_revocation_digests_hex,
+            required_issuance_digests_hex: Vec::new(),
         }
+    }
+
+    pub fn with_required_issuance_digests(mut self, digests: Vec<String>) -> Self {
+        self.required_issuance_digests_hex = digests;
+        self
     }
 
     pub fn revocation_set_hash(&self) -> Result<[u8; 32], FloorError> {
@@ -98,6 +106,8 @@ pub struct ExternalFloorMarker {
     pub last_checkpoint_cbor_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_revocation_digests_hex: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_issuance_digests_hex: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<PendingFloorMarker>,
 }
@@ -127,8 +137,14 @@ impl ExternalFloorMarker {
             issuance_set_hash_hex: to_lower_hex(&issuance_set_hash),
             last_checkpoint_cbor_hex: last_checkpoint_cbor.map(to_lower_hex),
             required_revocation_digests_hex,
+            required_issuance_digests_hex: Vec::new(),
             pending,
         }
+    }
+
+    pub fn with_required_issuance_digests(mut self, digests: Vec<String>) -> Self {
+        self.required_issuance_digests_hex = digests;
+        self
     }
 
     pub fn cluster_id(&self) -> Result<ClusterId, FloorError> {
@@ -203,6 +219,7 @@ impl ExternalFloorMarker {
             self.issuance_set_hash_hex = p.issuance_set_hash_hex;
             self.last_checkpoint_cbor_hex = p.last_checkpoint_cbor_hex;
             self.required_revocation_digests_hex = p.required_revocation_digests_hex;
+            self.required_issuance_digests_hex = p.required_issuance_digests_hex;
         }
     }
 }

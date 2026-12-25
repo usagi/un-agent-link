@@ -7,7 +7,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::v2::artifact_journal::ArtifactJournalConfig;
+use crate::v2::artifact_journal::{ARTIFACT_POST_ANSWER_WINDOW_SECS, ArtifactJournalConfig};
 use crate::v2::floor::{
     ExternalFloorMarker, FloorError, FloorMatch, MAX_FLOOR_DIGESTS, PendingFloorMarker,
     decode_hex_fixed, read_floor, write_floor_atomic,
@@ -42,6 +42,42 @@ pub const MAX_OPEN_CONSULTATIONS_PER_SENDER: u64 = 256;
 pub const MAX_INBOX_LIST_LIMIT: i64 = 100;
 pub const MAX_PERSISTENT_REPLAY_PER_SENDER: i64 = 4_096;
 pub const DEFAULT_RECORD_RETENTION_SECS: u64 = 7 * 86_400;
+pub const MAX_PENDING_OUTBOX_ROWS: usize = 1_024;
+pub const MAX_PENDING_OUTBOX_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_OUTBOX_IN_FLIGHT_LEASE_SECS: u64 = 60;
+pub const MAX_OUTBOX_LIFETIME_SECS: u64 = 86_400;
+
+pub(crate) fn check_outbox_capacity_tx(
+    tx: &rusqlite::Transaction<'_>,
+    add_bytes: u64,
+) -> Result<()> {
+    let active_count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM outbox WHERE state IN ('pending', 'in_flight')",
+        [],
+        |r| r.get(0),
+    )?;
+    let active_bytes: i64 = tx.query_row(
+        "SELECT COALESCE((SELECT SUM(LENGTH(CAST(payload_json AS BLOB))) FROM outbox WHERE state IN ('pending', 'in_flight')), 0)
+              + COALESCE((SELECT SUM(a.size_bytes)
+                          FROM outbox o
+                          JOIN artifacts a
+                            ON o.kind = 'artifact'
+                           AND a.asker_node = o.asker_node
+                           AND a.request_id = o.request_id
+                           AND a.safe_filename = o.safe_filename
+                          WHERE o.state IN ('pending', 'in_flight')), 0)",
+        [],
+        |r| r.get(0),
+    )?;
+    let count_u = usize::try_from(active_count).unwrap_or(usize::MAX);
+    let bytes_u = u64::try_from(active_bytes).unwrap_or(u64::MAX);
+    if count_u >= MAX_PENDING_OUTBOX_ROWS
+        || bytes_u.saturating_add(add_bytes) > MAX_PENDING_OUTBOX_BYTES
+    {
+        return Err(V2StoreError::QuotaExceeded);
+    }
+    Ok(())
+}
 
 #[derive(Debug)]
 pub enum V2StoreError {
@@ -626,6 +662,7 @@ pub struct V2Store {
     recovery_expected_rev_hash: Option<[u8; 32]>,
     recovery_expected_iss_hash: Option<[u8; 32]>,
     recovery_required_rev_digests: Vec<[u8; 32]>,
+    recovery_required_iss_digests: Vec<[u8; 32]>,
     recovery_reason: Option<String>,
     recovery_sync_verified: bool,
     restored_sync_verified: bool,
@@ -706,6 +743,7 @@ impl V2Store {
             mut recovery_expected_rev_hash,
             mut recovery_expected_iss_hash,
             mut recovery_required_rev_digests,
+            mut recovery_required_iss_digests,
             mut recovery_reason,
             mut recovery_sync_verified,
             mut restored_sync_verified,
@@ -718,9 +756,9 @@ impl V2Store {
                     revocation_floor, issuance_floor, revocation_set_hash,
                     issuance_set_hash, applied_cert_epoch,
                     recovery_expected_rev_hash, recovery_expected_iss_hash,
-                    recovery_required_rev_digests_json,
+                    recovery_required_rev_digests_json, recovery_required_iss_digests_json,
                     recovery_reason, recovery_sync_verified, restored_sync_verified
-                ) VALUES (1, ?1, ?2, 0, ?3, ?4, 1, 0, 0, 0, ?5, ?6, 0, NULL, NULL, NULL, NULL, 0, 0)",
+                ) VALUES (1, ?1, ?2, 0, ?3, ?4, 1, 0, 0, 0, ?5, ?6, 0, NULL, NULL, NULL, NULL, NULL, 0, 0)",
                 params![
                     cluster_id.0.as_slice(),
                     local_node.as_str(),
@@ -744,6 +782,7 @@ impl V2Store {
                 None,
                 None,
                 Vec::new(),
+                Vec::new(),
                 None,
                 false,
                 false,
@@ -756,7 +795,7 @@ impl V2Store {
                             revocation_floor, issuance_floor, revocation_set_hash,
                             issuance_set_hash, applied_cert_epoch,
                             recovery_expected_rev_hash, recovery_expected_iss_hash,
-                            recovery_required_rev_digests_json,
+                            recovery_required_rev_digests_json, recovery_required_iss_digests_json,
                             recovery_reason, recovery_sync_verified, restored_sync_verified
                      FROM daemon_meta WHERE singleton = 1",
                     [],
@@ -778,8 +817,9 @@ impl V2Store {
                             r.get::<_, Option<Vec<u8>>>(13)?,
                             r.get::<_, Option<String>>(14)?,
                             r.get::<_, Option<String>>(15)?,
-                            r.get::<_, i64>(16)?,
+                            r.get::<_, Option<String>>(16)?,
                             r.get::<_, i64>(17)?,
+                            r.get::<_, i64>(18)?,
                         ))
                     },
                 )
@@ -813,6 +853,7 @@ impl V2Store {
                 .map(|b| blob_to_fixed::<32>(b, "bad recovery_expected_iss_hash"))
                 .transpose()?;
             let req_digests = parse_digest_list_json(row.14.as_deref())?;
+            let req_iss_digests = parse_digest_list_json(row.15.as_deref())?;
             (
                 row.2 != 0,
                 parse_trust_state(&row.3)?,
@@ -831,9 +872,10 @@ impl V2Store {
                 exp_rev_hash,
                 exp_iss_hash,
                 req_digests,
-                row.15,
-                row.16 != 0,
+                req_iss_digests,
+                row.16,
                 row.17 != 0,
+                row.18 != 0,
             )
         };
 
@@ -1004,6 +1046,15 @@ impl V2Store {
                             .into_iter()
                             .collect();
                     }
+                    if recovery_required_iss_digests.is_empty()
+                        && iss_hash == db_iss_hash
+                        && iss_count > 0
+                        && iss_count <= MAX_FLOOR_DIGESTS as u64
+                    {
+                        recovery_required_iss_digests = Self::collect_iss_digests_set(&issuances)
+                            .into_iter()
+                            .collect();
+                    }
                 }
             }
             Some(mut marker) => {
@@ -1019,6 +1070,10 @@ impl V2Store {
                     if recovery_required_rev_digests.is_empty() {
                         recovery_required_rev_digests =
                             decode_hex_digest_list(&marker.required_revocation_digests_hex)?;
+                    }
+                    if recovery_required_iss_digests.is_empty() {
+                        recovery_required_iss_digests =
+                            decode_hex_digest_list(&marker.required_issuance_digests_hex)?;
                     }
                     recovery_reason
                         .get_or_insert_with(|| "persisted recovery_sync_only state".to_owned());
@@ -1065,6 +1120,8 @@ impl V2Store {
                             recovery_expected_iss_hash = Some(marker.issuance_set_hash()?);
                             recovery_required_rev_digests =
                                 decode_hex_digest_list(&marker.required_revocation_digests_hex)?;
+                            recovery_required_iss_digests =
+                                decode_hex_digest_list(&marker.required_issuance_digests_hex)?;
                             recovery_sync_verified = false;
                             restored_sync_verified = false;
                         }
@@ -1079,13 +1136,15 @@ impl V2Store {
                 .unwrap_or_else(|| "trust-floor recovery required".to_owned());
             let (req_rev, req_iss) = recovery_floor_candidate;
             let req_digests_json = encode_digest_list_json(&recovery_required_rev_digests)?;
+            let req_iss_digests_json = encode_digest_list_json(&recovery_required_iss_digests)?;
             trust_state = DaemonTrustState::RecoverySyncOnly;
             tx.execute(
                 "UPDATE daemon_meta
                  SET trust_state = ?1, revocation_floor = ?2, issuance_floor = ?3,
                      recovery_expected_rev_hash = ?4, recovery_expected_iss_hash = ?5,
                      recovery_required_rev_digests_json = ?6,
-                     recovery_reason = ?7, recovery_sync_verified = ?8, restored_sync_verified = ?9
+                     recovery_required_iss_digests_json = ?7,
+                     recovery_reason = ?8, recovery_sync_verified = ?9, restored_sync_verified = ?10
                  WHERE singleton = 1",
                 params![
                     trust_state_str(trust_state),
@@ -1094,6 +1153,7 @@ impl V2Store {
                     recovery_expected_rev_hash.as_ref().map(|h| h.as_slice()),
                     recovery_expected_iss_hash.as_ref().map(|h| h.as_slice()),
                     req_digests_json,
+                    req_iss_digests_json,
                     reason,
                     i64::from(recovery_sync_verified),
                     i64::from(restored_sync_verified),
@@ -1129,6 +1189,7 @@ impl V2Store {
             recovery_expected_rev_hash,
             recovery_expected_iss_hash,
             recovery_required_rev_digests,
+            recovery_required_iss_digests,
             recovery_reason,
             recovery_sync_verified,
             restored_sync_verified,
@@ -1262,6 +1323,31 @@ impl V2Store {
         out
     }
 
+    fn collect_iss_digests_hex(set: &IssuanceSet) -> Vec<String> {
+        if set.len() > MAX_FLOOR_DIGESTS {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(set.len());
+        let mut cursor = None;
+        loop {
+            let Ok((page, has_more)) = set.page_after(cursor, 64) else {
+                return Vec::new();
+            };
+            for e in page {
+                let Ok(d) = e.entry_digest() else {
+                    return Vec::new();
+                };
+                cursor = Some(d);
+                out.push(to_lower_hex(&d));
+            }
+            if !has_more {
+                break;
+            }
+        }
+        out.sort();
+        out
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn stage_pending_floor(
         &self,
@@ -1272,6 +1358,7 @@ impl V2Store {
         iss_hash: [u8; 32],
         checkpoint_cbor: Option<&[u8]>,
     ) -> Result<()> {
+        let iss_hex = Self::collect_iss_digests_hex(&self.issuances);
         let pending = PendingFloorMarker::new(
             next_gen,
             rev_floor,
@@ -1280,7 +1367,8 @@ impl V2Store {
             iss_hash,
             checkpoint_cbor,
             Self::collect_rev_digests_hex(&self.revocations),
-        );
+        )
+        .with_required_issuance_digests(iss_hex.clone());
         let marker = ExternalFloorMarker::new(
             self.cluster_id,
             self.initialized,
@@ -1292,7 +1380,8 @@ impl V2Store {
             self.latest_checkpoint_cbor.as_deref(),
             Self::collect_rev_digests_hex(&self.revocations),
             Some(pending),
-        );
+        )
+        .with_required_issuance_digests(iss_hex);
         write_floor_atomic(&self.floor_path, &marker)?;
         Ok(())
     }
@@ -1308,6 +1397,7 @@ impl V2Store {
         checkpoint_cbor: Option<&[u8]>,
         next_digests_hex: Vec<String>,
     ) -> Result<()> {
+        let iss_hex = Self::collect_iss_digests_hex(&self.issuances);
         let pending = PendingFloorMarker::new(
             next_gen,
             rev_floor,
@@ -1316,7 +1406,8 @@ impl V2Store {
             iss_hash,
             checkpoint_cbor,
             next_digests_hex,
-        );
+        )
+        .with_required_issuance_digests(iss_hex.clone());
         let marker = ExternalFloorMarker::new(
             self.cluster_id,
             self.initialized,
@@ -1328,7 +1419,8 @@ impl V2Store {
             self.latest_checkpoint_cbor.as_deref(),
             Self::collect_rev_digests_hex(&self.revocations),
             Some(pending),
-        );
+        )
+        .with_required_issuance_digests(iss_hex);
         write_floor_atomic(&self.floor_path, &marker)?;
         Ok(())
     }
@@ -1355,7 +1447,8 @@ impl V2Store {
             checkpoint_cbor,
             Self::collect_rev_digests_hex(&self.revocations),
             None,
-        );
+        )
+        .with_required_issuance_digests(Self::collect_iss_digests_hex(&self.issuances));
         write_floor_atomic(&self.floor_path, &marker)?;
         Ok(())
     }
@@ -1566,6 +1659,16 @@ impl V2Store {
                     ));
                 }
             }
+            if !self.recovery_required_iss_digests.is_empty() {
+                let cur_iss_digests = Self::collect_iss_digests_set(&self.issuances);
+                for req_d in &self.recovery_required_iss_digests {
+                    if !cur_iss_digests.contains(req_d) {
+                        return Err(V2StoreError::TrustStateViolation(
+                            "recovered issuance set is missing required floor entry",
+                        ));
+                    }
+                }
+            }
             if iss_count < self.issuance_floor {
                 return Err(V2StoreError::TrustStateViolation(
                     "recovered issuance count is still below external floor",
@@ -1623,6 +1726,7 @@ impl V2Store {
                  revocation_set_hash = ?5, issuance_set_hash = ?6,
                  recovery_expected_rev_hash = NULL, recovery_expected_iss_hash = NULL,
                  recovery_required_rev_digests_json = NULL,
+                 recovery_required_iss_digests_json = NULL,
                  recovery_reason = NULL, recovery_sync_verified = 0
              WHERE singleton = 1",
             params![
@@ -1644,6 +1748,7 @@ impl V2Store {
         self.recovery_expected_rev_hash = None;
         self.recovery_expected_iss_hash = None;
         self.recovery_required_rev_digests.clear();
+        self.recovery_required_iss_digests.clear();
         self.recovery_reason = None;
         self.recovery_sync_verified = false;
         self.finalize_external_floor(
@@ -1659,6 +1764,23 @@ impl V2Store {
     }
 
     fn collect_rev_digests_set(set: &RevocationSet) -> BTreeSet<[u8; 32]> {
+        let mut keep = BTreeSet::new();
+        let mut cursor = None;
+        while let Ok((page, has_more)) = set.page_after(cursor, 64) {
+            for e in page {
+                if let Ok(d) = e.entry_digest() {
+                    cursor = Some(d);
+                    keep.insert(d);
+                }
+            }
+            if !has_more {
+                break;
+            }
+        }
+        keep
+    }
+
+    fn collect_iss_digests_set(set: &IssuanceSet) -> BTreeSet<[u8; 32]> {
         let mut keep = BTreeSet::new();
         let mut cursor = None;
         while let Ok((page, has_more)) = set.page_after(cursor, 64) {
@@ -2461,6 +2583,7 @@ impl V2Store {
             "expires_at": expires_at,
         })
         .to_string();
+        check_outbox_capacity_tx(&tx, outbox_payload.len() as u64)?;
         tx.execute(
             "INSERT INTO outbox (
                 kind, target_node, asker_node, request_id, transfer_id, safe_filename,
@@ -4395,6 +4518,7 @@ impl V2Store {
             "body_utf8": answer_utf8,
         })
         .to_string();
+        check_outbox_capacity_tx(&tx, outbox_payload.len() as u64)?;
         tx.execute(
             "INSERT INTO outbox (
                 kind, target_node, asker_node, request_id, transfer_id, safe_filename,
@@ -4436,6 +4560,19 @@ impl V2Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let art_size: i64 = tx
+            .query_row(
+                "SELECT size_bytes FROM artifacts
+                 WHERE asker_node = ?1 AND request_id = ?2 AND safe_filename = ?3",
+                params![asker_node.as_str(), request_id.as_str(), safe_filename],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        check_outbox_capacity_tx(
+            &tx,
+            (payload_json.len() as u64).saturating_add(u64::try_from(art_size).unwrap_or(0)),
+        )?;
         tx.execute(
             "INSERT INTO outbox (
                 kind, target_node, asker_node, request_id, transfer_id, safe_filename,
@@ -4580,6 +4717,24 @@ impl V2Store {
         Ok(n > 0)
     }
 
+    pub fn reclaim_stale_in_flight_outbox(
+        &mut self,
+        lease_secs: u64,
+        now_unix: u64,
+    ) -> Result<usize> {
+        let cutoff = now_unix.saturating_sub(lease_secs) as i64;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "UPDATE outbox SET state = 'pending', next_attempt_at = ?1, updated_at = ?1
+             WHERE state = 'in_flight' AND updated_at <= ?2",
+            params![now_unix as i64, cutoff],
+        )?;
+        tx.commit()?;
+        Ok(n)
+    }
+
     pub fn mark_outbox_retry(
         &mut self,
         id: i64,
@@ -4590,6 +4745,17 @@ impl V2Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT kind, asker_node, request_id FROM outbox
+                 WHERE id = ?1 AND state = 'in_flight' AND attempts = ?2",
+                params![id, expected_attempts as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((kind, asker_node, request_id)) = row else {
+            return Ok(false);
+        };
         let n = tx.execute(
             "UPDATE outbox SET state = 'pending', next_attempt_at = ?3, updated_at = ?4
              WHERE id = ?1 AND state = 'in_flight' AND attempts = ?2",
@@ -4600,6 +4766,14 @@ impl V2Store {
                 now_unix as i64
             ],
         )?;
+        if n > 0 && kind == "ask" {
+            tx.execute(
+                "UPDATE consultations SET delivery_state = 'uncertain'
+                 WHERE asker_node = ?1 AND request_id = ?2
+                   AND delivery_state IN ('queued', 'awaiting_ack')",
+                params![asker_node, request_id],
+            )?;
+        }
         tx.commit()?;
         Ok(n > 0)
     }
@@ -4613,11 +4787,29 @@ impl V2Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT kind, asker_node, request_id FROM outbox
+                 WHERE id = ?1 AND state = 'in_flight' AND attempts = ?2",
+                params![id, expected_attempts as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((kind, asker_node, request_id)) = row else {
+            return Ok(false);
+        };
         let n = tx.execute(
             "UPDATE outbox SET state = 'failed', updated_at = ?3
              WHERE id = ?1 AND state = 'in_flight' AND attempts = ?2",
             params![id, expected_attempts as i64, now_unix as i64],
         )?;
+        if n > 0 && kind == "ask" {
+            tx.execute(
+                "UPDATE consultations SET delivery_state = 'failed'
+                 WHERE asker_node = ?1 AND request_id = ?2 AND delivery_state != 'delivered'",
+                params![asker_node, request_id],
+            )?;
+        }
         tx.commit()?;
         Ok(n > 0)
     }
@@ -4693,18 +4885,38 @@ impl V2Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // Fail pending outbox rows belonging to expired/cancelled consultations once past expiry.
+        // Mark pending `ask` outbox rows delivered once their consultation is already answered.
         tx.execute(
-            "UPDATE outbox SET state = 'failed', updated_at = ?1
-             WHERE state = 'pending'
+            "UPDATE outbox SET state = 'delivered', updated_at = ?1
+             WHERE state = 'pending' AND kind = 'ask'
                AND EXISTS (
                    SELECT 1 FROM consultations c
                    WHERE c.asker_node = outbox.asker_node
                      AND c.request_id = outbox.request_id
-                     AND c.state IN ('expired', 'cancelled')
-                     AND c.expires_at <= ?1
+                     AND c.state = 'answered'
                )",
             params![now_unix as i64],
+        )?;
+        // Fail pending outbox rows belonging to expired/cancelled consultations once past expiry,
+        // answered consultations past the post-answer artifact window, or rows past max lifetime.
+        let post_answer_cutoff = now_unix.saturating_sub(ARTIFACT_POST_ANSWER_WINDOW_SECS) as i64;
+        let lifetime_cutoff = now_unix.saturating_sub(MAX_OUTBOX_LIFETIME_SECS) as i64;
+        tx.execute(
+            "UPDATE outbox SET state = 'failed', updated_at = ?1
+             WHERE state = 'pending'
+               AND (
+                   created_at <= ?3
+                   OR EXISTS (
+                       SELECT 1 FROM consultations c
+                       WHERE c.asker_node = outbox.asker_node
+                         AND c.request_id = outbox.request_id
+                         AND (
+                             (c.state IN ('expired', 'cancelled') AND c.expires_at <= ?1)
+                             OR (c.state = 'answered' AND c.answered_at IS NOT NULL AND c.answered_at < ?2)
+                         )
+                   )
+               )",
+            params![now_unix as i64, post_answer_cutoff, lifetime_cutoff],
         )?;
         // Only prune closed consultations that have NO remaining pending or in_flight outbox rows.
         let closed_keys: Vec<(String, String)> = tx

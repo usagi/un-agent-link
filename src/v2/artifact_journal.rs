@@ -52,11 +52,14 @@ pub struct StagedArtifactHandle {
     pub sha256: [u8; 32],
 }
 
+pub const DEFAULT_STALE_ARTIFACT_SECS: u64 = 300;
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ArtifactReconcileReport {
     pub promoted_committed: usize,
     pub cleaned_incomplete: usize,
     pub removed_orphan_temps: usize,
+    pub removed_orphan_files: usize,
 }
 
 fn ensure_safe_root_dir(dir: &Path) -> Result<(), V2StoreError> {
@@ -119,26 +122,56 @@ fn insert_artifact_outbox_tx(
     request_id: &str,
     safe_filename: &str,
     sha256_bytes: &[u8; 32],
+    artifact_size_bytes: u64,
+    re_enqueue_failed: bool,
     now_unix: u64,
-) -> rusqlite::Result<()> {
+) -> Result<(), V2StoreError> {
     let payload_json = serde_json::json!({
         "sha256_hex": to_lower_hex(sha256_bytes),
     })
     .to_string();
-    tx.execute(
-        "INSERT OR IGNORE INTO outbox (
-            kind, target_node, asker_node, request_id, transfer_id, safe_filename,
-            payload_json, state, attempts, next_attempt_at, created_at, updated_at
-        ) VALUES ('artifact', ?1, ?2, ?3, NULL, ?4, ?5, 'pending', 0, ?6, ?6, ?6)",
-        params![
-            target_node,
-            asker_node,
-            request_id,
-            safe_filename,
-            payload_json,
-            now_unix as i64,
-        ],
-    )?;
+    let existing: Option<(i64, String)> = tx
+        .query_row(
+            "SELECT id, state FROM outbox
+             WHERE kind = 'artifact' AND asker_node = ?1 AND request_id = ?2 AND safe_filename = ?3",
+            params![asker_node, request_id, safe_filename],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match existing {
+        Some((id, state)) if state == "failed" && re_enqueue_failed => {
+            crate::v2::store::check_outbox_capacity_tx(
+                tx,
+                (payload_json.len() as u64).saturating_add(artifact_size_bytes),
+            )?;
+            tx.execute(
+                "UPDATE outbox SET state = 'pending', next_attempt_at = ?2, updated_at = ?2
+                 WHERE id = ?1",
+                params![id, now_unix as i64],
+            )?;
+        }
+        Some(_) => {}
+        None => {
+            crate::v2::store::check_outbox_capacity_tx(
+                tx,
+                (payload_json.len() as u64).saturating_add(artifact_size_bytes),
+            )?;
+            tx.execute(
+                "INSERT INTO outbox (
+                    kind, target_node, asker_node, request_id, transfer_id, safe_filename,
+                    payload_json, state, attempts, next_attempt_at, created_at, updated_at
+                ) VALUES ('artifact', ?1, ?2, ?3, NULL, ?4, ?5, 'pending', 0, ?6, ?6, ?6)",
+                params![
+                    target_node,
+                    asker_node,
+                    request_id,
+                    safe_filename,
+                    payload_json,
+                    now_unix as i64,
+                ],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -205,6 +238,8 @@ fn reserve_artifact_row(
         }
         if state == "committed" {
             if let Some(target) = req_outbound_target {
+                let stored_size = u64::try_from(stored_size_i64)
+                    .map_err(|_| V2StoreError::Corrupt("negative stored artifact size"))?;
                 insert_artifact_outbox_tx(
                     &tx,
                     target,
@@ -212,6 +247,8 @@ fn reserve_artifact_row(
                     artifact.request_id.as_str(),
                     artifact.safe_filename.as_str(),
                     &stored_sha,
+                    stored_size,
+                    true,
                     now_unix,
                 )?;
                 tx.commit()?;
@@ -384,6 +421,8 @@ pub fn stage_artifact_up_to_rename(
                         artifact.request_id.as_str(),
                         artifact.safe_filename.as_str(),
                         &stored_sha,
+                        stored_size,
+                        false,
                         now_unix,
                     )?;
                 }
@@ -539,7 +578,7 @@ pub fn stage_and_commit_artifact_with_outbox_shared(
                 let valid =
                     verify_artifact_file_on_disk(cfg, &opaque_name, stored_sha, stored_size);
                 if valid {
-                    let commit_res: rusqlite::Result<()> = {
+                    let commit_res: Result<(), V2StoreError> = {
                         let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
                         (|| {
                             let tx = s
@@ -563,15 +602,16 @@ pub fn stage_and_commit_artifact_with_outbox_shared(
                                     artifact.request_id.as_str(),
                                     artifact.safe_filename.as_str(),
                                     &stored_sha,
+                                    stored_size,
+                                    false,
                                     now_unix,
                                 )?;
                             }
-                            tx.commit()
+                            tx.commit()?;
+                            Ok(())
                         })()
                     };
-                    if let Err(err) = commit_res {
-                        return Err(V2StoreError::Database(err));
-                    }
+                    commit_res?;
                     let relative_name = SafeFilename::parse(&opaque_name)
                         .map_err(|_| V2StoreError::Corrupt("bad opaque artifact filename"))?;
                     return Ok(ArtifactStoreOutcome::Committed(ArtifactAckDetailV2 {
@@ -676,7 +716,7 @@ pub fn stage_and_commit_artifact_with_outbox_shared(
         return Err(err);
     }
 
-    let commit_res: rusqlite::Result<()> = {
+    let commit_res: Result<(), V2StoreError> = {
         let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
         (|| {
             let tx = s
@@ -700,10 +740,13 @@ pub fn stage_and_commit_artifact_with_outbox_shared(
                     artifact.request_id.as_str(),
                     artifact.safe_filename.as_str(),
                     &artifact.sha256,
+                    artifact.content.len() as u64,
+                    false,
                     now_unix,
                 )?;
             }
-            tx.commit()
+            tx.commit()?;
+            Ok(())
         })()
     };
     if let Err(err) = commit_res {
@@ -720,7 +763,7 @@ pub fn stage_and_commit_artifact_with_outbox_shared(
                 artifact.safe_filename.as_str(),
             ],
         );
-        return Err(V2StoreError::Database(err));
+        return Err(err);
     }
 
     let relative_name = SafeFilename::parse(&opaque_name)
@@ -768,10 +811,30 @@ pub fn stage_and_commit_artifact(
     }))
 }
 
-/// Reconcile incomplete artifact journal entries and remove orphaned temp files on startup.
+/// Reconcile incomplete artifact journal entries and remove orphaned temp/backing files on startup.
 pub fn reconcile_artifacts_on_startup(
     store: &mut V2Store,
     cfg: &ArtifactJournalConfig,
+) -> Result<ArtifactReconcileReport, V2StoreError> {
+    reconcile_artifacts_inner(store, cfg, None, 0)
+}
+
+/// Periodically reconcile stale incomplete artifact rows older than `stale_secs`
+/// and sweep orphaned `.tmp-*` / `.bin` files not tracked in SQLite.
+pub fn reconcile_stale_artifacts_periodic(
+    store: &mut V2Store,
+    cfg: &ArtifactJournalConfig,
+    now_unix: u64,
+    stale_secs: u64,
+) -> Result<ArtifactReconcileReport, V2StoreError> {
+    reconcile_artifacts_inner(store, cfg, Some(now_unix), stale_secs)
+}
+
+fn reconcile_artifacts_inner(
+    store: &mut V2Store,
+    cfg: &ArtifactJournalConfig,
+    periodic_now_unix: Option<u64>,
+    stale_secs: u64,
 ) -> Result<ArtifactReconcileReport, V2StoreError> {
     ensure_safe_root_dir(&cfg.root_dir)?;
     let mut report = ArtifactReconcileReport::default();
@@ -788,28 +851,54 @@ pub fn reconcile_artifacts_on_startup(
         Option<String>,
         i64,
     );
-    let pending: Vec<PendingArtifactRow> = store
-        .connection()
-        .prepare(
-            "SELECT sender_node, asker_node, request_id, safe_filename,
-                    sha256, size_bytes, opaque_name, temp_name, outbound_target_node, created_at
-             FROM artifacts WHERE state != 'committed'",
-        )?
-        .query_map([], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
-                r.get(8)?,
-                r.get(9)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<_>>()?;
+    let pending: Vec<PendingArtifactRow> = if let Some(now_unix) = periodic_now_unix {
+        let cutoff = now_unix.saturating_sub(stale_secs) as i64;
+        store
+            .connection()
+            .prepare(
+                "SELECT sender_node, asker_node, request_id, safe_filename,
+                        sha256, size_bytes, opaque_name, temp_name, outbound_target_node, created_at
+                 FROM artifacts WHERE state != 'committed' AND created_at <= ?1",
+            )?
+            .query_map(params![cutoff], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+    } else {
+        store
+            .connection()
+            .prepare(
+                "SELECT sender_node, asker_node, request_id, safe_filename,
+                        sha256, size_bytes, opaque_name, temp_name, outbound_target_node, created_at
+                 FROM artifacts WHERE state != 'committed'",
+            )?
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+    };
 
     let tx = store
         .connection_mut()
@@ -854,16 +943,20 @@ pub fn reconcile_artifacts_on_startup(
                  WHERE sender_node = ?1 AND asker_node = ?2 AND request_id = ?3 AND safe_filename = ?4",
                 params![sender, asker, rid, safe_fn],
             )?;
-            if let (Some(target), Some(exp_sha)) = (outbound_target.as_deref(), expected_sha) {
-                insert_artifact_outbox_tx(
+            if let (Some(target), Some(exp_sha), Some(exp_size)) =
+                (outbound_target.as_deref(), expected_sha, expected_size)
+            {
+                let _ = insert_artifact_outbox_tx(
                     &tx,
                     target,
                     &asker,
                     &rid,
                     &safe_fn,
                     &exp_sha,
+                    exp_size,
+                    false,
                     u64::try_from(created_at).unwrap_or(0),
-                )?;
+                );
             }
             report.promoted_committed += 1;
         } else {
@@ -881,22 +974,50 @@ pub fn reconcile_artifacts_on_startup(
     }
     tx.commit()?;
 
-    // Sweep orphan `.tmp-*` files without following symlinks.
+    let tracked_opaque: std::collections::BTreeSet<String> = store
+        .connection()
+        .prepare("SELECT opaque_name FROM artifacts")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let sweep_cutoff = periodic_now_unix.and_then(|now| {
+        if stale_secs == 0 {
+            None
+        } else {
+            Some(
+                std::time::UNIX_EPOCH
+                    + std::time::Duration::from_secs(now.saturating_sub(stale_secs)),
+            )
+        }
+    });
+
+    // Sweep orphan `.tmp-*` files and untracked `.bin` files without following symlinks.
     for entry in fs::read_dir(&cfg.root_dir)? {
         let entry = entry?;
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.starts_with(".tmp-") {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !(meta.is_file() || meta.file_type().is_symlink()) {
             continue;
         }
-        let path = entry.path();
-        if let Ok(meta) = fs::symlink_metadata(&path)
-            && (meta.is_file() || meta.file_type().is_symlink())
+        let is_old_enough = match sweep_cutoff {
+            None => true,
+            Some(cutoff) => meta.modified().is_ok_and(|m| m <= cutoff),
+        };
+        if name_str.starts_with(".tmp-") {
+            if is_old_enough && fs::remove_file(&path).is_ok() {
+                report.removed_orphan_temps += 1;
+            }
+        } else if name_str.ends_with(".bin")
+            && !tracked_opaque.contains(name_str)
+            && is_old_enough
             && fs::remove_file(&path).is_ok()
         {
-            report.removed_orphan_temps += 1;
+            report.removed_orphan_files += 1;
         }
     }
 

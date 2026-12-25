@@ -5,13 +5,14 @@
 #![forbid(unsafe_code)]
 
 use crate::v2::artifact_journal::{
-    ArtifactJournalConfig, ArtifactStoreOutcome, reconcile_artifacts_on_startup,
+    ArtifactJournalConfig, ArtifactStoreOutcome, DEFAULT_STALE_ARTIFACT_SECS,
+    reconcile_artifacts_on_startup, reconcile_stale_artifacts_periodic,
     stage_and_commit_artifact_shared,
 };
 use crate::v2::store::{
-    DEFAULT_RECORD_RETENTION_SECS, DeliverApplyOutcome, IssuerRenewalOutcome,
-    PersistedReplayOutcome, ProgressApplyOutcome, PruneReport, ReplayCheckResult, V2Store,
-    V2StoreError,
+    DEFAULT_OUTBOX_IN_FLIGHT_LEASE_SECS, DEFAULT_RECORD_RETENTION_SECS, DeliverApplyOutcome,
+    IssuerRenewalOutcome, PersistedReplayOutcome, ProgressApplyOutcome, PruneReport,
+    ReplayCheckResult, V2Store, V2StoreError,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -308,6 +309,7 @@ pub struct StateSyncStepOutcome {
 pub struct MaintenanceReport {
     pub reconciled_artifacts: usize,
     pub reset_outbox: usize,
+    pub reclaimed_outbox: usize,
     pub expired_consultations: usize,
     pub pruned_revocations: usize,
     pub pruned_replay: usize,
@@ -488,6 +490,21 @@ impl V2DaemonRuntime {
             .expire_previous_x25519(now_unix);
         {
             let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            match reconcile_stale_artifacts_periodic(
+                &mut s,
+                &self.artifact_cfg,
+                now_unix,
+                DEFAULT_STALE_ARTIFACT_SECS,
+            ) {
+                Ok(r) => report.reconciled_artifacts = r.promoted_committed,
+                Err(e) => report
+                    .errors
+                    .push(format!("reconcile_stale_artifacts: {e}")),
+            }
+            match s.reclaim_stale_in_flight_outbox(DEFAULT_OUTBOX_IN_FLIGHT_LEASE_SECS, now_unix) {
+                Ok(n) => report.reclaimed_outbox = n,
+                Err(e) => report.errors.push(format!("reclaim_outbox: {e}")),
+            }
             match s.expire_consultations(now_unix) {
                 Ok(n) => report.expired_consultations = n,
                 Err(e) => report.errors.push(format!("expire_consultations: {e}")),
@@ -757,12 +774,39 @@ impl V2DaemonRuntime {
 
     /// Process an inbound `InfoSnapshotV2` publication (never elicits a reply).
     pub fn handle_inbound_info_put(&self, raw: &[u8], now_unix: u64) -> bool {
+        self.apply_info_envelope(raw, None, None, now_unix)
+    }
+
+    /// Process a reply to a `Purpose::Info` query, verifying `in_reply_to == expected_nonce`
+    /// and optional expected sender identity before updating `PeerDirectory`.
+    pub fn apply_info_query_reply(
+        &self,
+        raw: &[u8],
+        expected_sender: Option<&NodeName>,
+        expected_nonce: [u8; 16],
+        now_unix: u64,
+    ) -> bool {
+        self.apply_info_envelope(raw, expected_sender, Some(expected_nonce), now_unix)
+    }
+
+    fn apply_info_envelope(
+        &self,
+        raw: &[u8],
+        expected_sender: Option<&NodeName>,
+        expected_reply_nonce: Option<[u8; 16]>,
+        now_unix: u64,
+    ) -> bool {
         let Some(_budget) = self.byte_budget.try_acquire(raw.len()) else {
             return false;
         };
         let Ok(verified) = self.verify_snapshot(Purpose::Info, raw, now_unix) else {
             return false;
         };
+        if let Some(exp) = expected_sender
+            && &verified.envelope().sender_node != exp
+        {
+            return false;
+        }
         let sender = verified.envelope().sender_node.clone();
         let Some(_sender_permit) = self.sender_limiter.try_acquire_sender(&sender) else {
             return false;
@@ -786,7 +830,12 @@ impl V2DaemonRuntime {
         };
         let ok = match opened.payload {
             PayloadV2::Info(info) => match *info {
-                InfoMessageV2::Snapshot(snap) if snap.validate_for_put().is_ok() => {
+                InfoMessageV2::Snapshot(snap)
+                    if match expected_reply_nonce {
+                        Some(nonce) => snap.validate_for_reply(nonce).is_ok(),
+                        None => snap.validate_for_put().is_ok(),
+                    } =>
+                {
                     let sender_cert_sha = sha256(&opened.envelope.sender_cert_der);
                     let revocations_snap = {
                         let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());

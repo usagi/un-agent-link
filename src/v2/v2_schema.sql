@@ -18,6 +18,7 @@ CREATE TABLE daemon_meta (
     recovery_expected_rev_hash BLOB CHECK(recovery_expected_rev_hash IS NULL OR length(recovery_expected_rev_hash) = 32),
     recovery_expected_iss_hash BLOB CHECK(recovery_expected_iss_hash IS NULL OR length(recovery_expected_iss_hash) = 32),
     recovery_required_rev_digests_json TEXT,
+    recovery_required_iss_digests_json TEXT,
     recovery_reason TEXT,
     recovery_sync_verified INTEGER NOT NULL DEFAULT 0 CHECK(recovery_sync_verified IN (0, 1)),
     restored_sync_verified INTEGER NOT NULL DEFAULT 0 CHECK(restored_sync_verified IN (0, 1)),

@@ -1015,6 +1015,7 @@ fn artifact_journal_quotas_dedup_window_and_crash_recovery() {
             promoted_committed: 1,
             cleaned_incomplete: 0,
             removed_orphan_temps: 1,
+            removed_orphan_files: 0,
         }
     );
     assert!(matches!(
@@ -1160,6 +1161,7 @@ fn artifact_journal_cleans_mid_write_crash_and_restores_quota() {
             promoted_committed: 0,
             cleaned_incomplete: 1,
             removed_orphan_temps: 0,
+            removed_orphan_files: 0,
         }
     );
     assert!(!partial_tmp.exists());
