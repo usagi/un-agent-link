@@ -872,6 +872,7 @@ async fn tcp_onboarding_invite_and_attempt_capped_sas_approve() {
                 ca_key: &ca_kp,
                 cluster_description: "test cluster",
                 now_unix: NOW,
+                readiness_check: None,
             },
         )
         .await
@@ -927,6 +928,7 @@ async fn tcp_onboarding_invite_and_attempt_capped_sas_approve() {
                 ca_key: &ca_kp,
                 cluster_description: "test cluster",
                 now_unix: NOW + 1,
+                readiness_check: None,
             },
         )
         .await
@@ -977,6 +979,7 @@ async fn tcp_onboarding_invite_and_attempt_capped_sas_approve() {
                 ca_key: &ca_kp,
                 cluster_description: "test cluster",
                 now_unix: NOW + 2,
+                readiness_check: None,
             },
         )
         .await
@@ -1030,6 +1033,7 @@ async fn tcp_onboarding_invite_and_attempt_capped_sas_approve() {
                 ca_key: &ca_kp,
                 cluster_description: "test cluster",
                 now_unix: NOW,
+                readiness_check: None,
             },
         )
         .await

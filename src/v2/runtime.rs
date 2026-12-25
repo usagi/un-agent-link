@@ -385,6 +385,7 @@ impl Drop for ReplayPermitGuard<'_> {
 }
 
 pub type SseNotifier = Arc<dyn Fn(&str, &str) + Send + Sync>;
+pub type IssuerReadinessCheck = Arc<dyn Fn(&V2Store, u64) -> bool + Send + Sync>;
 
 /// Fine-grained concurrent v2 daemon runtime.
 ///
@@ -405,6 +406,7 @@ pub struct V2DaemonRuntime {
     next_sync_cycle_id: AtomicU64,
     snapshot_seq: AtomicU64,
     sse_notifier: RwLock<Option<SseNotifier>>,
+    issuer_readiness_check: RwLock<Option<IssuerReadinessCheck>>,
 }
 
 impl V2DaemonRuntime {
@@ -444,7 +446,15 @@ impl V2DaemonRuntime {
             next_sync_cycle_id: AtomicU64::new(0),
             snapshot_seq: AtomicU64::new(0),
             sse_notifier: RwLock::new(None),
+            issuer_readiness_check: RwLock::new(None),
         }
+    }
+
+    pub fn set_issuer_readiness_check(&self, check: IssuerReadinessCheck) {
+        *self
+            .issuer_readiness_check
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(check);
     }
 
     pub fn set_active_sessions(&self, mut sessions: Vec<SessionClaimV2>) {
@@ -1821,8 +1831,17 @@ impl V2DaemonRuntime {
             return (AckStatus::Invalid, AckSubcode::None, Vec::new());
         }
 
+        let readiness_check = self
+            .issuer_readiness_check
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
-        if !s.can_issue() {
+        if !s.can_issue()
+            || readiness_check
+                .as_ref()
+                .is_some_and(|check| !check(&s, now_unix))
+        {
             return (
                 AckStatus::Rejected,
                 AckSubcode::NotActiveIssuer,

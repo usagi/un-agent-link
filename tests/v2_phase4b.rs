@@ -1507,6 +1507,7 @@ async fn zero_manual_seeding_invite_join_sync_and_ask_reply_over_zenoh_mtls() {
                 ca_key: &ca_key,
                 cluster_description: "test cluster",
                 now_unix: now,
+                readiness_check: None,
             },
         )
         .await
@@ -3626,7 +3627,7 @@ async fn member_renewal_resumes_commit_pending_and_rolls_back_after_one_hour_exp
     let beta_d2 = start_v2_daemon_with_in_memory(&beta_dir, beta_net2, d_opts.clone())
         .await
         .unwrap();
-    // First call rolls back S2 -> S1 cleanly and returns Ok(false).
+    // First call rolls back S2 -> S1 cleanly and returns Ok(false), retaining S2 X25519 as grace key.
     assert!(!beta_d2.trigger_auto_renewal_once().await.unwrap());
     assert!(
         !beta_pdir.pending_renewal_path().exists(),
@@ -3637,6 +3638,19 @@ async fn member_renewal_resumes_commit_pending_and_rolls_back_after_one_hour_exp
         orig_beta_cert,
         "beta must roll back to predecessor S1"
     );
+    assert!(
+        beta_d2
+            .runtime()
+            .identity
+            .read()
+            .unwrap()
+            .previous_x25519
+            .is_some(),
+        "rolled-back S2 X25519 key must remain in grace window"
+    );
+
+    // Sync issuer readiness before requesting brand-new S3 renewal.
+    alpha_d2.sync_peers_once().await;
 
     // Second call issues a brand-new S3 and commits cleanly!
     assert!(beta_d2.trigger_auto_renewal_once().await.unwrap());
@@ -4524,6 +4538,8 @@ async fn non_converged_terminal_sync_resets_cursor_and_renewal_rediscovers_issue
     let gamma_d = start_v2_daemon_with_in_memory(&gamma_dir, gamma_net, d_opts)
         .await
         .unwrap();
+    // Sync new issuer readiness against reachable peer beta.
+    gamma_d.sync_peers_once().await;
     // Shut down alpha (old issuer), ensure beta knows gamma, then trigger renewal:
     // 1st attempt hits alpha (NoResponder) -> rediscovers gamma epoch 2 and updates pending file!
     // 2nd attempt immediately succeeds against gamma!
@@ -4542,4 +4558,793 @@ async fn non_converged_terminal_sync_resets_cursor_and_renewal_rediscovers_issue
 
     beta_d.shutdown().await;
     gamma_d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn commit_pending_past_one_hour_finalizes_committed_s2_and_preserves_keys_when_issuer_offline()
+ {
+    let real_now = now_unix();
+    let clock_val = Arc::new(AtomicU64::new(real_now));
+    let clock: Arc<dyn Fn() -> u64 + Send + Sync> = {
+        let c = clock_val.clone();
+        Arc::new(move || c.load(Ordering::Relaxed))
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let beta_dir = dir.path().join("beta");
+    let mut init_opts = V2InitOptions::with_node(node("alpha"));
+    init_opts.mcp_http_enabled = false;
+    init_opts.mcp_http_port = 0;
+    init_opts.multicast = false;
+    let summary = init_v2_cluster(&alpha_dir, init_opts, real_now).unwrap();
+    let cluster_id = parse_cluster_id_hex(&summary.cluster_id_hex);
+
+    // Issue beta's S1 with a short TTL (1,800s) so S1 is already expired when resuming at +3,601s.
+    let (ca_der, ca_seed, beta_s1_der, beta_s1_ed, beta_s1_x, beta_s1_serial, beta_s1_not_after) = {
+        let (_, a_id, mut a_store) = load_v2_identity_and_store(&alpha_dir, real_now).unwrap();
+        let ca_seed = *a_id.ca_key.as_ref().unwrap().seed_bytes();
+        let ca_key = Ed25519Keypair::from_seed(ca_seed);
+        let b_ed = Ed25519Keypair::generate().unwrap();
+        let b_x = X25519Secret::generate().unwrap();
+        let b_init = pubkey_sha256(&b_ed.public_bytes());
+        let b_ser = generate_unique_serial(a_store.revocations(), a_store.issuances()).unwrap();
+        let b_na = real_now + 1_800;
+        let b_ext = LeafExtV2 {
+            cert_seq: 0,
+            enc_x25519_pub: b_x.public_bytes(),
+            initial_pubkey_sha256: b_init,
+        };
+        let b_s1 = issue_leaf_cert(LeafIssueParams {
+            ca_cert_der: &a_id.ca_cert_der,
+            ca_key: &ca_key,
+            node_name: &node("beta"),
+            leaf_ed25519_pub: &b_ed.public_bytes(),
+            ext: &b_ext,
+            serial: b_ser,
+            not_before_unix: real_now - 60,
+            not_after_unix: b_na,
+        })
+        .unwrap();
+        let ev1 = IssuanceEventV2::sign(
+            &ca_key,
+            cluster_id,
+            node("beta"),
+            b_init,
+            b_init,
+            b_ser,
+            0,
+            IssuanceKind::Enroll,
+            b_na,
+            node("alpha"),
+            1,
+            real_now,
+        )
+        .unwrap();
+        let ie = a_store
+            .issuer_epochs()
+            .current_active()
+            .unwrap()
+            .unwrap()
+            .clone();
+        let ce = a_store.latest_cert_epoch().unwrap().clone();
+        a_store.insert_issuance(ev1.clone()).unwrap();
+
+        let b_pdir = V2ProfileDir::new(&beta_dir);
+        fs::create_dir_all(&beta_dir).unwrap();
+        fs::write(
+            b_pdir.ca_cert_path(),
+            encode_pem("CERTIFICATE", &a_id.ca_cert_der),
+        )
+        .unwrap();
+        fs::write(b_pdir.node_cert_path(), encode_pem("CERTIFICATE", &b_s1)).unwrap();
+        fs::write(
+            b_pdir.node_key_path(),
+            encode_pem("PRIVATE KEY", &b_ed.to_pkcs8_der()),
+        )
+        .unwrap();
+        save_x25519_keys(&b_pdir.x25519_path(), &b_x, None).unwrap();
+        let b_cfg = V2NodeConfig {
+            version: un_agent_link::v2::V2_CONFIG_VERSION,
+            profile: "default".to_owned(),
+            cluster_id_hex: summary.cluster_id_hex.clone(),
+            node_name: "beta".to_owned(),
+            description: "beta".to_owned(),
+            tags: vec![],
+            fixed_mailboxes: vec!["codex".to_owned()],
+            listen: vec![],
+            connect: vec![],
+            multicast: false,
+            multicast_address: None,
+            mcp_http_enabled: false,
+            mcp_http_bind: "127.0.0.1".to_owned(),
+            mcp_http_port: free_port(),
+            mcp_http_sse_enabled: false,
+            allowed_export_dir: None,
+            is_admin: false,
+            bootstrap_peers: vec!["alpha".to_owned()],
+        };
+        b_cfg.save(&b_pdir.config_path()).unwrap();
+        let mut b_store = V2Store::open(
+            b_pdir.db_path(),
+            b_pdir.floor_path(),
+            cluster_id,
+            node("beta"),
+            ca_key.public_bytes(),
+            DaemonTrustState::Healthy,
+        )
+        .unwrap();
+        b_store.insert_issuer_epoch(ie).unwrap();
+        b_store.insert_cert_epoch(ce).unwrap();
+        b_store.insert_issuance(ev1).unwrap();
+        b_store.set_applied_cert_epoch(1).unwrap();
+        (a_id.ca_cert_der, ca_seed, b_s1, b_ed, b_x, b_ser, b_na)
+    };
+
+    // Prepare S2 committed on alpha with ACK lost before reaching beta.
+    let ca_key = Ed25519Keypair::from_seed(ca_seed);
+    let b_s2_ed = Ed25519Keypair::generate().unwrap();
+    let b_s2_x = X25519Secret::generate().unwrap();
+    let rid = [0x99u8; 16];
+    let (b_s2_der, b_s2_sha) = {
+        let (_, _, mut a_store) = load_v2_identity_and_store(&alpha_dir, real_now).unwrap();
+        let b_init = pubkey_sha256(&beta_s1_ed.public_bytes());
+        let s2_ser = generate_unique_serial(a_store.revocations(), a_store.issuances()).unwrap();
+        let ext = LeafExtV2 {
+            cert_seq: 1,
+            enc_x25519_pub: b_s2_x.public_bytes(),
+            initial_pubkey_sha256: b_init,
+        };
+        let s2_der = issue_leaf_cert(LeafIssueParams {
+            ca_cert_der: &ca_der,
+            ca_key: &ca_key,
+            node_name: &node("beta"),
+            leaf_ed25519_pub: &b_s2_ed.public_bytes(),
+            ext: &ext,
+            serial: s2_ser,
+            not_before_unix: real_now - 60,
+            not_after_unix: real_now + 90 * 86_400,
+        })
+        .unwrap();
+        let s2_sha = un_agent_link_protocol::crypto::sha256(&s2_der);
+        let ev2 = IssuanceEventV2::sign(
+            &ca_key,
+            cluster_id,
+            node("beta"),
+            b_init,
+            pubkey_sha256(&b_s2_ed.public_bytes()),
+            s2_ser,
+            1,
+            IssuanceKind::Renew,
+            real_now + 90 * 86_400,
+            node("alpha"),
+            1,
+            real_now,
+        )
+        .unwrap();
+        let ie = a_store
+            .issuer_epochs()
+            .current_active()
+            .unwrap()
+            .unwrap()
+            .clone();
+        let ce2 =
+            un_agent_link_protocol::state::CertEpochV2::sign(&ca_key, cluster_id, 2, real_now)
+                .unwrap();
+        a_store.insert_cert_epoch(ce2.clone()).unwrap();
+        let resp = un_agent_link_protocol::payloads::RenewResponseV2::sign(
+            &ca_key,
+            cluster_id,
+            node("beta"),
+            rid,
+            b_s2_ed.public_bytes(),
+            s2_der.clone(),
+            ce2.clone(),
+            ie,
+        )
+        .unwrap();
+        a_store
+            .record_issuer_renewal(
+                &node("beta"),
+                beta_s1_serial,
+                beta_s1_not_after,
+                rid,
+                ev2,
+                s2_sha,
+                b_s2_ed.public_bytes(),
+                b_s2_x.public_bytes(),
+                &resp.encode().unwrap(),
+                real_now,
+            )
+            .unwrap();
+        a_store
+            .record_issuer_renewal_commit(&node("beta"), rid, s2_sha, real_now)
+            .unwrap();
+        // Also revoke S1 on alpha (as maintenance does at +61s).
+        let rev_s1 = RevocationEntryV2::sign(
+            &ca_key,
+            cluster_id,
+            RevocationScope::Certificate,
+            node("beta"),
+            None,
+            Some(beta_s1_serial),
+            node("alpha"),
+            real_now + 61,
+            "superseded".to_owned(),
+            beta_s1_not_after,
+        )
+        .unwrap();
+        a_store.insert_revocation(rev_s1, real_now + 61).unwrap();
+
+        // Install S2 + CommitPending on beta (as if beta crashed waiting for commit ACK).
+        let b_pdir = V2ProfileDir::new(&beta_dir);
+        let (_, _, mut b_store) = load_v2_identity_and_store(&beta_dir, real_now).unwrap();
+        b_store.insert_cert_epoch(ce2).unwrap();
+        b_store
+            .save_node_renewal_state(
+                rid,
+                2,
+                un_agent_link::v2::NodeRenewalStage::CommitPending,
+                Some(s2_sha),
+                real_now,
+            )
+            .unwrap();
+        let active_dto = json!({
+            "version": 1,
+            "leaf_cert_der_hex": un_agent_link_protocol::identity::to_lower_hex(&s2_der),
+            "ed25519_pkcs8_hex": un_agent_link_protocol::identity::to_lower_hex(&b_s2_ed.to_pkcs8_der()),
+            "active_x25519_hex": un_agent_link_protocol::identity::to_lower_hex(&*b_s2_x.to_bytes()),
+            "previous_x25519_hex": un_agent_link_protocol::identity::to_lower_hex(&*beta_s1_x.to_bytes()),
+            "previous_x25519_until": real_now + 86_400,
+        });
+        fs::write(
+            b_pdir.active_identity_path(),
+            serde_json::to_vec(&active_dto).unwrap(),
+        )
+        .unwrap();
+        let pend_dto = json!({
+            "version": 2,
+            "renewal_id_hex": un_agent_link_protocol::identity::to_lower_hex(&rid),
+            "requested_epoch": 2,
+            "stage": "commit_pending",
+            "is_self_renewal": false,
+            "issued_at": real_now,
+            "new_ed25519_pkcs8_hex": un_agent_link_protocol::identity::to_lower_hex(&b_s2_ed.to_pkcs8_der()),
+            "new_x25519_secret_hex": un_agent_link_protocol::identity::to_lower_hex(&*b_s2_x.to_bytes()),
+            "new_cert_der_hex": un_agent_link_protocol::identity::to_lower_hex(&s2_der),
+            "new_cert_sha256_hex": un_agent_link_protocol::identity::to_lower_hex(&s2_sha),
+            "resp_cert_epoch": 2,
+            "admin_node": "alpha",
+            "prev_cert_der_hex": un_agent_link_protocol::identity::to_lower_hex(&beta_s1_der),
+            "prev_ed25519_pkcs8_hex": un_agent_link_protocol::identity::to_lower_hex(&beta_s1_ed.to_pkcs8_der()),
+            "prev_x25519_secret_hex": un_agent_link_protocol::identity::to_lower_hex(&*beta_s1_x.to_bytes()),
+            "old_cert_serial_hex": un_agent_link_protocol::identity::to_lower_hex(beta_s1_serial.as_bytes()),
+            "old_cert_not_after": beta_s1_not_after,
+        });
+        fs::write(
+            b_pdir.pending_renewal_path(),
+            serde_json::to_vec(&pend_dto).unwrap(),
+        )
+        .unwrap();
+        (s2_der, s2_sha)
+    };
+    let _ = b_s2_sha;
+
+    // Advance clock past 1h (and past S1 expiry!).
+    clock_val.store(real_now + 3_601, Ordering::Relaxed);
+    let bus = InMemoryBus::new(cluster_id);
+    let beta_net = Arc::new(
+        bus.register_node(
+            node("beta"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let d_opts = V2DaemonOptions {
+        info_publish_interval: Duration::from_secs(60),
+        sync_interval: Duration::from_secs(60),
+        maintenance_interval: Duration::from_secs(60),
+        outbox_cfg: OutboxWorkerConfig {
+            rpc_timeout: Duration::from_millis(150),
+            ..OutboxWorkerConfig::default()
+        },
+        clock: clock.clone(),
+        ..V2DaemonOptions::default()
+    };
+    let beta_pdir = V2ProfileDir::new(&beta_dir);
+    let beta_d = start_v2_daemon_with_in_memory(&beta_dir, beta_net, d_opts.clone())
+        .await
+        .unwrap();
+
+    // 1. While alpha is offline at +3,601s, beta MUST NOT roll back to revoked/expired S1 or delete S2.
+    assert!(beta_d.trigger_auto_renewal_once().await.is_err());
+    assert!(beta_pdir.pending_renewal_path().exists());
+    assert_eq!(
+        beta_d.runtime().identity.read().unwrap().leaf_cert_der,
+        b_s2_der
+    );
+
+    // 2. When alpha comes back online, CommitPending resends S2-signed commit and finalizes S2
+    //    even though S1 is both expired and revoked.
+    let alpha_net = Arc::new(
+        bus.register_node(
+            node("alpha"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    alpha_net.set_active_issuer(true).unwrap();
+    let alpha_d = start_v2_daemon_with_in_memory(&alpha_dir, alpha_net, d_opts)
+        .await
+        .unwrap();
+    assert!(beta_d.trigger_auto_renewal_once().await.unwrap());
+    assert!(!beta_pdir.pending_renewal_path().exists());
+    assert_eq!(
+        beta_d.runtime().identity.read().unwrap().leaf_cert_der,
+        b_s2_der
+    );
+    assert_eq!(
+        beta_d.runtime().store.lock().unwrap().applied_cert_epoch(),
+        2
+    );
+
+    beta_d.shutdown().await;
+    alpha_d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn self_renewal_installed_s2_past_one_hour_rolls_back_to_s1_and_committed_s2_finalizes() {
+    let real_now = now_unix();
+    let clock_val = Arc::new(AtomicU64::new(real_now));
+    let clock: Arc<dyn Fn() -> u64 + Send + Sync> = {
+        let c = clock_val.clone();
+        Arc::new(move || c.load(Ordering::Relaxed))
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let mut init_opts = V2InitOptions::with_node(node("alpha"));
+    init_opts.mcp_http_enabled = false;
+    init_opts.mcp_http_port = 0;
+    init_opts.multicast = false;
+    let summary = init_v2_cluster(&alpha_dir, init_opts, real_now).unwrap();
+    let cluster_id = parse_cluster_id_hex(&summary.cluster_id_hex);
+
+    let (ca_der, ca_seed, s1_der, s1_ed, s1_x, s1_ser, s1_na) = {
+        let (_, id, _) = load_v2_identity_and_store(&alpha_dir, real_now).unwrap();
+        let leaf = un_agent_link_protocol::cert::verify_leaf_cert(
+            &id.ca_cert_der,
+            &id.leaf_cert_der,
+            &node("alpha"),
+            real_now,
+        )
+        .unwrap();
+        (
+            id.ca_cert_der,
+            *id.ca_key.as_ref().unwrap().seed_bytes(),
+            id.leaf_cert_der,
+            Ed25519Keypair::from_seed(*id.ed25519_key.seed_bytes()),
+            X25519Secret::from_bytes(*id.active_x25519.to_bytes()),
+            leaf.serial,
+            leaf.not_after,
+        )
+    };
+    let ca_key = Ed25519Keypair::from_seed(ca_seed);
+    let s2_ed = Ed25519Keypair::generate().unwrap();
+    let s2_x = X25519Secret::generate().unwrap();
+    let rid = [0x77u8; 16];
+    let pdir = V2ProfileDir::new(&alpha_dir);
+
+    // Case 1: installed but uncommitted S2 past 1h must roll back explicitly to S1 (preserving S2 X25519 grace).
+    let (s2_der, s2_sha, ev2_cbor, resp2_cbor) = {
+        let (_, _, mut s) = load_v2_identity_and_store(&alpha_dir, real_now).unwrap();
+        let ce2 =
+            un_agent_link_protocol::state::CertEpochV2::sign(&ca_key, cluster_id, 2, real_now)
+                .unwrap();
+        s.insert_cert_epoch(ce2.clone()).unwrap();
+        let init_pk = pubkey_sha256(&s1_ed.public_bytes());
+        let s2_ser = generate_unique_serial(s.revocations(), s.issuances()).unwrap();
+        let ext = LeafExtV2 {
+            cert_seq: 1,
+            enc_x25519_pub: s2_x.public_bytes(),
+            initial_pubkey_sha256: init_pk,
+        };
+        let s2_der = issue_leaf_cert(LeafIssueParams {
+            ca_cert_der: &ca_der,
+            ca_key: &ca_key,
+            node_name: &node("alpha"),
+            leaf_ed25519_pub: &s2_ed.public_bytes(),
+            ext: &ext,
+            serial: s2_ser,
+            not_before_unix: real_now - 60,
+            not_after_unix: real_now + 90 * 86_400,
+        })
+        .unwrap();
+        let s2_sha = un_agent_link_protocol::crypto::sha256(&s2_der);
+        let ev2 = IssuanceEventV2::sign(
+            &ca_key,
+            cluster_id,
+            node("alpha"),
+            init_pk,
+            pubkey_sha256(&s2_ed.public_bytes()),
+            s2_ser,
+            1,
+            IssuanceKind::Renew,
+            real_now + 90 * 86_400,
+            node("alpha"),
+            1,
+            real_now,
+        )
+        .unwrap();
+        let ie = s.issuer_epochs().current_active().unwrap().unwrap().clone();
+        let resp2 = un_agent_link_protocol::payloads::RenewResponseV2::sign(
+            &ca_key,
+            cluster_id,
+            node("alpha"),
+            rid,
+            s2_ed.public_bytes(),
+            s2_der.clone(),
+            ce2,
+            ie,
+        )
+        .unwrap();
+        let ev2_cbor = ev2.encode().unwrap();
+        let resp2_cbor = resp2.encode().unwrap();
+        s.save_node_renewal_state(
+            rid,
+            2,
+            un_agent_link::v2::NodeRenewalStage::CredentialsInstalled,
+            Some(s2_sha),
+            real_now,
+        )
+        .unwrap();
+        let active_dto = json!({
+            "version": 1,
+            "leaf_cert_der_hex": un_agent_link_protocol::identity::to_lower_hex(&s2_der),
+            "ed25519_pkcs8_hex": un_agent_link_protocol::identity::to_lower_hex(&s2_ed.to_pkcs8_der()),
+            "active_x25519_hex": un_agent_link_protocol::identity::to_lower_hex(&*s2_x.to_bytes()),
+            "previous_x25519_hex": un_agent_link_protocol::identity::to_lower_hex(&*s1_x.to_bytes()),
+            "previous_x25519_until": real_now + 86_400,
+        });
+        fs::write(
+            pdir.active_identity_path(),
+            serde_json::to_vec(&active_dto).unwrap(),
+        )
+        .unwrap();
+        let pend_dto = json!({
+            "version": 2,
+            "renewal_id_hex": un_agent_link_protocol::identity::to_lower_hex(&rid),
+            "requested_epoch": 2,
+            "stage": "credentials_installed",
+            "is_self_renewal": true,
+            "issued_at": real_now,
+            "new_ed25519_pkcs8_hex": un_agent_link_protocol::identity::to_lower_hex(&s2_ed.to_pkcs8_der()),
+            "new_x25519_secret_hex": un_agent_link_protocol::identity::to_lower_hex(&*s2_x.to_bytes()),
+            "new_cert_der_hex": un_agent_link_protocol::identity::to_lower_hex(&s2_der),
+            "new_cert_sha256_hex": un_agent_link_protocol::identity::to_lower_hex(&s2_sha),
+            "resp_cert_epoch": 2,
+            "admin_node": "alpha",
+            "prev_cert_der_hex": un_agent_link_protocol::identity::to_lower_hex(&s1_der),
+            "prev_ed25519_pkcs8_hex": un_agent_link_protocol::identity::to_lower_hex(&s1_ed.to_pkcs8_der()),
+            "prev_x25519_secret_hex": un_agent_link_protocol::identity::to_lower_hex(&*s1_x.to_bytes()),
+            "self_issuance_event_cbor_hex": un_agent_link_protocol::identity::to_lower_hex(&ev2_cbor),
+            "self_resp_cbor_hex": un_agent_link_protocol::identity::to_lower_hex(&resp2_cbor),
+            "old_cert_serial_hex": un_agent_link_protocol::identity::to_lower_hex(s1_ser.as_bytes()),
+            "old_cert_not_after": s1_na,
+        });
+        fs::write(
+            pdir.pending_renewal_path(),
+            serde_json::to_vec(&pend_dto).unwrap(),
+        )
+        .unwrap();
+        (s2_der, s2_sha, ev2_cbor, resp2_cbor)
+    };
+
+    clock_val.store(real_now + 3_601, Ordering::Relaxed);
+    let bus = InMemoryBus::new(cluster_id);
+    let alpha_net = Arc::new(
+        bus.register_node(
+            node("alpha"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let d = start_v2_daemon_with_in_memory(
+        &alpha_dir,
+        alpha_net,
+        V2DaemonOptions {
+            info_publish_interval: Duration::from_secs(60),
+            sync_interval: Duration::from_secs(60),
+            maintenance_interval: Duration::from_secs(60),
+            clock: clock.clone(),
+            ..V2DaemonOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!d.trigger_auto_renewal_once().await.unwrap());
+    assert!(!pdir.pending_renewal_path().exists());
+    assert_eq!(d.runtime().identity.read().unwrap().leaf_cert_der, s1_der);
+    assert!(
+        d.runtime()
+            .identity
+            .read()
+            .unwrap()
+            .previous_x25519
+            .is_some()
+    );
+
+    // Case 2: already-committed self-renewal past 1h must finalize S2 without rolling back.
+    {
+        let ev_val = un_agent_link_protocol::cbor::decode(&ev2_cbor, 4_096).unwrap();
+        let ev2 = IssuanceEventV2::from_cbor_value(ev_val).unwrap();
+        let rt = d.runtime();
+        let mut s = rt.store.lock().unwrap();
+        s.record_issuer_renewal(
+            &node("alpha"),
+            s1_ser,
+            s1_na,
+            rid,
+            ev2,
+            s2_sha,
+            s2_ed.public_bytes(),
+            s2_x.public_bytes(),
+            &resp2_cbor,
+            real_now,
+        )
+        .unwrap();
+        s.record_issuer_renewal_commit(&node("alpha"), rid, s2_sha, real_now)
+            .unwrap();
+        s.save_node_renewal_state(
+            rid,
+            2,
+            un_agent_link::v2::NodeRenewalStage::CredentialsInstalled,
+            Some(s2_sha),
+            real_now,
+        )
+        .unwrap();
+        let mut id = rt.identity.write().unwrap();
+        id.leaf_cert_der = s2_der.clone();
+        id.ed25519_key = Ed25519Keypair::from_seed(*s2_ed.seed_bytes());
+        id.active_x25519 = X25519Secret::from_bytes(*s2_x.to_bytes());
+    }
+    let pend_dto2 = json!({
+        "version": 2,
+        "renewal_id_hex": un_agent_link_protocol::identity::to_lower_hex(&rid),
+        "requested_epoch": 2,
+        "stage": "credentials_installed",
+        "is_self_renewal": true,
+        "issued_at": real_now,
+        "new_ed25519_pkcs8_hex": un_agent_link_protocol::identity::to_lower_hex(&s2_ed.to_pkcs8_der()),
+        "new_x25519_secret_hex": un_agent_link_protocol::identity::to_lower_hex(&*s2_x.to_bytes()),
+        "new_cert_der_hex": un_agent_link_protocol::identity::to_lower_hex(&s2_der),
+        "new_cert_sha256_hex": un_agent_link_protocol::identity::to_lower_hex(&s2_sha),
+        "resp_cert_epoch": 2,
+        "admin_node": "alpha",
+        "prev_cert_der_hex": un_agent_link_protocol::identity::to_lower_hex(&s1_der),
+        "prev_ed25519_pkcs8_hex": un_agent_link_protocol::identity::to_lower_hex(&s1_ed.to_pkcs8_der()),
+        "prev_x25519_secret_hex": un_agent_link_protocol::identity::to_lower_hex(&*s1_x.to_bytes()),
+        "self_issuance_event_cbor_hex": un_agent_link_protocol::identity::to_lower_hex(&ev2_cbor),
+        "self_resp_cbor_hex": un_agent_link_protocol::identity::to_lower_hex(&resp2_cbor),
+        "old_cert_serial_hex": un_agent_link_protocol::identity::to_lower_hex(s1_ser.as_bytes()),
+        "old_cert_not_after": s1_na,
+    });
+    fs::write(
+        pdir.pending_renewal_path(),
+        serde_json::to_vec(&pend_dto2).unwrap(),
+    )
+    .unwrap();
+    assert!(d.trigger_auto_renewal_once().await.unwrap());
+    assert!(!pdir.pending_renewal_path().exists());
+    assert_eq!(d.runtime().identity.read().unwrap().leaf_cert_der, s2_der);
+    assert_eq!(d.runtime().store.lock().unwrap().applied_cert_epoch(), 2);
+
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn readiness_separates_unreachable_from_verified_sync_and_enforces_at_issuance() {
+    use un_agent_link::v2::{InviteJoinerParams, call_admin_ipc_invite, run_invite_joiner_tcp};
+    use un_agent_link_protocol::onboarding::InviteMode;
+
+    let real_now = now_unix();
+    let clock_val = Arc::new(AtomicU64::new(real_now));
+    let clock: Arc<dyn Fn() -> u64 + Send + Sync> = {
+        let c = clock_val.clone();
+        Arc::new(move || c.load(Ordering::Relaxed))
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let beta_dir = dir.path().join("beta");
+    let gamma_dir = dir.path().join("gamma");
+
+    let mut init_opts = V2InitOptions::with_node(node("alpha"));
+    init_opts.mcp_http_enabled = false;
+    init_opts.mcp_http_port = 0;
+    init_opts.multicast = false;
+    let summary = init_v2_cluster(&alpha_dir, init_opts, real_now).unwrap();
+    let cluster_id = parse_cluster_id_hex(&summary.cluster_id_hex);
+
+    enroll_peer_under_admin_ca(
+        &alpha_dir,
+        &beta_dir,
+        "beta",
+        DaemonTrustState::BootstrapSyncRequired,
+        free_port(),
+        vec![],
+        vec![],
+        real_now,
+    );
+    enroll_peer_under_admin_ca(
+        &alpha_dir,
+        &gamma_dir,
+        "gamma",
+        DaemonTrustState::Healthy,
+        free_port(),
+        vec![],
+        vec![],
+        real_now,
+    );
+
+    // Bump cert_epoch so beta would renew if alpha issued.
+    let ce2 = {
+        let (_, id, mut s) = load_v2_identity_and_store(&alpha_dir, real_now).unwrap();
+        let ca = id.ca_key.unwrap();
+        let ce =
+            un_agent_link_protocol::state::CertEpochV2::sign(&ca, cluster_id, 2, real_now).unwrap();
+        s.insert_cert_epoch(ce.clone()).unwrap();
+        ce
+    };
+    {
+        let (_, _, mut s) = load_v2_identity_and_store(&beta_dir, real_now).unwrap();
+        s.insert_cert_epoch(ce2).unwrap();
+    }
+
+    let bus = InMemoryBus::new(cluster_id);
+    let alpha_net = Arc::new(
+        bus.register_node(
+            node("alpha"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    // Force queryable active on alpha_net to prove runtime handle_ca_renew enforces readiness itself.
+    alpha_net.set_active_issuer(true).unwrap();
+
+    let d_opts = V2DaemonOptions {
+        info_publish_interval: Duration::from_secs(60),
+        sync_interval: Duration::from_secs(60),
+        maintenance_interval: Duration::from_secs(60),
+        issuer_isolation_timeout_secs: 100,
+        outbox_cfg: OutboxWorkerConfig {
+            rpc_timeout: Duration::from_millis(150),
+            ..OutboxWorkerConfig::default()
+        },
+        clock: clock.clone(),
+    };
+    let alpha_d = start_v2_daemon_with_in_memory(&alpha_dir, alpha_net, d_opts.clone())
+        .await
+        .unwrap();
+    let ipc_path = V2ProfileDir::new(&alpha_dir).ipc_path();
+
+    // 1. Before sync: readiness is false -> IPC invite rejected.
+    let inv_pre = call_admin_ipc_invite(&ipc_path, "127.0.0.1:0".to_owned(), 1, 1, |_| {});
+    assert_eq!(inv_pre.unwrap_err().0, "not_ready");
+
+    // 2. Both beta and gamma offline -> probe pass marks both unreachable, readiness becomes true.
+    alpha_d.sync_peers_once().await;
+    assert!(alpha_d.trigger_auto_renewal_once().await.unwrap());
+
+    // 3. Start beta in BootstrapSyncRequired (reachable, serves no epochs!).
+    //    Next sync clears all_peers_unreachable immediately; readiness MUST drop to false!
+    let beta_net = Arc::new(
+        bus.register_node(
+            node("beta"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let beta_d = start_v2_daemon_with_in_memory(&beta_dir, beta_net, d_opts.clone())
+        .await
+        .unwrap();
+    alpha_d.sync_peers_once().await;
+    let inv_unsynced = call_admin_ipc_invite(&ipc_path, "127.0.0.1:0".to_owned(), 1, 1, |_| {});
+    assert_eq!(inv_unsynced.unwrap_err().0, "not_ready");
+
+    // 4. Issuance-time check on CaRenew: promote beta to Healthy with matching state so it attempts
+    //    CaRenew directly against alpha (whose alpha_net queryable is forced active).
+    {
+        let rt_b = beta_d.runtime();
+        let mut s = rt_b.store.lock().unwrap();
+        let rh = s.revocations().set_hash();
+        let ih = s.issuances().set_hash();
+        s.mark_verified_sync_completed().unwrap();
+        s.complete_bootstrap_sync(rh, ih).unwrap();
+    }
+    let _ = beta_d.trigger_auto_renewal_once().await;
+    let beta_still_has_old_epoch = beta_d.runtime().store.lock().unwrap().applied_cert_epoch() < 2;
+    assert!(
+        beta_still_has_old_epoch,
+        "CaRenew must be rejected at issuance time when alpha readiness is false"
+    );
+
+    // 5. Issuance-time check on already-listening InviteRun: bring gamma online so alpha syncs
+    //    and opens an invite, then advance clock past isolation timeout and verify joiner is rejected.
+    let gamma_net = Arc::new(
+        bus.register_node(
+            node("gamma"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let gamma_d = start_v2_daemon_with_in_memory(&gamma_dir, gamma_net, d_opts)
+        .await
+        .unwrap();
+    alpha_d.sync_peers_once().await;
+
+    let (ev_tx, ev_rx) = std::sync::mpsc::channel::<Value>();
+    let ipc_c = ipc_path.clone();
+    let inv_thread = std::thread::spawn(move || {
+        call_admin_ipc_invite(&ipc_c, "127.0.0.1:0".to_owned(), 1, 1, |ev| {
+            let _ = ev_tx.send(ev.clone());
+        })
+    });
+    let listening = ev_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let listen_addr = listening["listen"].as_str().unwrap().to_owned();
+    let invite_code = listening["invite_code"].as_str().unwrap().to_owned();
+    let invite_id_hex = listening["invite_id_hex"].as_str().unwrap().to_owned();
+    let mut inv_id = [0u8; 16];
+    for i in 0..16 {
+        inv_id[i] = u8::from_str_radix(&invite_id_hex[i * 2..i * 2 + 2], 16).unwrap();
+    }
+
+    // Expire alpha's isolation window while the invite TCP listener is already open.
+    clock_val.store(real_now + 200, Ordering::Relaxed);
+    let mut sock = tokio::net::TcpStream::connect(&listen_addr).await.unwrap();
+    let j_ed = Ed25519Keypair::generate().unwrap();
+    let j_x = X25519Secret::generate().unwrap();
+    let join_res = run_invite_joiner_tcp(
+        &mut sock,
+        InviteJoinerParams {
+            invite_id: Some(inv_id),
+            mode: InviteMode::SingleUse {
+                ca_pubkey_hash: None,
+            },
+            code: &invite_code,
+            joiner_node: node("delta"),
+            joiner_ed_key: &j_ed,
+            joiner_enc_x25519_pub: j_x.public_bytes(),
+            now_unix: real_now + 200,
+        },
+    )
+    .await;
+    assert!(
+        join_res.is_err(),
+        "already-listening InviteRun must reject issuance once readiness expires"
+    );
+    drop(ev_rx);
+
+    gamma_d.shutdown().await;
+    beta_d.shutdown().await;
+    alpha_d.shutdown().await;
+    let _ = inv_thread.join();
 }

@@ -262,6 +262,7 @@ pub struct InviteIssuerParams<'a> {
     pub ca_key: &'a Ed25519Keypair,
     pub cluster_description: &'a str,
     pub now_unix: u64,
+    pub readiness_check: Option<crate::v2::runtime::IssuerReadinessCheck>,
 }
 
 /// Run the issuer side of RFC 9382 SPAKE2 invite onboarding over an async TCP stream (§7.1).
@@ -424,7 +425,11 @@ where
                 )),
             },
             Ok(None) => {
-                if !s.can_issue() {
+                if !s.can_issue()
+                    || p.readiness_check
+                        .as_ref()
+                        .is_some_and(|check| !check(&s, p.now_unix))
+                {
                     Err((
                         OnboardingErrorCode::NotActiveIssuer,
                         "issuer unavailable".to_owned(),

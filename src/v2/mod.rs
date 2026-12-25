@@ -77,8 +77,9 @@ pub use reload::{load_reload_backoff, save_reload_backoff, should_auto_renew};
 #[cfg(feature = "zenoh")]
 pub use runtime::spawn_zenoh_workers;
 pub use runtime::{
-    DaemonIdentity, InboundAction, MaintenanceReport, PeerDirectory, PeerSnapshotRecord,
-    SseNotifier, StateSyncStepOutcome, V2DaemonRuntime, WorkerHandles, spawn_in_memory_workers,
+    DaemonIdentity, InboundAction, IssuerReadinessCheck, MaintenanceReport, PeerDirectory,
+    PeerSnapshotRecord, SseNotifier, StateSyncStepOutcome, V2DaemonRuntime, WorkerHandles,
+    spawn_in_memory_workers,
 };
 pub use saved_sessions::{
     DEFAULT_SAVED_SESSION_TTL_SECS, MAX_SAVED_SESSIONS, MAX_SLOT_HINT_LEN, MAX_THREAD_ID_LEN,

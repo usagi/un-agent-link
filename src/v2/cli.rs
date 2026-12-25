@@ -582,6 +582,9 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                                                     ca_key: &key,
                                                     cluster_description: &desc_c,
                                                     now_unix: system_now_unix(),
+                                                    readiness_check: Some(Arc::new(|s, _| {
+                                                        s.can_issue()
+                                                    })),
                                                 },
                                             )
                                             .await
