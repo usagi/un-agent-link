@@ -361,6 +361,9 @@ impl V2ProfileDir {
     pub fn x25519_path(&self) -> PathBuf {
         self.root.join("v2-x25519.json")
     }
+    pub fn known_peers_path(&self) -> PathBuf {
+        self.root.join("v2-known-peers.json")
+    }
     pub fn db_path(&self) -> PathBuf {
         self.root.join("ual-v2.sqlite3")
     }
@@ -424,6 +427,8 @@ pub struct V2NodeConfig {
     pub allowed_export_dir: Option<PathBuf>,
     #[serde(default)]
     pub is_admin: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bootstrap_peers: Vec<String>,
 }
 
 const fn default_true() -> bool {
@@ -503,6 +508,67 @@ struct PersistedX25519 {
     previous_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_until: Option<u64>,
+}
+
+const MAX_KNOWN_PEERS: usize = 256;
+
+/// Load persisted verified cluster peer names from `v2-known-peers.json` (used by
+/// `RecoverySyncOnly` and startup ACL construction without relying on `Purpose::Info`).
+pub fn load_known_peers(path: &Path) -> Vec<NodeName> {
+    let Ok(raw) = fs::read(path) else {
+        return Vec::new();
+    };
+    let Ok(list) = serde_json::from_slice::<Vec<String>>(&raw) else {
+        return Vec::new();
+    };
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for s in list {
+        if let Ok(n) = NodeName::parse(&s)
+            && seen.insert(n.clone())
+        {
+            out.push(n);
+            if out.len() >= MAX_KNOWN_PEERS {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Atomically persist deduplicated known peer names with `0o600` permissions.
+pub fn save_known_peers(path: &Path, peers: &[NodeName]) -> Result<(), V2DaemonError> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for p in peers {
+        if seen.insert(p.as_str().to_owned()) {
+            out.push(p.as_str().to_owned());
+            if out.len() >= MAX_KNOWN_PEERS {
+                break;
+            }
+        }
+    }
+    let bytes = serde_json::to_vec_pretty(&out)
+        .map_err(|e| V2DaemonError::InvalidConfig(format!("serialize known peers: {e}")))?;
+    write_private_atomic(path, &bytes)
+}
+
+fn merge_known_peers(path: &Path, local_node: &NodeName, discovered: &[NodeName]) {
+    if discovered.is_empty() {
+        return;
+    }
+    let existing = load_known_peers(path);
+    let mut set: BTreeSet<NodeName> = existing.into_iter().collect();
+    let before = set.len();
+    for n in discovered {
+        if n != local_node {
+            set.insert(n.clone());
+        }
+    }
+    if set.len() > before {
+        let merged: Vec<NodeName> = set.into_iter().collect();
+        let _ = save_known_peers(path, &merged);
+    }
 }
 
 /// Persist active and optional grace-window previous X25519 decryption keys with `0o600`.
@@ -720,6 +786,7 @@ pub fn init_v2_cluster(
         mcp_http_sse_enabled: opts.mcp_http_sse_enabled,
         allowed_export_dir: opts.allowed_export_dir,
         is_admin: true,
+        bootstrap_peers: Vec::new(),
     };
     cfg.save(&pdir.config_path())?;
 
@@ -778,6 +845,11 @@ pub fn save_enrolled_v2_node(
     let _ = TokenStore::open(pdir.tokens_path())?;
     let _ = SavedSessionsStore::open(pdir.saved_sessions_path())?;
 
+    save_known_peers(
+        &pdir.known_peers_path(),
+        std::slice::from_ref(&enrolled.admin_node),
+    )?;
+
     let cfg = V2NodeConfig {
         version: V2_CONFIG_VERSION,
         profile: opts.profile,
@@ -796,6 +868,7 @@ pub fn save_enrolled_v2_node(
         mcp_http_sse_enabled: opts.mcp_http_sse_enabled,
         allowed_export_dir: opts.allowed_export_dir,
         is_admin: false,
+        bootstrap_peers: vec![enrolled.admin_node.as_str().to_owned()],
     };
     cfg.save(&pdir.config_path())?;
 
@@ -855,13 +928,20 @@ pub fn load_v2_identity_and_store(
         None
     };
 
+    // If an initialized profile config exists while both SQLite DB and external trust floor
+    // are missing, fail closed into `RecoverySyncOnly` rather than reopening empty `Healthy`.
+    let initial_trust = if !pdir.db_path().exists() && !pdir.floor_path().exists() {
+        DaemonTrustState::RecoverySyncOnly
+    } else {
+        DaemonTrustState::Healthy
+    };
     let store = V2Store::open(
         pdir.db_path(),
         pdir.floor_path(),
         cluster_id,
         local_node.clone(),
         ca_pub,
-        DaemonTrustState::Healthy,
+        initial_trust,
     )?;
 
     let identity = DaemonIdentity {
@@ -961,66 +1041,36 @@ pub fn export_v2_ca_backup(
     }))
 }
 
-/// Restore an encrypted `CaBackupV2` container into a brand-new v2 profile directory
-/// entering `RestoredHold` standby (`can_issue == false` until explicit promotion).
+/// Restore an encrypted `CaBackupV2` container onto an EXISTING enrolled member node profile
+/// in the same cluster. Never issues a new leaf certificate during restore and always places
+/// the node in `RestoredHold` standby (`can_issue == false`) until full `StateSync` completes
+/// and an operator explicitly runs `v2 ca promote`.
 pub fn import_v2_ca_backup(
     dir: &Path,
     in_file: &Path,
     passphrase: &str,
-    opts: V2InitOptions,
     now_unix: u64,
 ) -> Result<Value, V2DaemonError> {
     let pdir = V2ProfileDir::new(dir);
     pdir.ensure_isolated_from_v1()?;
-    if pdir.is_v2_dir() {
-        return Err(V2DaemonError::AlreadyInitialized(
-            "v2 profile already initialized",
+    if !pdir.is_v2_dir() || !pdir.node_cert_path().exists() || !pdir.node_key_path().exists() {
+        return Err(V2DaemonError::InvalidConfig(
+            "CA backup restore requires an existing enrolled member profile in the same cluster; join the node before importing CA backup".to_owned(),
         ));
     }
     let raw = fs::read(in_file)?;
     let restored = CaBackupV2::open(&raw, passphrase)?.verify(now_unix)?;
+    let (mut cfg, existing_id, mut store) = load_v2_identity_and_store(dir, now_unix)?;
+    if restored.plain.cluster_id != existing_id.cluster_id
+        || restored.ca_pubkey != existing_id.ca_pub
+    {
+        return Err(V2DaemonError::InvalidConfig(
+            "CA backup cluster_id or CA public key does not match this enrolled node profile"
+                .to_owned(),
+        ));
+    }
     let ca_key = Ed25519Keypair::from_pkcs8_der(&restored.plain.ca_key_pkcs8)?;
-    let cluster_id = restored.plain.cluster_id;
 
-    fs::create_dir_all(pdir.root())?;
-    fs::create_dir_all(pdir.artifacts_dir())?;
-
-    let node_ed = Ed25519Keypair::generate()?;
-    let node_x = X25519Secret::generate()?;
-    let init_pk = pubkey_sha256(&node_ed.public_bytes());
-    let ext = LeafExtV2 {
-        cert_seq: 0,
-        enc_x25519_pub: node_x.public_bytes(),
-        initial_pubkey_sha256: init_pk,
-    };
-    let mut restored_revs = un_agent_link_protocol::state::RevocationSet::new();
-    for rev in &restored.plain.revocation_entries {
-        let _ = restored_revs.insert_verified(rev.clone(), &restored.ca_pubkey, cluster_id);
-    }
-    let mut restored_iss = un_agent_link_protocol::state::IssuanceSet::new();
-    for ev in &restored.plain.issuance_events {
-        let _ = restored_iss.insert_verified(ev.clone(), &restored.ca_pubkey, cluster_id);
-    }
-    let leaf_serial = generate_unique_serial(&restored_revs, &restored_iss)?;
-    let leaf_der = issue_leaf_cert(LeafIssueParams {
-        ca_cert_der: &restored.ca_cert_der,
-        ca_key: &ca_key,
-        node_name: &opts.node_name,
-        leaf_ed25519_pub: &node_ed.public_bytes(),
-        ext: &ext,
-        serial: leaf_serial,
-        not_before_unix: now_unix.saturating_sub(60),
-        not_after_unix: now_unix.saturating_add(DEFAULT_LEAF_TTL_SECS),
-    })?;
-
-    let mut store = V2Store::open(
-        pdir.db_path(),
-        pdir.floor_path(),
-        cluster_id,
-        opts.node_name.clone(),
-        restored.ca_pubkey,
-        restored.initial_trust_state(),
-    )?;
     for ev in &restored.plain.issuance_events {
         store.insert_issuance(ev.clone())?;
     }
@@ -1029,52 +1079,81 @@ pub fn import_v2_ca_backup(
     }
     store.insert_cert_epoch(restored.plain.cert_epoch.clone())?;
     store.insert_issuer_epoch(restored.plain.issuer_epoch.clone())?;
-    store.mark_initialized()?;
+    if store.trust_state() != DaemonTrustState::RecoverySyncOnly {
+        store.enter_restored_hold()?;
+    }
     let can_issue = store.can_issue();
+    let trust_state_str = match store.trust_state() {
+        DaemonTrustState::RecoverySyncOnly => "recovery_sync_only",
+        _ => "restored_hold",
+    };
+    let mut restored_peers = Vec::new();
+    for ev in &restored.plain.issuance_events {
+        if ev.node_name != existing_id.local_node {
+            restored_peers.push(ev.node_name.clone());
+        }
+    }
     drop(store);
 
     let ca_key_pem = Zeroizing::new(encode_pem("PRIVATE KEY", &ca_key.to_pkcs8_der()));
-    let node_key_pem = Zeroizing::new(encode_pem("PRIVATE KEY", &node_ed.to_pkcs8_der()));
-    write_private_atomic(&pdir.ca_cert_path(), &restored.plain.ca_pem)?;
     write_private_atomic(&pdir.ca_key_path(), ca_key_pem.as_bytes())?;
-    write_private_atomic(
-        &pdir.node_cert_path(),
-        encode_pem("CERTIFICATE", &leaf_der).as_bytes(),
-    )?;
-    write_private_atomic(&pdir.node_key_path(), node_key_pem.as_bytes())?;
-    save_x25519_keys(&pdir.x25519_path(), &node_x, None)?;
-    let _ = TokenStore::open(pdir.tokens_path())?;
-    let _ = SavedSessionsStore::open(pdir.saved_sessions_path())?;
+    merge_known_peers(
+        &pdir.known_peers_path(),
+        &existing_id.local_node,
+        &restored_peers,
+    );
 
-    let cfg = V2NodeConfig {
-        version: V2_CONFIG_VERSION,
-        profile: opts.profile,
-        cluster_id_hex: cluster_id.to_hex(),
-        node_name: opts.node_name.as_str().to_owned(),
-        description: opts.description,
-        tags: opts.tags,
-        fixed_mailboxes: opts.fixed_mailboxes,
-        listen: opts.listen,
-        connect: opts.connect,
-        multicast: opts.multicast,
-        multicast_address: opts.multicast_address,
-        mcp_http_enabled: opts.mcp_http_enabled,
-        mcp_http_bind: opts.mcp_http_bind,
-        mcp_http_port: opts.mcp_http_port,
-        mcp_http_sse_enabled: opts.mcp_http_sse_enabled,
-        allowed_export_dir: opts.allowed_export_dir,
-        is_admin: true,
-    };
+    cfg.is_admin = true;
     cfg.save(&pdir.config_path())?;
 
     Ok(json!({
         "dir": pdir.root().display().to_string(),
-        "cluster_id_hex": cluster_id.to_hex(),
-        "node_name": opts.node_name.as_str(),
-        "trust_state": "restored_hold",
+        "cluster_id_hex": existing_id.cluster_id.to_hex(),
+        "node_name": existing_id.local_node.as_str(),
+        "trust_state": trust_state_str,
         "can_issue": can_issue,
         "issuances": restored.plain.issuance_events.len(),
         "revocations": restored.plain.revocation_entries.len(),
+    }))
+}
+
+/// Explicitly promote this CA-capable admin node to active issuer (`issuer_epoch = max + 1`).
+/// Requires `Healthy` trust state (completed full sync out of `RestoredHold`/`RecoverySyncOnly`).
+pub fn promote_v2_issuer(dir: &Path, now_unix: u64) -> Result<Value, V2DaemonError> {
+    let (_cfg, id, mut store) = load_v2_identity_and_store(dir, now_unix)?;
+    let Some(ca_key) = id.ca_key else {
+        return Err(V2DaemonError::InvalidConfig(
+            "CA private key is required to promote active issuer".to_owned(),
+        ));
+    };
+    if store.trust_state() != DaemonTrustState::Healthy {
+        return Err(V2DaemonError::InvalidConfig(
+            "cannot promote issuer before completing full state_sync to healthy state".to_owned(),
+        ));
+    }
+    let next_epoch = store.issuer_epochs().next_promote_epoch()?;
+    let epoch = IssuerEpochV2::sign(
+        &ca_key,
+        id.cluster_id,
+        next_epoch,
+        id.local_node.clone(),
+        now_unix,
+    )?;
+    store.promote_active_issuer(epoch)?;
+    Ok(json!({
+        "active_issuer_node": id.local_node.as_str(),
+        "issuer_epoch": next_epoch,
+        "can_issue": store.can_issue(),
+    }))
+}
+
+/// Explicit operator single-peer recovery override to exit `RecoverySyncOnly` with warning.
+pub fn override_v2_recovery_single_peer(dir: &Path, now_unix: u64) -> Result<Value, V2DaemonError> {
+    let (_cfg, _id, mut store) = load_v2_identity_and_store(dir, now_unix)?;
+    let completion = store.complete_recovery_sync(true, now_unix)?;
+    Ok(json!({
+        "completion": format!("{completion:?}"),
+        "trust_state": format!("{:?}", store.trust_state()).to_lowercase(),
     }))
 }
 
@@ -1191,6 +1270,8 @@ pub struct V2DaemonHandle {
     rpc_timeout: Duration,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     x25519_path: PathBuf,
+    known_peers_path: PathBuf,
+    bootstrap_peers: Vec<NodeName>,
 }
 
 impl V2DaemonHandle {
@@ -1249,20 +1330,35 @@ impl V2DaemonHandle {
             self.transport.as_ref(),
             self.rpc_timeout,
             now,
+            &self.known_peers_path,
         )
         .await;
     }
 
-    /// Run one anti-entropy `StateSync` pass against every peer in `PeerDirectory`
-    /// and advance `BootstrapSyncRequired` / `RecoverySyncOnly` when converged.
+    /// Run one anti-entropy `StateSync` pass against known/bootstrap/discovered peers
+    /// and advance `BootstrapSyncRequired` / `RecoverySyncOnly` / `RestoredHold` when converged.
     pub async fn sync_peers_once(&self) {
-        sync_with_known_peers_once(
+        let synced = sync_with_known_peers_once(
             &self.runtime,
             self.transport.as_ref(),
             self.rpc_timeout,
             &self.clock,
+            &self.known_peers_path,
+            &self.bootstrap_peers,
         )
         .await;
+        #[cfg(feature = "zenoh")]
+        if synced && let Some(ref ctrl) = self.zenoh_controller {
+            let can_issue = self
+                .runtime
+                .store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .can_issue();
+            let _ = ctrl.set_active_issuer(can_issue).await;
+        }
+        #[cfg(not(feature = "zenoh"))]
+        let _ = synced;
     }
 
     /// Run one periodic maintenance pass and persist any expired `previous_x25519` state.
@@ -1327,7 +1423,11 @@ async fn publish_and_discover_once(
     transport: &dyn V2OutboundTransport,
     rpc_timeout: Duration,
     now: u64,
+    known_peers_path: &Path,
 ) {
+    if !runtime.allows_outbound(Purpose::Info) {
+        return;
+    }
     if let Ok(put_bytes) = runtime.build_info_snapshot_put(now) {
         let _ = transport.put_info(put_bytes).await;
     }
@@ -1337,9 +1437,32 @@ async fn publish_and_discover_once(
             .get_wildcard_info(query_env.encoded, rpc_timeout)
             .await
         {
+            let mut discovered = Vec::new();
             for reply in replies {
-                let _ = runtime.apply_info_query_reply(&reply.payload, None, nonce, now);
+                let node_opt = reply.key.destination_node().cloned();
+                if runtime.apply_info_query_reply(&reply.payload, node_opt.as_ref(), nonce, now)
+                    && let Some(n) = node_opt
+                {
+                    discovered.push(n);
+                }
             }
+            let local = runtime
+                .identity
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .local_node
+                .clone();
+            for p in runtime
+                .peers
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .peer_names()
+            {
+                if p != local && !discovered.contains(&p) {
+                    discovered.push(p);
+                }
+            }
+            merge_known_peers(known_peers_path, &local, &discovered);
         }
     }
 }
@@ -1349,38 +1472,67 @@ async fn sync_with_known_peers_once(
     transport: &dyn V2OutboundTransport,
     rpc_timeout: Duration,
     clock: &Arc<dyn Fn() -> u64 + Send + Sync>,
-) {
-    let cluster_id = runtime
-        .identity
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .cluster_id;
-    let peers: Vec<NodeName> = {
-        let dir = runtime.peers.read().unwrap_or_else(|e| e.into_inner());
-        let mut names = Vec::new();
-        // Collect peers from directory via store issuances + peer lookup.
+    known_peers_path: &Path,
+    bootstrap_peers: &[NodeName],
+) -> bool {
+    let (cluster_id, local_node) = {
+        let id = runtime.identity.read().unwrap_or_else(|e| e.into_inner());
+        (id.cluster_id, id.local_node.clone())
+    };
+    let mut candidate_set: BTreeSet<NodeName> = BTreeSet::new();
+    let revoked_nodes: BTreeSet<NodeName> = {
         let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-        let local = s.local_node().clone();
-        let mut seen = BTreeSet::new();
+        let mut rev_set = BTreeSet::new();
         let mut cur = None;
-        while let Ok((page, has_more)) = s.issuances().page_after(cur, 64) {
-            for ev in page {
-                cur = ev.entry_digest().ok();
-                if ev.node_name != local
-                    && dir.get(&ev.node_name).is_some()
-                    && seen.insert(ev.node_name.clone())
-                {
-                    names.push(ev.node_name);
+        while let Ok((page, has_more)) = s.revocations().page_after(cur, 64) {
+            for r in page {
+                cur = r.entry_digest().ok();
+                if r.scope == RevocationScope::Node {
+                    rev_set.insert(r.target_node);
                 }
             }
             if !has_more {
                 break;
             }
         }
-        names
+        let mut icur = None;
+        while let Ok((page, has_more)) = s.issuances().page_after(icur, 64) {
+            for ev in page {
+                icur = ev.entry_digest().ok();
+                if ev.node_name != local_node && !rev_set.contains(&ev.node_name) {
+                    candidate_set.insert(ev.node_name);
+                }
+            }
+            if !has_more {
+                break;
+            }
+        }
+        rev_set
     };
-    let peer_list = if peers.is_empty() {
-        // Fallback: query wildcard info to learn peers first.
+    for p in runtime
+        .peers
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .peer_names()
+    {
+        if p != local_node && !revoked_nodes.contains(&p) {
+            candidate_set.insert(p);
+        }
+    }
+    for p in bootstrap_peers {
+        if p != &local_node && !revoked_nodes.contains(p) {
+            candidate_set.insert(p.clone());
+        }
+    }
+    for p in load_known_peers(known_peers_path) {
+        if p != local_node && !revoked_nodes.contains(&p) {
+            candidate_set.insert(p);
+        }
+    }
+
+    let peer_list: Vec<NodeName> = if candidate_set.is_empty()
+        && runtime.allows_outbound(Purpose::Info)
+    {
         let now = clock();
         if let Ok(q) = runtime.build_info_query(None, now) {
             let nonce = q.envelope.nonce;
@@ -1395,14 +1547,33 @@ async fn sync_with_known_peers_once(
                     }
                 }
             }
-            discovered
+            for p in discovered {
+                if p != local_node && !revoked_nodes.contains(&p) {
+                    candidate_set.insert(p);
+                }
+            }
+            for p in runtime
+                .peers
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .peer_names()
+            {
+                if p != local_node && !revoked_nodes.contains(&p) {
+                    candidate_set.insert(p);
+                }
+            }
+            let merged: Vec<NodeName> = candidate_set.iter().cloned().collect();
+            merge_known_peers(known_peers_path, &local_node, &merged);
+            merged
         } else {
             Vec::new()
         }
     } else {
-        peers
+        candidate_set.into_iter().collect()
     };
 
+    let mut any_synced = false;
+    let mut synced_peers = Vec::new();
     for peer in peer_list {
         let mut rev_cursor = None;
         let mut iss_cursor = None;
@@ -1444,23 +1615,32 @@ async fn sync_with_known_peers_once(
             rev_cursor = step.next_rev_cursor;
             iss_cursor = step.next_iss_cursor;
             if !step.rev_has_more && !step.iss_has_more {
-                // Attempt trust-state advancement when converged.
-                let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-                match s.trust_state() {
-                    DaemonTrustState::BootstrapSyncRequired if step.hashes_match => {
-                        let rh = s.revocations().set_hash();
-                        let ih = s.issuances().set_hash();
-                        let _ = s.complete_bootstrap_sync(rh, ih);
+                if step.cycle_converged && !step.had_page_error {
+                    any_synced = true;
+                    synced_peers.push(peer.clone());
+                    let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+                    match s.trust_state() {
+                        DaemonTrustState::BootstrapSyncRequired if step.hashes_match => {
+                            let _ = s.complete_bootstrap_sync(
+                                step.peer_rev_set_hash,
+                                step.peer_iss_set_hash,
+                            );
+                        }
+                        DaemonTrustState::RecoverySyncOnly => {
+                            let _ = s.complete_recovery_sync(false, clock());
+                        }
+                        DaemonTrustState::RestoredHold => {
+                            let _ = s.complete_restored_sync_to_standby();
+                        }
+                        _ => {}
                     }
-                    DaemonTrustState::RecoverySyncOnly => {
-                        let _ = s.complete_recovery_sync(false, clock());
-                    }
-                    _ => {}
                 }
                 break;
             }
         }
     }
+    merge_known_peers(known_peers_path, &local_node, &synced_peers);
+    any_synced
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1516,6 +1696,13 @@ async fn start_v2_daemon_core(
         outbound_rx,
     );
 
+    let bootstrap_peers: Vec<NodeName> = cfg
+        .bootstrap_peers
+        .iter()
+        .filter_map(|s| NodeName::parse(s).ok())
+        .collect();
+    let known_peers_path = pdir.known_peers_path();
+
     let (coordinator_shutdown, mut shutdown_rx) = watch::channel(false);
     let info_notify = Arc::new(Notify::new());
     let coord_task = {
@@ -1526,6 +1713,8 @@ async fn start_v2_daemon_core(
         let n_info = info_notify.clone();
         let rpc_timeout = opts.outbox_cfg.rpc_timeout;
         let x_path = pdir.x25519_path();
+        let kp_path = known_peers_path.clone();
+        let bp = bootstrap_peers.clone();
         let info_iv = opts.info_publish_interval.max(Duration::from_millis(50));
         let sync_iv = opts.sync_interval.max(Duration::from_millis(50));
         let maint_iv = opts.maintenance_interval.max(Duration::from_millis(50));
@@ -1540,13 +1729,13 @@ async fn start_v2_daemon_core(
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
                     _ = n_info.notified() => {
-                        publish_and_discover_once(&r, t.as_ref(), rpc_timeout, clk()).await;
+                        publish_and_discover_once(&r, t.as_ref(), rpc_timeout, clk(), &kp_path).await;
                     }
                     _ = info_tick.tick() => {
-                        publish_and_discover_once(&r, t.as_ref(), rpc_timeout, clk()).await;
+                        publish_and_discover_once(&r, t.as_ref(), rpc_timeout, clk(), &kp_path).await;
                     }
                     _ = sync_tick.tick() => {
-                        sync_with_known_peers_once(&r, t.as_ref(), rpc_timeout, &clk).await;
+                        let _ = sync_with_known_peers_once(&r, t.as_ref(), rpc_timeout, &clk, &kp_path, &bp).await;
                     }
                     _ = maint_tick.tick() => {
                         let now_m = clk();
@@ -1582,6 +1771,8 @@ async fn start_v2_daemon_core(
         rpc_timeout: opts.outbox_cfg.rpc_timeout,
         clock: opts.clock,
         x25519_path: pdir.x25519_path(),
+        known_peers_path,
+        bootstrap_peers,
     })
 }
 
@@ -1691,18 +1882,32 @@ pub async fn start_v2_daemon(
     let local_node = identity.local_node.clone();
     let can_issue = store.can_issue();
 
-    let mut allowed_peers = BTreeSet::new();
-    for ev in collect_all_issuances(&store)? {
-        if ev.node_name != local_node {
-            allowed_peers.insert(ev.node_name);
-        }
-    }
     let mut revoked_peers = BTreeSet::new();
     for rev in collect_all_revocations(&store)? {
         if rev.scope == RevocationScope::Node {
             revoked_peers.insert(rev.target_node);
         }
     }
+    let mut allowed_peers = BTreeSet::new();
+    for ev in collect_all_issuances(&store)? {
+        if ev.node_name != local_node && !revoked_peers.contains(&ev.node_name) {
+            allowed_peers.insert(ev.node_name);
+        }
+    }
+    for s in &cfg.bootstrap_peers {
+        if let Ok(n) = NodeName::parse(s)
+            && n != local_node
+            && !revoked_peers.contains(&n)
+        {
+            allowed_peers.insert(n);
+        }
+    }
+    for n in load_known_peers(&pdir.known_peers_path()) {
+        if n != local_node && !revoked_peers.contains(&n) {
+            allowed_peers.insert(n);
+        }
+    }
+    let has_known_peers = !allowed_peers.is_empty();
 
     let mode = match (cfg.listen.is_empty(), cfg.connect.is_empty()) {
         (true, true) => ConnectionMode::Auto {
@@ -1742,7 +1947,9 @@ pub async fn start_v2_daemon(
         outbound: OutboundSchedulerConfig::default(),
     };
     let (controller, receivers) = TransportController::open(&transport_cfg, now).await?;
-    controller.set_active_issuer(can_issue).await?;
+    // Do not advertise active issuer until initial peer epoch sync completes when peers exist.
+    let initial_issuer_active = if has_known_peers { false } else { can_issue };
+    controller.set_active_issuer(initial_issuer_active).await?;
     let outbound = Arc::new(controller.outbound());
     let art_cfg = ArtifactJournalConfig::new(pdir.artifacts_dir());
     let runtime = Arc::new(V2DaemonRuntime::new(store, identity, art_cfg));

@@ -134,6 +134,10 @@ impl PeerDirectory {
         self.peers.is_empty()
     }
 
+    pub fn peer_names(&self) -> Vec<NodeName> {
+        self.peers.keys().cloned().collect()
+    }
+
     pub fn observe_cert(
         &mut self,
         node: NodeName,
@@ -303,6 +307,9 @@ pub struct StateSyncStepOutcome {
     pub next_iss_cursor: Option<[u8; 32]>,
     pub hashes_match: bool,
     pub had_page_error: bool,
+    pub cycle_converged: bool,
+    pub peer_rev_set_hash: [u8; 32],
+    pub peer_iss_set_hash: [u8; 32],
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -646,6 +653,14 @@ impl V2DaemonRuntime {
             cert_epoch,
             in_reply_to,
         }
+    }
+
+    pub fn allows_outbound(&self, purpose: Purpose) -> bool {
+        self.store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .trust_state()
+            .allows_outbound(purpose)
     }
 
     fn check_outbound_trust(&self, purpose: Purpose) -> Result<(), V2StoreError> {
@@ -1112,6 +1127,9 @@ impl V2DaemonRuntime {
             next_iss_cursor: validated.last_iss_digest,
             hashes_match: hashes_match || pruned_hashes_match,
             had_page_error: validated.page_error.is_some(),
+            cycle_converged,
+            peer_rev_set_hash: bundle.rev_set_hash,
+            peer_iss_set_hash: bundle.iss_set_hash,
         })
     }
 

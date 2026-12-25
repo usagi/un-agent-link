@@ -25,7 +25,7 @@ use un_agent_link_protocol::envelope::{
     EnvelopeTarget, PayloadV2, SealEnvelopeParams, seal_envelope, verify_ack,
 };
 use un_agent_link_protocol::identity::{MailboxId, SafeFilename};
-use un_agent_link_protocol::payloads::{ArtifactV2, DeliverKind, DeliverV2};
+use un_agent_link_protocol::payloads::{ArtifactAckDetailV2, ArtifactV2, DeliverKind, DeliverV2};
 use un_agent_link_protocol::{AckStatus, AckSubcode, MAX_CONSULTATION_TTL_SECS, Purpose};
 use un_agent_link_zenoh::{InMemoryNode, KeyExprV2, TransportError, WildcardReply};
 
@@ -192,6 +192,8 @@ struct ReplyPayloadJson {
     from_mailbox_id: String,
     to_mailbox_id: String,
     body_utf8: String,
+    #[serde(default)]
+    consultation_expires_at: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -208,6 +210,8 @@ enum PreparedDelivery {
         payload: Box<PayloadV2>,
         allow_artifact_compression: bool,
         ttl_secs: u64,
+        deadline_unix: u64,
+        expected_artifact_sha256: Option<[u8; 32]>,
     },
 }
 
@@ -241,6 +245,48 @@ fn mark_failed(runtime: &V2DaemonRuntime, item: &OutboxItem, now: u64) -> ItemOu
         .unwrap_or(false);
     if updated {
         ItemOutcome::Failed
+    } else {
+        ItemOutcome::StaleDiscarded
+    }
+}
+
+fn defer_trust_hold(runtime: &V2DaemonRuntime, item: &OutboxItem, now: u64) -> ItemOutcome {
+    let updated = runtime
+        .store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .defer_outbox_trust_hold(item.id, item.attempts, now.saturating_add(5), now)
+        .unwrap_or(false);
+    if updated {
+        ItemOutcome::Retried
+    } else {
+        ItemOutcome::StaleDiscarded
+    }
+}
+
+fn mark_retry_until_deadline(
+    runtime: &V2DaemonRuntime,
+    item: &OutboxItem,
+    cfg: &OutboxWorkerConfig,
+    now: u64,
+    deadline_unix: u64,
+    override_delay_secs: Option<u64>,
+) -> ItemOutcome {
+    if now >= deadline_unix {
+        return mark_failed(runtime, item, now);
+    }
+    let delay = override_delay_secs.unwrap_or_else(|| {
+        compute_backoff_secs(item.attempts, cfg.base_backoff_secs, cfg.max_backoff_secs)
+    });
+    let next_at = now.saturating_add(delay).min(deadline_unix);
+    let updated = runtime
+        .store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .mark_outbox_retry(item.id, item.attempts, next_at, now)
+        .unwrap_or(false);
+    if updated {
+        ItemOutcome::Retried
     } else {
         ItemOutcome::StaleDiscarded
     }
@@ -344,10 +390,10 @@ async fn prepare_delivery(
             };
             let state = {
                 let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-                s.get_consultation(&item.asker_node, &item.request_id)
-                    .ok()
-                    .flatten()
-                    .map(|c| c.effective_state(now))
+                match s.get_consultation(&item.asker_node, &item.request_id) {
+                    Ok(opt) => opt.map(|c| c.effective_state(now)),
+                    Err(_) => return PreparedDelivery::RetryLater,
+                }
             };
             match state {
                 Some(ConsultationState::Answered) => return PreparedDelivery::AlreadyDelivered,
@@ -371,6 +417,8 @@ async fn prepare_delivery(
                 payload: Box::new(PayloadV2::Deliver(deliver)),
                 allow_artifact_compression: false,
                 ttl_secs: Purpose::Deliver.default_ttl_secs(),
+                deadline_unix: p.expires_at,
+                expected_artifact_sha256: None,
             }
         }
         OutboxKind::Reply => {
@@ -386,26 +434,26 @@ async fn prepare_delivery(
             ) else {
                 return PreparedDelivery::TerminalFail;
             };
-            let consult = {
+            let c = {
                 let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-                s.get_consultation(&item.asker_node, &item.request_id)
-                    .ok()
-                    .flatten()
+                match s.get_consultation(&item.asker_node, &item.request_id) {
+                    Ok(Some(rec)) => rec,
+                    Ok(None) => return PreparedDelivery::TerminalFail,
+                    Err(_) => return PreparedDelivery::RetryLater,
+                }
             };
-            let Some(c) = consult else {
-                return PreparedDelivery::TerminalFail;
+            // Preserve the immutable enqueue-time `consultation_expires_at` so retries of the
+            // same `transfer_id` keep an identical canonical `DeliverV2` plaintext hash.
+            let expires_at = match p.consultation_expires_at {
+                Some(ts) => ts,
+                None => c
+                    .expires_at
+                    .min(now.saturating_add(MAX_CONSULTATION_TTL_SECS)),
             };
-            let expires_at = if c.expires_at > now {
-                c.expires_at
-                    .min(now.saturating_add(MAX_CONSULTATION_TTL_SECS))
-            } else if c.state == ConsultationState::Answered
-                && c.answered_at
-                    .is_some_and(|at| at.saturating_add(ARTIFACT_POST_ANSWER_WINDOW_SECS) >= now)
+            if c.expires_at <= now && !(c.state == ConsultationState::Answered && expires_at > now)
             {
-                now.saturating_add(DEFAULT_REPLY_TTL_GRACE_SECS)
-            } else {
                 return PreparedDelivery::TerminalFail;
-            };
+            }
             let deliver = DeliverV2 {
                 kind: DeliverKind::Reply,
                 transfer_id,
@@ -421,6 +469,8 @@ async fn prepare_delivery(
                 payload: Box::new(PayloadV2::Deliver(deliver)),
                 allow_artifact_compression: false,
                 ttl_secs: Purpose::Deliver.default_ttl_secs(),
+                deadline_unix: c.expires_at.max(expires_at),
+                expected_artifact_sha256: None,
             }
         }
         OutboxKind::Receipt => {
@@ -436,6 +486,9 @@ async fn prepare_delivery(
             ) else {
                 return PreparedDelivery::TerminalFail;
             };
+            let expires_at = p
+                .consultation_expires_at
+                .unwrap_or_else(|| item.created_at.saturating_add(DEFAULT_REPLY_TTL_GRACE_SECS));
             let deliver = DeliverV2 {
                 kind: DeliverKind::Receipt,
                 transfer_id,
@@ -443,7 +496,7 @@ async fn prepare_delivery(
                 from_mailbox_id: from_mb,
                 to_mailbox_id: to_mb,
                 body_utf8: String::new(),
-                consultation_expires_at: now.saturating_add(DEFAULT_REPLY_TTL_GRACE_SECS),
+                consultation_expires_at: expires_at,
                 from_banner: None,
             };
             PreparedDelivery::Send {
@@ -451,6 +504,8 @@ async fn prepare_delivery(
                 payload: Box::new(PayloadV2::Deliver(deliver)),
                 allow_artifact_compression: false,
                 ttl_secs: Purpose::Deliver.default_ttl_secs(),
+                deadline_unix: expires_at,
+                expected_artifact_sha256: None,
             }
         }
         OutboxKind::Artifact => {
@@ -466,14 +521,27 @@ async fn prepare_delivery(
             let Some(expected_sha) = decode_hex_32(&p.sha256_hex) else {
                 return PreparedDelivery::TerminalFail;
             };
-            let meta = {
+            let (meta, deadline_unix) = {
                 let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-                s.get_committed_artifact(&item.asker_node, &item.request_id, safe_name_s)
-                    .ok()
-                    .flatten()
-            };
-            let Some(meta) = meta else {
-                return PreparedDelivery::TerminalFail;
+                let meta =
+                    match s.get_committed_artifact(&item.asker_node, &item.request_id, safe_name_s)
+                    {
+                        Ok(Some(m)) => m,
+                        Ok(None) => return PreparedDelivery::TerminalFail,
+                        Err(_) => return PreparedDelivery::RetryLater,
+                    };
+                let deadline = match s.get_consultation(&item.asker_node, &item.request_id) {
+                    Ok(Some(c)) => match (c.state, c.answered_at) {
+                        (ConsultationState::Answered, Some(at)) => {
+                            at.saturating_add(ARTIFACT_POST_ANSWER_WINDOW_SECS)
+                        }
+                        (ConsultationState::Open, _) => c.expires_at,
+                        _ => return PreparedDelivery::TerminalFail,
+                    },
+                    Ok(None) => return PreparedDelivery::TerminalFail,
+                    Err(_) => return PreparedDelivery::RetryLater,
+                };
+                (meta, deadline)
             };
             if meta.sha256 != expected_sha {
                 return PreparedDelivery::TerminalFail;
@@ -501,6 +569,8 @@ async fn prepare_delivery(
                 payload: Box::new(PayloadV2::Artifact(art)),
                 allow_artifact_compression: true,
                 ttl_secs: Purpose::Artifact.default_ttl_secs(),
+                deadline_unix,
+                expected_artifact_sha256: Some(expected_sha),
             }
         }
     }
@@ -519,7 +589,7 @@ async fn deliver_single_outbox_item<T: V2OutboundTransport>(
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .cluster_id;
-    let (key, payload, allow_artifact_compression, ttl_secs) =
+    let (key, payload, allow_artifact_compression, ttl_secs, deadline_unix, expected_art_sha) =
         match prepare_delivery(&runtime, &item, cluster_id, now).await {
             PreparedDelivery::AlreadyDelivered => return mark_delivered(&runtime, &item, now),
             PreparedDelivery::TerminalFail => return mark_failed(&runtime, &item, now),
@@ -531,8 +601,22 @@ async fn deliver_single_outbox_item<T: V2OutboundTransport>(
                 payload,
                 allow_artifact_compression,
                 ttl_secs,
-            } => (key, payload, allow_artifact_compression, ttl_secs),
+                deadline_unix,
+                expected_artifact_sha256,
+            } => (
+                key,
+                payload,
+                allow_artifact_compression,
+                ttl_secs,
+                deadline_unix,
+                expected_artifact_sha256,
+            ),
         };
+
+    // Enforce outbound trust-state restrictions right before sealing/sending.
+    if !runtime.allows_outbound(key.purpose()) {
+        return defer_trust_hold(&runtime, &item, now);
+    }
 
     // Ensure a verified recipient certificate is cached before HPKE sealing.
     let mut recipient = runtime.verified_recipient(&item.target_node, now).ok();
@@ -548,7 +632,7 @@ async fn deliver_single_outbox_item<T: V2OutboundTransport>(
         recipient = runtime.verified_recipient(&item.target_node, clock()).ok();
     }
     let Some(recipient) = recipient else {
-        return mark_retry_or_fail(&runtime, &item, &cfg, clock(), None);
+        return mark_retry_until_deadline(&runtime, &item, &cfg, clock(), deadline_unix, None);
     };
 
     let sealed_res = {
@@ -578,7 +662,9 @@ async fn deliver_single_outbox_item<T: V2OutboundTransport>(
         .await
     {
         Ok(bytes) => bytes,
-        Err(_) => return mark_retry_or_fail(&runtime, &item, &cfg, clock(), None),
+        Err(_) => {
+            return mark_retry_until_deadline(&runtime, &item, &cfg, clock(), deadline_unix, None);
+        }
     };
 
     let now_after = clock();
@@ -600,7 +686,16 @@ async fn deliver_single_outbox_item<T: V2OutboundTransport>(
     };
 
     match (ack.status, ack.subcode) {
-        (AckStatus::Ok | AckStatus::Duplicate, _) => mark_delivered(&runtime, &item, now_after),
+        (AckStatus::Ok | AckStatus::Duplicate, _) => {
+            if let Some(exp_sha) = expected_art_sha {
+                let valid = ArtifactAckDetailV2::decode(&ack.detail_cbor)
+                    .is_ok_and(|d| d.sha256 == exp_sha);
+                if !valid {
+                    return mark_retry_or_fail(&runtime, &item, &cfg, now_after, None);
+                }
+            }
+            mark_delivered(&runtime, &item, now_after)
+        }
         (AckStatus::Rejected, AckSubcode::StaleRecipientKey) => {
             let _ = refresh_peer_info(
                 &runtime,
@@ -610,10 +705,11 @@ async fn deliver_single_outbox_item<T: V2OutboundTransport>(
                 now_after,
             )
             .await;
-            mark_retry_or_fail(&runtime, &item, &cfg, clock(), Some(1))
+            mark_retry_until_deadline(&runtime, &item, &cfg, clock(), deadline_unix, Some(1))
         }
-        (AckStatus::Overloaded, _) | (_, AckSubcode::QuotaExceeded | AckSubcode::ClockSkew) => {
-            mark_retry_or_fail(&runtime, &item, &cfg, now_after, None)
+        (AckStatus::Overloaded, _)
+        | (AckStatus::Rejected, AckSubcode::QuotaExceeded | AckSubcode::ClockSkew) => {
+            mark_retry_until_deadline(&runtime, &item, &cfg, now_after, deadline_unix, None)
         }
         (AckStatus::Rejected | AckStatus::Invalid | AckStatus::Revoked, _) => {
             mark_failed(&runtime, &item, now_after)
@@ -630,6 +726,9 @@ pub async fn process_due_outbox_once<T: V2OutboundTransport>(
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
 ) -> OutboxDispatchStats {
     let mut stats = OutboxDispatchStats::default();
+    if !runtime.allows_outbound(Purpose::Deliver) && !runtime.allows_outbound(Purpose::Artifact) {
+        return stats;
+    }
     let now = clock();
     let items = {
         let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());

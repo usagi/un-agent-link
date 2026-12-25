@@ -4512,10 +4512,15 @@ impl V2Store {
                 now_unix.saturating_add(PROGRESS_TOMBSTONE_SECS) as i64,
             ],
         )?;
+        let reply_expires_at = u64::try_from(exp)
+            .unwrap_or(0)
+            .max(now_unix.saturating_add(60))
+            .min(now_unix.saturating_add(MAX_CONSULTATION_TTL_SECS));
         let outbox_payload = json!({
             "from_mailbox_id": responder_mailbox_id.as_str(),
             "to_mailbox_id": from_mb,
             "body_utf8": answer_utf8,
+            "consultation_expires_at": reply_expires_at,
         })
         .to_string();
         check_outbox_capacity_tx(&tx, outbox_payload.len() as u64)?;
@@ -4625,11 +4630,22 @@ impl V2Store {
         );
         let rows: Vec<OutboxRow> = tx
             .prepare(
-                "SELECT id, kind, target_node, asker_node, request_id, transfer_id,
-                        safe_filename, payload_json, attempts, next_attempt_at, created_at
-                 FROM outbox
-                 WHERE state = 'pending' AND next_attempt_at <= ?1
-                 ORDER BY next_attempt_at ASC, id ASC
+                "SELECT o.id, o.kind, o.target_node, o.asker_node, o.request_id, o.transfer_id,
+                        o.safe_filename, o.payload_json, o.attempts, o.next_attempt_at, o.created_at
+                 FROM outbox o
+                 WHERE o.state = 'pending'
+                   AND o.next_attempt_at <= ?1
+                   AND (
+                       o.kind != 'artifact'
+                       OR NOT EXISTS (
+                           SELECT 1 FROM outbox a
+                           WHERE a.kind = 'ask'
+                             AND a.asker_node = o.asker_node
+                             AND a.request_id = o.request_id
+                             AND a.state IN ('pending', 'in_flight')
+                       )
+                   )
+                 ORDER BY o.next_attempt_at ASC, o.id ASC
                  LIMIT ?2",
             )?
             .query_map(params![now_unix as i64, capped], |r| {
@@ -4713,6 +4729,35 @@ impl V2Store {
                 params![asker_node, request_id],
             )?;
         }
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    /// Defer an in-flight outbox row back to `pending` without consuming an attempt
+    /// (used when outbound delivery is temporarily paused by daemon trust state).
+    pub fn defer_outbox_trust_hold(
+        &mut self,
+        id: i64,
+        expected_attempts: u64,
+        next_attempt_at: u64,
+        now_unix: u64,
+    ) -> Result<bool> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let restored_attempts = expected_attempts.saturating_sub(1) as i64;
+        let n = tx.execute(
+            "UPDATE outbox
+             SET state = 'pending', attempts = ?3, next_attempt_at = ?4, updated_at = ?5
+             WHERE id = ?1 AND state = 'in_flight' AND attempts = ?2",
+            params![
+                id,
+                expected_attempts as i64,
+                restored_attempts,
+                next_attempt_at as i64,
+                now_unix as i64,
+            ],
+        )?;
         tx.commit()?;
         Ok(n > 0)
     }
@@ -4912,7 +4957,7 @@ impl V2Store {
                          AND c.request_id = outbox.request_id
                          AND (
                              (c.state IN ('expired', 'cancelled') AND c.expires_at <= ?1)
-                             OR (c.state = 'answered' AND c.answered_at IS NOT NULL AND c.answered_at < ?2)
+                             OR (outbox.kind = 'artifact' AND c.state = 'answered' AND c.answered_at IS NOT NULL AND c.answered_at < ?2)
                          )
                    )
                )",

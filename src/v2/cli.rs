@@ -7,7 +7,8 @@ use crate::v2::cli_contract::{WorkerJsonResponse, build_doctor_v2_report};
 use crate::v2::daemon::{
     DEFAULT_CA_BACKUP_ITERATIONS, V2InitOptions, V2NodeConfig, V2ProfileDir, decode_pem,
     default_v2_dir, export_v2_ca_backup, import_v2_ca_backup, init_v2_cluster,
-    load_v2_identity_and_store, revoke_v2_target, save_enrolled_v2_node,
+    load_v2_identity_and_store, override_v2_recovery_single_peer, promote_v2_issuer,
+    revoke_v2_target, save_enrolled_v2_node,
 };
 use crate::v2::mcp_dialects::{
     ClientDialect, EditOp, EditOptions, TransportSpec, edit_client_config,
@@ -326,7 +327,9 @@ fn v2_usage() -> &'static str {
   v2 mcp APP diff|apply|remove FILE [--dir DIR] [--profile PROFILE] [--agent AGENT] [--url URL] [--bearer-env VAR] [--allow-git-tracked] [--json]\n\
   v2 revoke NODE [--dir DIR] [--scope node|pubkey|cert] [--reason TEXT] [--json]\n\
   v2 ca export FILE [--dir DIR] [--passphrase-env VAR] [--iterations N] [--json]\n\
-  v2 ca import FILE [--dir DIR] [--name NODE] [--passphrase-env VAR] [--json]"
+  v2 ca import FILE --dir DIR [--passphrase-env VAR] [--json]\n\
+  v2 ca promote --dir DIR [--json]\n\
+  v2 recover-override --dir DIR [--json]"
 }
 
 fn build_rt() -> Result<tokio::runtime::Runtime, String> {
@@ -775,16 +778,10 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
             Ok(())
         }
         "ca" => {
-            if flags.positional.len() != 2 {
-                return Err(err(
-                    "invalid_args",
-                    "expected: v2 ca export|import FILE".to_owned(),
-                ));
-            }
             let dir = resolve_dir(flags.dir).map_err(|e| err("invalid_dir", e))?;
-            let file = Path::new(&flags.positional[1]);
-            match flags.positional[0].as_str() {
-                "export" => {
+            match flags.positional.first().map(String::as_str) {
+                Some("export") if flags.positional.len() == 2 => {
+                    let file = Path::new(&flags.positional[1]);
                     let pass =
                         read_passphrase(flags.passphrase_env.as_deref(), "CA backup passphrase: ")
                             .map_err(|e| err("passphrase_error", e))?;
@@ -793,33 +790,34 @@ fn dispatch_v2(cmd_name: &str, sub: &str, flags: CliFlags) -> Result<(), String>
                     print_ok(cmd_name, out, as_json);
                     Ok(())
                 }
-                "import" => {
-                    let node = parse_node_name(flags.name).map_err(|e| err("invalid_node", e))?;
+                Some("import") if flags.positional.len() == 2 => {
+                    let file = Path::new(&flags.positional[1]);
                     let pass =
                         read_passphrase(flags.passphrase_env.as_deref(), "CA backup passphrase: ")
                             .map_err(|e| err("passphrase_error", e))?;
-                    let mut opts = V2InitOptions::with_node(node);
-                    opts.profile = flags.profile;
-                    if let Some(desc) = flags.description {
-                        opts.description = desc;
-                    }
-                    opts.tags = flags.tags;
-                    opts.listen = flags.listen;
-                    opts.connect = flags.connect;
-                    opts.multicast = !flags.no_multicast;
-                    if let Some(p) = flags.mcp_port {
-                        opts.mcp_http_port = p;
-                    }
-                    let out = import_v2_ca_backup(&dir, file, &pass, opts, now)
+                    let out = import_v2_ca_backup(&dir, file, &pass, now)
                         .map_err(|e| err("ca_import_failed", e.to_string()))?;
                     print_ok(cmd_name, out, as_json);
                     Ok(())
                 }
-                other => Err(err(
-                    "unknown_action",
-                    format!("unknown ca action '{other}'"),
+                Some("promote") if flags.positional.len() == 1 => {
+                    let out = promote_v2_issuer(&dir, now)
+                        .map_err(|e| err("ca_promote_failed", e.to_string()))?;
+                    print_ok(cmd_name, out, as_json);
+                    Ok(())
+                }
+                _ => Err(err(
+                    "invalid_args",
+                    "expected: v2 ca export FILE | import FILE | promote".to_owned(),
                 )),
             }
+        }
+        "recover-override" => {
+            let dir = resolve_dir(flags.dir).map_err(|e| err("invalid_dir", e))?;
+            let out = override_v2_recovery_single_peer(&dir, now)
+                .map_err(|e| err("recover_override_failed", e.to_string()))?;
+            print_ok(cmd_name, out, as_json);
+            Ok(())
         }
         other => Err(err(
             "unknown_command",

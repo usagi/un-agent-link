@@ -196,6 +196,7 @@ fn enroll_peer_under_admin_ca(
         mcp_http_sse_enabled: true,
         allowed_export_dir: None,
         is_admin: false,
+        bootstrap_peers: Vec::new(),
     };
     cfg.save(&pdir.config_path()).unwrap();
 }
@@ -790,6 +791,406 @@ async fn v2_daemon_persists_previous_x25519_across_restart_and_auto_syncs_bootst
     g_d.shutdown().await;
 }
 
+#[tokio::test]
+async fn recovery_sync_only_pauses_outbox_and_recovers_via_known_peers_without_info() {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let beta_dir = dir.path().join("beta");
+    let now = now_unix();
+
+    let mut a_opts = V2InitOptions::with_node(node("alpha"));
+    a_opts.mcp_http_enabled = false;
+    a_opts.multicast = false;
+    let init_a = init_v2_cluster(&alpha_dir, a_opts, now).unwrap();
+    let cluster_id = un_agent_link_protocol::identity::ClusterId(
+        <[u8; 16]>::try_from(
+            (0..32)
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&init_a.cluster_id_hex[i..i + 2], 16).unwrap())
+                .collect::<Vec<u8>>(),
+        )
+        .unwrap(),
+    );
+
+    enroll_peer_under_admin_ca(
+        &alpha_dir,
+        &beta_dir,
+        "beta",
+        DaemonTrustState::Healthy,
+        free_port(),
+        vec![],
+        vec![],
+        now,
+    );
+    // Record alpha as a known peer on beta and add a revocation on alpha.
+    un_agent_link::v2::save_known_peers(
+        &V2ProfileDir::new(&beta_dir).known_peers_path(),
+        &[node("alpha")],
+    )
+    .unwrap();
+    {
+        let (_c, id, mut st) = load_v2_identity_and_store(&alpha_dir, now).unwrap();
+        let rev = RevocationEntryV2::sign(
+            id.ca_key.as_ref().unwrap(),
+            cluster_id,
+            RevocationScope::Node,
+            node("decomm"),
+            None,
+            None,
+            node("alpha"),
+            now,
+            "retired".to_owned(),
+            0,
+        )
+        .unwrap();
+        st.insert_revocation(rev, now).unwrap();
+    }
+
+    // Delete BOTH SQLite DB and external trust floor on beta's existing profile.
+    let beta_pdir = V2ProfileDir::new(&beta_dir);
+    fs::remove_file(beta_pdir.db_path()).unwrap();
+    fs::remove_file(beta_pdir.floor_path()).unwrap();
+    {
+        let (_c, _id, st) = load_v2_identity_and_store(&beta_dir, now).unwrap();
+        assert_eq!(st.trust_state(), DaemonTrustState::RecoverySyncOnly);
+    }
+
+    let bus = InMemoryBus::new(cluster_id);
+    let a_net = Arc::new(
+        bus.register_node(
+            node("alpha"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let b_net = Arc::new(
+        bus.register_node(
+            node("beta"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let clk = Arc::new(AtomicU64::new(now + 10));
+    let c1 = clk.clone();
+    let c2 = clk.clone();
+    let a_d = start_v2_daemon_with_in_memory(
+        &alpha_dir,
+        a_net,
+        V2DaemonOptions {
+            info_publish_interval: Duration::from_secs(60),
+            sync_interval: Duration::from_secs(60),
+            maintenance_interval: Duration::from_secs(60),
+            outbox_cfg: OutboxWorkerConfig::default(),
+            clock: Arc::new(move || c1.load(Ordering::Relaxed)),
+        },
+    )
+    .await
+    .unwrap();
+    let b_d = start_v2_daemon_with_in_memory(
+        &beta_dir,
+        b_net.clone(),
+        V2DaemonOptions {
+            info_publish_interval: Duration::from_secs(60),
+            sync_interval: Duration::from_secs(60),
+            maintenance_interval: Duration::from_secs(60),
+            outbox_cfg: OutboxWorkerConfig {
+                poll_interval: Duration::from_secs(60),
+                ..OutboxWorkerConfig::default()
+            },
+            clock: Arc::new(move || c2.load(Ordering::Relaxed)),
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        b_d.runtime().store.lock().unwrap().trust_state(),
+        DaemonTrustState::RecoverySyncOnly
+    );
+    assert!(!b_d.runtime().allows_outbound(Purpose::Info));
+    assert!(!b_d.runtime().allows_outbound(Purpose::Deliver));
+
+    // Seed a pending outbox row on beta directly and verify RecoverySyncOnly does NOT claim it.
+    let raw_db = rusqlite::Connection::open(beta_pdir.db_path()).unwrap();
+    raw_db
+        .execute(
+            "INSERT INTO outbox (
+                kind, target_node, asker_node, request_id, transfer_id, safe_filename,
+                payload_json, state, attempts, next_attempt_at, created_at, updated_at
+            ) VALUES ('ask', 'alpha', 'beta', 'eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', NULL, NULL,
+                      '{}', 'pending', 0, ?1, ?1, ?1)",
+            rusqlite::params![(now + 10) as i64],
+        )
+        .unwrap();
+    let c3 = clk.clone();
+    let stats = un_agent_link::v2::process_due_outbox_once(
+        b_d.runtime(),
+        b_net,
+        &OutboxWorkerConfig::default(),
+        Arc::new(move || c3.load(Ordering::Relaxed)),
+    )
+    .await;
+    assert_eq!(stats.claimed, 0);
+    let attempts: i64 = raw_db
+        .query_row("SELECT attempts FROM outbox LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(attempts, 0);
+    drop(raw_db);
+
+    // Direct sync via v2-known-peers.json recovers without Purpose::Info.
+    b_d.sync_peers_once().await;
+    assert_eq!(
+        b_d.runtime().store.lock().unwrap().trust_state(),
+        DaemonTrustState::Healthy
+    );
+    assert_eq!(b_d.runtime().store.lock().unwrap().revocations().len(), 1);
+
+    a_d.shutdown().await;
+    b_d.shutdown().await;
+}
+
+#[cfg(feature = "zenoh")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zero_manual_seeding_invite_join_sync_and_ask_reply_over_zenoh_mtls() {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha_dir = dir.path().join("alpha");
+    let beta_dir = dir.path().join("beta");
+    let now = now_unix();
+
+    let alpha_tls_port = free_port();
+    let alpha_mcp_port = free_port();
+    let beta_tls_port = free_port();
+    let beta_mcp_port = free_port();
+    let alpha_ep = format!("tls/127.0.0.1:{alpha_tls_port}");
+    let beta_ep = format!("tls/127.0.0.1:{beta_tls_port}");
+
+    let mut a_opts = V2InitOptions::with_node(node("alpha"));
+    a_opts.listen = vec![alpha_ep.clone()];
+    a_opts.multicast = false;
+    a_opts.mcp_http_port = alpha_mcp_port;
+    init_v2_cluster(&alpha_dir, a_opts, now).unwrap();
+
+    // Real TCP SPAKE2 invite/join flow with ZERO manual DB seeding on beta.
+    let (_a_cfg, a_id, mut a_store) = load_v2_identity_and_store(&alpha_dir, now).unwrap();
+    let invite_id = [0x77u8; 16];
+    let code = un_agent_link_protocol::onboarding::normalize_invite_code("123456").unwrap();
+    a_store
+        .create_invite(invite_id, &code, now + 600, 1, now)
+        .unwrap();
+    let shared_a_store = Arc::new(std::sync::Mutex::new(a_store));
+    let ca_pem = fs::read(V2ProfileDir::new(&alpha_dir).ca_cert_path()).unwrap();
+    let ca_der = a_id.ca_cert_der.clone();
+    let ca_key = a_id.ca_key.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let invite_addr = listener.local_addr().unwrap();
+    let limiter = Arc::new(std::sync::Mutex::new(
+        un_agent_link_protocol::onboarding::InviteAttemptLimiter::new(invite_id, 5),
+    ));
+
+    let issuer_task = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        un_agent_link::v2::run_invite_issuer_tcp(
+            &mut sock,
+            shared_a_store,
+            limiter,
+            un_agent_link::v2::InviteIssuerParams {
+                invite_id,
+                ca_cert_der: &ca_der,
+                ca_pem: &ca_pem,
+                ca_key: &ca_key,
+                cluster_description: "test cluster",
+                now_unix: now,
+            },
+        )
+        .await
+        .unwrap()
+    });
+
+    let beta_ed = Ed25519Keypair::generate().unwrap();
+    let beta_x = X25519Secret::generate().unwrap();
+    let mut join_sock = TcpStream::connect(invite_addr).await.unwrap();
+    let enrolled = un_agent_link::v2::run_invite_joiner_tcp_with_artifacts(
+        &mut join_sock,
+        un_agent_link::v2::InviteJoinerParams {
+            invite_id: None,
+            mode: un_agent_link_protocol::onboarding::InviteMode::SingleUse {
+                ca_pubkey_hash: None,
+            },
+            code: &code,
+            joiner_node: node("beta"),
+            joiner_ed_key: &beta_ed,
+            joiner_enc_x25519_pub: beta_x.public_bytes(),
+            now_unix: now,
+        },
+    )
+    .await
+    .unwrap();
+    let issued_name = issuer_task.await.unwrap();
+    assert_eq!(issued_name, node("beta"));
+    assert_eq!(enrolled.admin_node, node("alpha"));
+
+    let mut b_opts = V2InitOptions::with_node(node("beta"));
+    b_opts.listen = vec![beta_ep];
+    b_opts.connect = vec![alpha_ep];
+    b_opts.multicast = false;
+    b_opts.mcp_http_port = beta_mcp_port;
+    un_agent_link::v2::save_enrolled_v2_node(&beta_dir, &enrolled, &beta_ed, &beta_x, b_opts)
+        .unwrap();
+
+    // Verify known peers persisted automatically without manual seeding.
+    assert_eq!(
+        un_agent_link::v2::load_known_peers(&V2ProfileDir::new(&beta_dir).known_peers_path()),
+        vec![node("alpha")]
+    );
+
+    let (_, tok_a) = TokenStore::open(V2ProfileDir::new(&alpha_dir).tokens_path())
+        .unwrap()
+        .issue_token("default", "claude", alpha_mcp_port, now)
+        .unwrap();
+    let (_, tok_b) = TokenStore::open(V2ProfileDir::new(&beta_dir).tokens_path())
+        .unwrap()
+        .issue_token("default", "claude", beta_mcp_port, now)
+        .unwrap();
+
+    let d_opts = V2DaemonOptions {
+        info_publish_interval: Duration::from_secs(60),
+        sync_interval: Duration::from_secs(60),
+        maintenance_interval: Duration::from_secs(60),
+        outbox_cfg: OutboxWorkerConfig {
+            poll_interval: Duration::from_millis(50),
+            rpc_timeout: Duration::from_secs(3),
+            ..OutboxWorkerConfig::default()
+        },
+        clock: Arc::new(now_unix),
+    };
+    let alpha_d = un_agent_link::v2::start_v2_daemon(&alpha_dir, d_opts.clone())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let beta_d = un_agent_link::v2::start_v2_daemon(&beta_dir, d_opts)
+        .await
+        .unwrap();
+    assert_eq!(
+        beta_d.runtime().store.lock().unwrap().trust_state(),
+        DaemonTrustState::BootstrapSyncRequired
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+
+    beta_d.sync_peers_once().await;
+    assert_eq!(
+        beta_d.runtime().store.lock().unwrap().trust_state(),
+        DaemonTrustState::Healthy
+    );
+
+    let sid_a = init_mcp_session(alpha_mcp_port, "/mcp/claude", tok_a.as_str()).await;
+    let sid_b = init_mcp_session(beta_mcp_port, "/mcp/claude", tok_b.as_str()).await;
+    let ann_a = call_tool(
+        alpha_mcp_port,
+        "/mcp/claude",
+        tok_a.as_str(),
+        &sid_a,
+        "announce",
+        json!({ "banner": "join-alpha" }),
+    )
+    .await;
+    let alpha_mb = ann_a["structuredContent"]["mailbox_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _ = call_tool(
+        beta_mcp_port,
+        "/mcp/claude",
+        tok_b.as_str(),
+        &sid_b,
+        "announce",
+        json!({ "banner": "join-beta" }),
+    )
+    .await;
+    alpha_d.publish_info_and_discover_once().await;
+    beta_d.publish_info_and_discover_once().await;
+
+    let ask_res = call_tool(
+        beta_mcp_port,
+        "/mcp/claude",
+        tok_b.as_str(),
+        &sid_b,
+        "ask",
+        json!({
+            "target_node": "alpha",
+            "to_mailbox": alpha_mb,
+            "body": "hello after zero-seed join"
+        }),
+    )
+    .await;
+    let req_id = ask_res["structuredContent"]["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut got_ask = false;
+    for _ in 0..50 {
+        let inbox = call_tool(
+            alpha_mcp_port,
+            "/mcp/claude",
+            tok_a.as_str(),
+            &sid_a,
+            "inbox",
+            json!({}),
+        )
+        .await;
+        if inbox["structuredContent"]["inbox"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+        {
+            got_ask = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(got_ask, "alpha should receive ask after zero-seed join");
+
+    call_tool(
+        alpha_mcp_port,
+        "/mcp/claude",
+        tok_a.as_str(),
+        &sid_a,
+        "reply",
+        json!({
+            "asker_node": "beta",
+            "request_id": req_id,
+            "body": "welcome to cluster"
+        }),
+    )
+    .await;
+    let mut got_reply = false;
+    for _ in 0..50 {
+        let res = call_tool(
+            beta_mcp_port,
+            "/mcp/claude",
+            tok_b.as_str(),
+            &sid_b,
+            "result",
+            json!({ "asker_node": "beta", "request_id": req_id }),
+        )
+        .await;
+        if res["structuredContent"]["answer"] == "welcome to cluster" {
+            got_reply = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(got_reply, "beta should receive reply after zero-seed join");
+
+    beta_d.shutdown().await;
+    alpha_d.shutdown().await;
+}
+
 #[cfg(feature = "zenoh")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_zenoh_mtls_two_node_v2_daemon_loopback_e2e() {
@@ -1162,7 +1563,39 @@ fn v2_cli_subprocess_init_doctor_token_mcp_dialect_revoke_and_ca_backup() {
     assert!(!ok);
     assert_eq!(ovw_v["ok"], false);
 
-    // 7. v2 ca import enters restored_hold standby with can_issue: false
+    // 7. v2 ca import MUST reject an empty directory, accept an existing enrolled member
+    //    profile (without issuing a new leaf cert), enter restored_hold, and require sync
+    //    before v2 ca promote succeeds.
+    let (ok, empty_imp) = run(
+        &[
+            "v2",
+            "ca",
+            "import",
+            backup.to_str().unwrap(),
+            "--dir",
+            restored.to_str().unwrap(),
+            "--passphrase-env",
+            "TEST_UAL_PASS",
+            "--json",
+        ],
+        Some(("TEST_UAL_PASS", "correct-horse-battery-staple")),
+    );
+    assert!(!ok, "{empty_imp}");
+    assert_eq!(empty_imp["ok"], false);
+
+    let now = now_unix();
+    enroll_peer_under_admin_ca(
+        &prof,
+        &restored,
+        "admin-restored",
+        DaemonTrustState::Healthy,
+        47892,
+        vec![],
+        vec![],
+        now,
+    );
+    let orig_leaf_pem = fs::read(V2ProfileDir::new(&restored).node_cert_path()).unwrap();
+
     let (ok, imp_v) = run(
         &[
             "v2",
@@ -1171,8 +1604,6 @@ fn v2_cli_subprocess_init_doctor_token_mcp_dialect_revoke_and_ca_backup() {
             backup.to_str().unwrap(),
             "--dir",
             restored.to_str().unwrap(),
-            "--name",
-            "admin-restored",
             "--passphrase-env",
             "TEST_UAL_PASS",
             "--json",
@@ -1182,4 +1613,47 @@ fn v2_cli_subprocess_init_doctor_token_mcp_dialect_revoke_and_ca_backup() {
     assert!(ok, "{imp_v}");
     assert_eq!(imp_v["data"]["trust_state"], "restored_hold");
     assert_eq!(imp_v["data"]["can_issue"], false);
+    assert_eq!(
+        fs::read(V2ProfileDir::new(&restored).node_cert_path()).unwrap(),
+        orig_leaf_pem,
+        "CA backup restore must NOT overwrite or re-issue the member leaf certificate"
+    );
+
+    let (ok, early_prom) = run(
+        &[
+            "v2",
+            "ca",
+            "promote",
+            "--dir",
+            restored.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert!(!ok, "{early_prom}");
+    assert_eq!(early_prom["ok"], false);
+
+    // Simulate verified state_sync completing out of restored_hold -> standby Healthy.
+    {
+        let (_cfg, _id, mut st) = load_v2_identity_and_store(&restored, now).unwrap();
+        st.mark_verified_sync_completed().unwrap();
+        st.complete_restored_sync_to_standby().unwrap();
+        assert_eq!(st.trust_state(), DaemonTrustState::Healthy);
+        assert!(!st.can_issue());
+    }
+
+    let (ok, prom_v) = run(
+        &[
+            "v2",
+            "ca",
+            "promote",
+            "--dir",
+            restored.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert!(ok, "{prom_v}");
+    assert_eq!(prom_v["data"]["can_issue"], true);
+    assert_eq!(prom_v["data"]["issuer_epoch"], 2);
 }

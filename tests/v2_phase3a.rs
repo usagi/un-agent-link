@@ -2033,6 +2033,15 @@ fn archived_renewal_id_rejected_multipage_inbox_atomic_artifact_outbox_and_reten
     // Answering consultation with in-flight artifact outbox prevents pruning until terminal.
     let mut allowed2 = BTreeSet::new();
     allowed2.insert(mb("codex").as_str().to_owned());
+    // Ask-before-artifact ordering requires the ask outbox row to reach a terminal state
+    // before the artifact outbox row for the same `(asker_node, request_id)` is claimed.
+    let ask_claimed = s.claim_due_outbox(10, NOW + 1).unwrap();
+    assert_eq!(ask_claimed.len(), 1);
+    assert_eq!(ask_claimed[0].kind, un_agent_link::v2::OutboxKind::Ask);
+    assert!(
+        s.mark_outbox_delivered(ask_claimed[0].id, ask_claimed[0].attempts, NOW + 1)
+            .unwrap()
+    );
     let claimed = s.claim_due_outbox(10, NOW + 1).unwrap();
     assert!(
         claimed

@@ -537,6 +537,7 @@ pub struct InviteJoinerParams<'a> {
 pub struct EnrolledNodeArtifacts {
     pub verified: VerifiedEnrollment,
     pub cluster_id: ClusterId,
+    pub admin_node: NodeName,
     pub leaf_cert_der: Vec<u8>,
 }
 
@@ -629,6 +630,7 @@ pub async fn run_invite_joiner_tcp_with_artifacts<S: AsyncRead + AsyncWrite + Un
     Ok(EnrolledNodeArtifacts {
         verified,
         cluster_id: validated_info.cluster_id,
+        admin_node: validated_info.admin_node,
         leaf_cert_der: bundle.node_cert_der,
     })
 }

@@ -754,8 +754,8 @@ async fn outbox_worker_isolates_offline_peer_and_enforces_capacity_limits() {
     let raw_db = Connection::open(dir.path().join("alpha/ual-v2.sqlite3")).unwrap();
     raw_db
         .execute(
-            "UPDATE outbox SET state = 'failed' WHERE kind = 'artifact'",
-            [],
+            "UPDATE outbox SET state = 'failed', attempts = 9, created_at = ?1 WHERE kind = 'artifact'",
+            rusqlite::params![(NOW - 500) as i64],
         )
         .unwrap();
     assert!(matches!(
@@ -782,6 +782,8 @@ async fn outbox_worker_isolates_offline_peer_and_enforces_capacity_limits() {
         .collect();
     assert_eq!(art_rows.len(), 1);
     assert_eq!(art_rows[0].state, OutboxState::Pending);
+    assert_eq!(art_rows[0].attempts, 0);
+    assert_eq!(art_rows[0].created_at, NOW + 5);
 
     // Heal partition: deliver beta's ask first, then the re-enqueued artifact.
     bus.heal(&node("alpha"), &node("beta"));
@@ -1011,4 +1013,227 @@ fn periodic_stale_artifact_reconciliation_and_issuance_floor_recovery() {
     );
     assert_eq!(recovered.trust_state(), DaemonTrustState::Healthy);
     let _ = &mut forged_store_dir;
+}
+
+#[tokio::test]
+async fn ask_artifact_ordering_retry_until_deadline_and_immutable_reply_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400).unwrap();
+    let alpha_rt = make_runtime(&dir, "alpha", make_identity(&ca, "alpha", 1));
+    let beta_rt = make_runtime(&dir, "beta", make_identity(&ca, "beta", 2));
+
+    let bus = InMemoryBus::new(cluster_id());
+    let alpha_net = Arc::new(
+        bus.register_node(
+            node("alpha"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let beta_net = Arc::new(
+        bus.register_node(
+            node("beta"),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap(),
+    );
+    let clock = Arc::new(AtomicU64::new(NOW));
+    let cb = clock.clone();
+    let _wb = spawn_in_memory_workers(
+        beta_net,
+        beta_rt.clone(),
+        Arc::new(move || cb.load(Ordering::Relaxed)),
+    );
+
+    // 1. Both `ask` and `artifact` due at NOW for the same `(asker_node, request_id)`:
+    //    `claim_due_outbox` MUST claim ONLY `ask` until `ask` reaches `delivered`.
+    let req_ord = rid("d1000000000000000000000000000001");
+    alpha_rt
+        .store
+        .lock()
+        .unwrap()
+        .create_local_ask_with_retry(AskRetryRequest {
+            profile: "default",
+            agent: "codex",
+            retry_key: None,
+            request_id: &req_ord,
+            transfer_id: [0x61; 16],
+            target_node: &node("beta"),
+            from_mailbox_id: &mb("codex"),
+            to_mailbox_id: &mb("claude"),
+            body_utf8: "ordered ask",
+            from_banner: None,
+            ttl_secs: 600,
+            now_unix: NOW,
+        })
+        .unwrap();
+    let art_bytes = b"must-wait-for-ask".to_vec();
+    let art = ArtifactV2 {
+        request_id: req_ord.clone(),
+        safe_filename: SafeFilename::parse("ordered.txt").unwrap(),
+        sha256: sha256(&art_bytes),
+        content: art_bytes,
+    };
+    assert!(matches!(
+        stage_and_commit_artifact_with_outbox_shared(
+            &alpha_rt.store,
+            &alpha_rt.artifact_cfg,
+            &node("alpha"),
+            &node("alpha"),
+            &art,
+            Some(&node("beta")),
+            NOW,
+        )
+        .unwrap(),
+        ArtifactStoreOutcome::Committed(_)
+    ));
+    let claimed = alpha_rt
+        .store
+        .lock()
+        .unwrap()
+        .claim_due_outbox(10, NOW)
+        .unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].kind, OutboxKind::Ask);
+    alpha_rt
+        .store
+        .lock()
+        .unwrap()
+        .mark_outbox_delivered(claimed[0].id, claimed[0].attempts, NOW)
+        .unwrap();
+    let claimed_next = alpha_rt
+        .store
+        .lock()
+        .unwrap()
+        .claim_due_outbox(10, NOW)
+        .unwrap();
+    assert_eq!(claimed_next.len(), 1);
+    assert_eq!(claimed_next[0].kind, OutboxKind::Artifact);
+    alpha_rt
+        .store
+        .lock()
+        .unwrap()
+        .mark_outbox_delivered(claimed_next[0].id, claimed_next[0].attempts, NOW)
+        .unwrap();
+
+    // 2. Retry until deadline: 12 consecutive offline attempts within TTL keep `ask` pending
+    //    (ignoring low `max_attempts = 2`), and deliver once peer heals before TTL.
+    bus.partition(&node("alpha"), &node("beta"));
+    let req_ttl = rid("d2000000000000000000000000000002");
+    alpha_rt
+        .store
+        .lock()
+        .unwrap()
+        .create_local_ask_with_retry(AskRetryRequest {
+            profile: "default",
+            agent: "codex",
+            retry_key: None,
+            request_id: &req_ttl,
+            transfer_id: [0x62; 16],
+            target_node: &node("beta"),
+            from_mailbox_id: &mb("codex"),
+            to_mailbox_id: &mb("claude"),
+            body_utf8: "survive offline retries",
+            from_banner: None,
+            ttl_secs: 600,
+            now_unix: NOW,
+        })
+        .unwrap();
+    let cfg = OutboxWorkerConfig {
+        rpc_timeout: Duration::from_millis(80),
+        max_attempts: 2,
+        base_backoff_secs: 1,
+        max_backoff_secs: 1,
+        ..OutboxWorkerConfig::default()
+    };
+    let mut t = NOW;
+    for _ in 0..12 {
+        clock.store(t, Ordering::Relaxed);
+        let clk_o = clock.clone();
+        let st = process_due_outbox_once(
+            alpha_rt.clone(),
+            alpha_net.clone(),
+            &cfg,
+            Arc::new(move || clk_o.load(Ordering::Relaxed)),
+        )
+        .await;
+        assert_eq!(st.failed, 0);
+        assert_eq!(st.retried, 1);
+        t += 2;
+    }
+    let pending_rows = alpha_rt
+        .store
+        .lock()
+        .unwrap()
+        .list_outbox_for_request(&node("alpha"), &req_ttl)
+        .unwrap();
+    assert_eq!(pending_rows.len(), 1);
+    assert_eq!(pending_rows[0].state, OutboxState::Pending);
+    assert_eq!(pending_rows[0].attempts, 12);
+
+    bus.heal(&node("alpha"), &node("beta"));
+    clock.store(t, Ordering::Relaxed);
+    let clk_o = clock.clone();
+    let healed = process_due_outbox_once(
+        alpha_rt.clone(),
+        alpha_net.clone(),
+        &cfg,
+        Arc::new(move || clk_o.load(Ordering::Relaxed)),
+    )
+    .await;
+    assert_eq!(healed.delivered, 1);
+    assert!(
+        beta_rt
+            .store
+            .lock()
+            .unwrap()
+            .get_consultation(&node("alpha"), &req_ttl)
+            .unwrap()
+            .is_some()
+    );
+
+    // 3. Reply outbox row persists immutable `consultation_expires_at` and is NOT expired
+    //    by `prune_expired_records` at `answered_at + 350s` while consultation TTL is still future.
+    let reply_now = t + 1;
+    let orig_exp = {
+        let mut s = beta_rt.store.lock().unwrap();
+        let rec = s
+            .get_consultation(&node("alpha"), &req_ttl)
+            .unwrap()
+            .unwrap();
+        s.reply_local_consultation(
+            &mb("claude"),
+            &node("alpha"),
+            &req_ttl,
+            "durable reply past 300s",
+            [0x63; 16],
+            reply_now,
+        )
+        .unwrap();
+        let rows = s.list_outbox_for_request(&node("alpha"), &req_ttl).unwrap();
+        let r_row = rows.iter().find(|o| o.kind == OutboxKind::Reply).unwrap();
+        let pj: serde_json::Value = serde_json::from_str(&r_row.payload_json).unwrap();
+        let exp = pj["consultation_expires_at"].as_u64().unwrap();
+        assert_eq!(exp, rec.expires_at.max(reply_now + 60));
+        exp
+    };
+    let prune_at = reply_now + 350;
+    assert!(prune_at < orig_exp);
+    {
+        let mut s = beta_rt.store.lock().unwrap();
+        let _ = s
+            .prune_expired_records(&beta_rt.artifact_cfg, prune_at, 86_400)
+            .unwrap();
+        let rows = s.list_outbox_for_request(&node("alpha"), &req_ttl).unwrap();
+        let r_row = rows.iter().find(|o| o.kind == OutboxKind::Reply).unwrap();
+        assert_eq!(r_row.state, OutboxState::Pending);
+        let pj: serde_json::Value = serde_json::from_str(&r_row.payload_json).unwrap();
+        assert_eq!(pj["consultation_expires_at"].as_u64().unwrap(), orig_exp);
+    }
 }

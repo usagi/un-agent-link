@@ -145,7 +145,9 @@ fn insert_artifact_outbox_tx(
                 (payload_json.len() as u64).saturating_add(artifact_size_bytes),
             )?;
             tx.execute(
-                "UPDATE outbox SET state = 'pending', next_attempt_at = ?2, updated_at = ?2
+                "UPDATE outbox
+                 SET state = 'pending', attempts = 0, next_attempt_at = ?2,
+                     created_at = ?2, updated_at = ?2
                  WHERE id = ?1",
                 params![id, now_unix as i64],
             )?;
