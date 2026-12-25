@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 
 pub const SAVED_SESSIONS_VERSION: u32 = 2;
 pub const MAX_SAVED_SESSIONS: usize = 256;
+pub const MAX_THREAD_ID_LEN: usize = 128;
+pub const MAX_SLOT_HINT_LEN: usize = 128;
 pub const DEFAULT_SAVED_SESSION_TTL_SECS: u64 = 30 * 24 * 60 * 60; // 30 days
 const MAX_SAVED_SESSIONS_FILE_BYTES: u64 = 256 * 1024;
 
@@ -110,11 +112,13 @@ impl SavedSessionsStore {
     }
 
     pub fn prune_expired(&mut self, now_unix: u64) -> Result<usize, SavedSessionsError> {
-        let before = self.file.entries.len();
-        self.file.entries.retain(|e| e.expires_at > now_unix);
-        let removed = before - self.file.entries.len();
+        let mut candidate = self.file.clone();
+        let before = candidate.entries.len();
+        candidate.entries.retain(|e| e.expires_at > now_unix);
+        let removed = before - candidate.entries.len();
         if removed > 0 {
-            self.persist()?;
+            Self::persist_file(&self.path, &candidate)?;
+            self.file = candidate;
         }
         Ok(removed)
     }
@@ -143,6 +147,39 @@ impl SavedSessionsStore {
             .map(|e| e.banner.clone())
     }
 
+    pub fn clear_banner(
+        &mut self,
+        profile: &str,
+        agent: &str,
+        slot_hint: Option<&str>,
+        thread_id: Option<&str>,
+    ) -> Result<bool, SavedSessionsError> {
+        if let Some(tid) = thread_id
+            && tid.len() > MAX_THREAD_ID_LEN
+        {
+            return Err(SavedSessionsError::Invalid("thread_id exceeds 128 bytes"));
+        }
+        if let Some(hint) = slot_hint
+            && hint.len() > MAX_SLOT_HINT_LEN
+        {
+            return Err(SavedSessionsError::Invalid("slot_hint exceeds 128 bytes"));
+        }
+        let mut candidate = self.file.clone();
+        let before = candidate.entries.len();
+        candidate.entries.retain(|e| {
+            !(e.profile == profile
+                && e.agent == agent
+                && e.slot_hint.as_deref() == slot_hint
+                && e.thread_id.as_deref() == thread_id)
+        });
+        let removed = candidate.entries.len() < before;
+        if removed {
+            Self::persist_file(&self.path, &candidate)?;
+            self.file = candidate;
+        }
+        Ok(removed)
+    }
+
     pub fn record_banner(
         &mut self,
         profile: &str,
@@ -155,8 +192,19 @@ impl SavedSessionsStore {
         if banner.len() > 128 {
             return Err(SavedSessionsError::Invalid("banner exceeds 128 bytes"));
         }
-        self.file.entries.retain(|e| e.expires_at > now_unix);
-        if let Some(existing) = self.file.entries.iter_mut().find(|e| {
+        if let Some(tid) = thread_id
+            && tid.len() > MAX_THREAD_ID_LEN
+        {
+            return Err(SavedSessionsError::Invalid("thread_id exceeds 128 bytes"));
+        }
+        if let Some(hint) = slot_hint
+            && hint.len() > MAX_SLOT_HINT_LEN
+        {
+            return Err(SavedSessionsError::Invalid("slot_hint exceeds 128 bytes"));
+        }
+        let mut candidate = self.file.clone();
+        candidate.entries.retain(|e| e.expires_at > now_unix);
+        if let Some(existing) = candidate.entries.iter_mut().find(|e| {
             e.profile == profile
                 && e.agent == agent
                 && e.slot_hint.as_deref() == slot_hint
@@ -166,19 +214,18 @@ impl SavedSessionsStore {
             existing.updated_at = now_unix;
             existing.expires_at = now_unix.saturating_add(DEFAULT_SAVED_SESSION_TTL_SECS);
         } else {
-            if self.file.entries.len() >= MAX_SAVED_SESSIONS {
+            if candidate.entries.len() >= MAX_SAVED_SESSIONS {
                 // Evict oldest updated entry deterministically.
-                if let Some((idx, _)) = self
-                    .file
+                if let Some((idx, _)) = candidate
                     .entries
                     .iter()
                     .enumerate()
                     .min_by_key(|(_, e)| e.updated_at)
                 {
-                    self.file.entries.remove(idx);
+                    candidate.entries.remove(idx);
                 }
             }
-            self.file.entries.push(SavedSessionEntry {
+            candidate.entries.push(SavedSessionEntry {
                 profile: profile.to_owned(),
                 agent: agent.to_owned(),
                 slot_hint: slot_hint.map(str::to_owned),
@@ -188,11 +235,13 @@ impl SavedSessionsStore {
                 expires_at: now_unix.saturating_add(DEFAULT_SAVED_SESSION_TTL_SECS),
             });
         }
-        self.persist()
+        Self::persist_file(&self.path, &candidate)?;
+        self.file = candidate;
+        Ok(())
     }
 
-    fn persist(&self) -> Result<(), SavedSessionsError> {
-        match fs::symlink_metadata(&self.path) {
+    fn persist_file(path: &Path, file: &SavedSessionsFile) -> Result<(), SavedSessionsError> {
+        match fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
                 return Err(SavedSessionsError::SymlinkRejected);
             }
@@ -200,8 +249,7 @@ impl SavedSessionsStore {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(SavedSessionsError::Io(e)),
         }
-        let parent = self
-            .path
+        let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
@@ -209,7 +257,7 @@ impl SavedSessionsStore {
         if fs::symlink_metadata(parent)?.file_type().is_symlink() {
             return Err(SavedSessionsError::SymlinkRejected);
         }
-        let bytes = serde_json::to_vec_pretty(&self.file)
+        let bytes = serde_json::to_vec_pretty(file)
             .map_err(|_| SavedSessionsError::Invalid("serialization failed"))?;
         if bytes.len() as u64 > MAX_SAVED_SESSIONS_FILE_BYTES {
             return Err(SavedSessionsError::Invalid("serialized file too large"));
@@ -223,7 +271,7 @@ impl SavedSessionsStore {
         }
         tmp.write_all(&bytes)?;
         tmp.as_file().sync_all()?;
-        tmp.persist(&self.path)
+        tmp.persist(path)
             .map_err(|e| SavedSessionsError::Io(e.error))?;
         #[cfg(unix)]
         {

@@ -723,7 +723,7 @@ fn edit_toml_config(
     let (change, snippet, updated_bytes) = if op == EditOp::Remove {
         let removed = doc
             .get_mut("mcp_servers")
-            .and_then(toml_edit::Item::as_table_mut)
+            .and_then(toml_edit::Item::as_table_like_mut)
             .is_some_and(|t| t.remove(SERVER_NAME).is_some());
         if !removed {
             (ChangeKind::None, None, None)

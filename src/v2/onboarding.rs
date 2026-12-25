@@ -89,6 +89,48 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Read a single TCP onboarding frame waiting up to `first_byte_wait` for the first byte
+/// (e.g. while the remote operator performs SAS confirmation), then enforcing a strict
+/// `io_timeout` deadline for reading the rest of the frame.
+pub async fn read_frame_after_wait<R: AsyncRead + Unpin>(
+    r: &mut R,
+    stage: OnboardingFrameStage,
+    first_byte_wait: Duration,
+    io_timeout: Duration,
+) -> Result<OnboardingFrame, OnboardingTransportError> {
+    let max_len = match stage {
+        OnboardingFrameStage::PreAuth => MAX_PREAUTH_FRAME_BYTES,
+        OnboardingFrameStage::CertResponse => MAX_CERT_FRAME_BYTES,
+    };
+    let mut first = [0u8; 1];
+    tokio::time::timeout(first_byte_wait, r.read_exact(&mut first))
+        .await
+        .map_err(|_| OnboardingTransportError::Timeout("read_frame_first_byte"))??;
+    let framed = tokio::time::timeout(io_timeout, async {
+        let mut len_buf = [0u8; 4];
+        len_buf[0] = first[0];
+        r.read_exact(&mut len_buf[1..]).await?;
+        let cbor_len = u32::from_be_bytes(len_buf) as usize;
+        if cbor_len == 0 || cbor_len > max_len {
+            return Err(OnboardingTransportError::Protocol(
+                ProtocolError::SizeLimit("onboarding TCP frame length out of bounds"),
+            ));
+        }
+        let mut buf = Vec::with_capacity(4 + cbor_len);
+        buf.extend_from_slice(&len_buf);
+        buf.resize(4 + cbor_len, 0);
+        r.read_exact(&mut buf[4..]).await?;
+        Ok(buf)
+    })
+    .await
+    .map_err(|_| OnboardingTransportError::Timeout("read_frame"))??;
+    let frame = OnboardingFrame::decode_framed_for_stage(&framed, stage)?;
+    if let OnboardingFrame::Error { code, message } = frame {
+        return Err(OnboardingTransportError::RemoteError { code, message });
+    }
+    Ok(frame)
+}
+
 /// Read a single TCP onboarding frame under one total deadline covering both the
 /// length prefix and payload, checking `cbor_len <= stage.max_cbor_bytes()` before allocation (§7.0).
 pub async fn read_frame<R: AsyncRead + Unpin>(
@@ -457,10 +499,23 @@ pub async fn run_invite_issuer_tcp<S: AsyncRead + AsyncWrite + Unpin>(
 
     let commit = read_frame(stream, OnboardingFrameStage::PreAuth, ONBOARDING_IO_TIMEOUT).await?;
     let ack = issued.verify_enroll_commit(&commit, &node_cert_der)?;
-    {
+    let confirm_res = {
         let cert_sha = sha256(&node_cert_der);
         let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = s.confirm_invite_enrollment(invite.invite_id, cert_sha, p.now_unix);
+        s.confirm_invite_enrollment(invite.invite_id, cert_sha, p.now_unix)
+    };
+    if let Err(err) = confirm_res {
+        let (code, msg) = error_code_for_store(&err);
+        let _ = write_frame(
+            stream,
+            &OnboardingFrame::Error {
+                code,
+                message: msg.to_owned(),
+            },
+            ONBOARDING_IO_TIMEOUT,
+        )
+        .await;
+        return Err(OnboardingTransportError::Store(err));
     }
     write_frame(stream, &ack, ONBOARDING_IO_TIMEOUT).await?;
     Ok(joiner_node)
@@ -636,10 +691,11 @@ where
     let jconf = guard.waiter.build_joiner_confirm(&sas)?;
     write_frame(stream, &jconf, ONBOARDING_IO_TIMEOUT).await?;
 
-    let cert_resp = read_frame(
+    let cert_resp = read_frame_after_wait(
         stream,
         OnboardingFrameStage::CertResponse,
         SAS_CONFIRM_TIMEOUT,
+        ONBOARDING_IO_TIMEOUT,
     )
     .await?;
     let bundle = ApproveWaiterSession::open_cert_response(&sas, &cert_resp)?;
@@ -724,8 +780,13 @@ where
     .map_err(|_| OnboardingTransportError::Timeout("admin_sas_confirmation"))?
     .ok_or(OnboardingTransportError::Rejected("admin cancelled SAS"))?;
 
-    let joiner_confirm =
-        read_frame(stream, OnboardingFrameStage::PreAuth, SAS_CONFIRM_TIMEOUT).await?;
+    let joiner_confirm = read_frame_after_wait(
+        stream,
+        OnboardingFrameStage::PreAuth,
+        SAS_CONFIRM_TIMEOUT,
+        ONBOARDING_IO_TIMEOUT,
+    )
+    .await?;
     let approved =
         opened.verify_dual_confirmation(&p.expected_joiner, &entered_sas, &joiner_confirm)?;
 
@@ -735,58 +796,86 @@ where
 
     let issue_result: Result<(CertBundlePlaintextV2, Vec<u8>), (OnboardingErrorCode, String)> = {
         let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
-        if !s.can_issue() {
-            Err((
-                OnboardingErrorCode::NotActiveIssuer,
-                "issuer unavailable".to_owned(),
-            ))
-        } else {
-            match build_enrollment_bundle(
-                &s,
-                p.ca_cert_der,
-                p.ca_pem,
-                p.ca_key,
-                p.cluster_description,
-                &joiner_node,
-                &joiner_ed_pub,
-                joiner_enc_pub,
-                p.now_unix,
-            ) {
-                Ok((mut bundle, node_cert_der, issuance_event)) => {
-                    let mut preview = s.issuances().clone();
-                    let _ = preview.insert_verified(
-                        issuance_event.clone(),
-                        &p.ca_key.public_bytes(),
-                        cluster_id,
-                    );
-                    bundle.issuance_event_count = preview.len() as u64;
-                    bundle.issuance_set_hash = preview.set_hash();
-                    match s.persist_approve_enrollment(
-                        p.request_id,
+        match s.lookup_approve_enrollment(
+            p.request_id,
+            &joiner_node,
+            &joiner_ed_pub,
+            &joiner_enc_pub,
+        ) {
+            Ok(Some(existing)) => match CertBundlePlaintextV2::decode(&existing.bundle_cbor) {
+                Ok(bundle) => Ok((bundle, existing.node_cert_der)),
+                Err(_) => Err((
+                    OnboardingErrorCode::Internal,
+                    "corrupt cached bundle".to_owned(),
+                )),
+            },
+            Ok(None) => {
+                if !s.can_issue() {
+                    Err((
+                        OnboardingErrorCode::NotActiveIssuer,
+                        "issuer unavailable".to_owned(),
+                    ))
+                } else {
+                    match build_enrollment_bundle(
+                        &s,
+                        p.ca_cert_der,
+                        p.ca_pem,
+                        p.ca_key,
+                        p.cluster_description,
                         &joiner_node,
-                        joiner_ed_pub,
-                        issuance_event,
-                        &node_cert_der,
+                        &joiner_ed_pub,
+                        joiner_enc_pub,
                         p.now_unix,
                     ) {
-                        Ok(()) => Ok((bundle, node_cert_der)),
-                        Err(e) => {
+                        Ok((mut bundle, node_cert_der, issuance_event)) => {
+                            let mut preview = s.issuances().clone();
+                            let _ = preview.insert_verified(
+                                issuance_event.clone(),
+                                &p.ca_key.public_bytes(),
+                                cluster_id,
+                            );
+                            bundle.issuance_event_count = preview.len() as u64;
+                            bundle.issuance_set_hash = preview.set_hash();
+                            match bundle.encode() {
+                                Ok(bundle_cbor) => match s.persist_approve_enrollment(
+                                    p.request_id,
+                                    &joiner_node,
+                                    joiner_ed_pub,
+                                    joiner_enc_pub,
+                                    issuance_event,
+                                    &node_cert_der,
+                                    &bundle_cbor,
+                                    p.now_unix,
+                                ) {
+                                    Ok(()) => Ok((bundle, node_cert_der)),
+                                    Err(e) => {
+                                        let (code, msg) = error_code_for_store(&e);
+                                        Err((code, msg.to_owned()))
+                                    }
+                                },
+                                Err(_) => Err((
+                                    OnboardingErrorCode::Internal,
+                                    "failed to encode bundle".to_owned(),
+                                )),
+                            }
+                        }
+                        Err(OnboardingTransportError::Store(e)) => {
                             let (code, msg) = error_code_for_store(&e);
                             Err((code, msg.to_owned()))
                         }
+                        Err(OnboardingTransportError::Rejected(msg)) => {
+                            Err((OnboardingErrorCode::NotActiveIssuer, msg.to_owned()))
+                        }
+                        Err(_) => Err((
+                            OnboardingErrorCode::Internal,
+                            "enrollment failed".to_owned(),
+                        )),
                     }
                 }
-                Err(OnboardingTransportError::Store(e)) => {
-                    let (code, msg) = error_code_for_store(&e);
-                    Err((code, msg.to_owned()))
-                }
-                Err(OnboardingTransportError::Rejected(msg)) => {
-                    Err((OnboardingErrorCode::NotActiveIssuer, msg.to_owned()))
-                }
-                Err(_) => Err((
-                    OnboardingErrorCode::Internal,
-                    "enrollment failed".to_owned(),
-                )),
+            }
+            Err(e) => {
+                let (code, msg) = error_code_for_store(&e);
+                Err((code, msg.to_owned()))
             }
         }
     };
@@ -812,10 +901,23 @@ where
 
     let commit = read_frame(stream, OnboardingFrameStage::PreAuth, ONBOARDING_IO_TIMEOUT).await?;
     let ack = issued.verify_enroll_commit(&commit, &node_cert_der)?;
-    {
+    let confirm_res = {
         let cert_sha = sha256(&node_cert_der);
         let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = s.confirm_enrollment_by_cert_sha256(cert_sha, p.now_unix);
+        s.confirm_enrollment_by_cert_sha256(cert_sha, p.now_unix)
+    };
+    if let Err(err) = confirm_res {
+        let (code, msg) = error_code_for_store(&err);
+        let _ = write_frame(
+            stream,
+            &OnboardingFrame::Error {
+                code,
+                message: msg.to_owned(),
+            },
+            ONBOARDING_IO_TIMEOUT,
+        )
+        .await;
+        return Err(OnboardingTransportError::Store(err));
     }
     write_frame(stream, &ack, ONBOARDING_IO_TIMEOUT).await?;
     Ok(joiner_node)

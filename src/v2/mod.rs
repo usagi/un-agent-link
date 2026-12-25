@@ -18,15 +18,15 @@ pub use artifact_journal::{
     ARTIFACT_POST_ANSWER_WINDOW_SECS, ArtifactJournalConfig, ArtifactReconcileReport,
     ArtifactStoreOutcome, DEFAULT_GLOBAL_ARTIFACT_QUOTA, DEFAULT_PER_SENDER_ARTIFACT_QUOTA,
     StagedArtifactHandle, reconcile_artifacts_on_startup, stage_and_commit_artifact,
-    stage_artifact_up_to_rename,
+    stage_and_commit_artifact_shared, stage_artifact_up_to_rename,
 };
 pub use cli_contract::{
     CLI_CONTRACT_VERSION, DoctorV2Report, QueueMetricsSummary, TransportDiagSummary,
     WorkerJsonError, WorkerJsonResponse, build_doctor_v2_report,
 };
 pub use floor::{
-    ExternalFloorMarker, FLOOR_MARKER_VERSION, FloorError, FloorMatch, PendingFloorMarker,
-    read_floor, write_floor_atomic,
+    ExternalFloorMarker, FLOOR_MARKER_VERSION, FloorError, FloorMatch, MAX_FLOOR_DIGESTS,
+    PendingFloorMarker, read_floor, write_floor_atomic,
 };
 pub use mcp_dialects::{
     ChangeKind, ClientDialect, DialectEditResult, DialectError, EditOp, EditOptions, TransportSpec,
@@ -39,8 +39,9 @@ pub use mcp_http::{
 };
 pub use onboarding::{
     ApproveAdminParams, InviteIssuerParams, InviteJoinerParams, ONBOARDING_IO_TIMEOUT,
-    OnboardingTransportError, SAS_CONFIRM_TIMEOUT, read_frame, run_approve_admin_tcp,
-    run_approve_waiter_tcp, run_invite_issuer_tcp, run_invite_joiner_tcp, write_frame,
+    OnboardingTransportError, SAS_CONFIRM_TIMEOUT, read_frame, read_frame_after_wait,
+    run_approve_admin_tcp, run_approve_waiter_tcp, run_invite_issuer_tcp, run_invite_joiner_tcp,
+    write_frame,
 };
 #[cfg(feature = "zenoh")]
 pub use reload::{LiveReloadError, execute_live_reload};
@@ -52,16 +53,18 @@ pub use runtime::{
     StateSyncStepOutcome, V2DaemonRuntime, WorkerHandles, spawn_in_memory_workers,
 };
 pub use saved_sessions::{
-    DEFAULT_SAVED_SESSION_TTL_SECS, MAX_SAVED_SESSIONS, SAVED_SESSIONS_VERSION, SavedSessionEntry,
-    SavedSessionsError, SavedSessionsStore,
+    DEFAULT_SAVED_SESSION_TTL_SECS, MAX_SAVED_SESSIONS, MAX_SLOT_HINT_LEN, MAX_THREAD_ID_LEN,
+    SAVED_SESSIONS_VERSION, SavedSessionEntry, SavedSessionsError, SavedSessionsStore,
 };
 pub use store::{
-    ArtifactMetadataRecord, AskRetryRequest, ConsultationRecord, ConsultationState,
-    DeliverApplyOutcome, DeliveryState, ExistingRenewalRecord, InviteEnrollmentRecord,
-    InviteRecord, IssuerRenewalOutcome, MAX_INBOX_LIST_LIMIT, MAX_OPEN_CONSULTATIONS_PER_SENDER,
-    NodeRenewalRecord, NodeRenewalStage, PendingRenewalRevocation, PersistedReplayOutcome,
-    ProgressApplyOutcome, ProgressRecord, RecoveryCompletion, ReplayCheckResult, RetryOutcome,
-    V2_APPLICATION_ID, V2_SCHEMA_VERSION, V2Store, V2StoreError,
+    ApproveEnrollmentRecord, ArtifactMetadataRecord, AskRetryRequest, ConsultationRecord,
+    ConsultationState, DEFAULT_RECORD_RETENTION_SECS, DeliverApplyOutcome, DeliveryState,
+    ExistingRenewalRecord, InviteEnrollmentRecord, InviteRecord, IssuerRenewalOutcome,
+    MAX_INBOX_LIST_LIMIT, MAX_OPEN_CONSULTATIONS_PER_SENDER, MAX_PERSISTENT_REPLAY_PER_SENDER,
+    NodeRenewalRecord, NodeRenewalStage, OutboxItem, OutboxKind, OutboxState,
+    PendingRenewalRevocation, PersistedReplayOutcome, ProgressApplyOutcome, ProgressRecord,
+    PruneReport, RecoveryCompletion, ReplayCheckResult, RetryOutcome, V2_APPLICATION_ID,
+    V2_SCHEMA_VERSION, V2Store, V2StoreError,
 };
 pub use tokens::{
     AuthenticatedToken, RotationPhase, RotationRecord, TOKEN_STORE_VERSION, TokenError,

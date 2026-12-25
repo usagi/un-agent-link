@@ -1474,3 +1474,158 @@ async fn server_enforces_profile_port_slot_isolation_input_schema_noclobber_and_
 
     handle.shutdown();
 }
+
+#[tokio::test]
+async fn strict_http_parser_thread_id_banner_clear_slot_cap_and_inline_toml() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ed25519Keypair::generate().unwrap();
+    let clock = Arc::new(AtomicU64::new(NOW));
+    let store = V2Store::open(
+        dir.path().join("s2.sqlite3"),
+        dir.path().join("f2.json"),
+        cluster_id(),
+        node("alpha"),
+        ca.public_bytes(),
+        DaemonTrustState::Healthy,
+    )
+    .unwrap();
+    let mut tokens = TokenStore::open(dir.path().join("tokens2.dat")).unwrap();
+    let (_meta, tok) = tokens.issue_token("default", "claude", 0, NOW).unwrap();
+    let saved = SavedSessionsStore::open(dir.path().join("saved2.json")).unwrap();
+    let clock_ref = clock.clone();
+    let mut cfg = McpHttpConfig::loopback_default("default", dir.path().join("artifacts2"));
+    cfg.port = 0;
+    cfg.enforce_bound_port = false;
+    let mut handle = McpHttpServer::bind_ephemeral_for_test(
+        cfg,
+        store,
+        tokens,
+        saved,
+        Arc::new(move || clock_ref.load(Ordering::Relaxed)),
+    )
+    .unwrap();
+    let port = handle.local_addr().port();
+
+    // 1. Strict HTTP parser rejects `Host :`, obs-fold, and `Content-Length: +5`.
+    let r_ws = send_raw(
+        port,
+        format!("POST /mcp HTTP/1.1\r\nHost : 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\n\r\n", tok.as_str()).as_bytes(),
+    ).await;
+    assert_eq!(r_ws.status, 400);
+
+    let r_fold = send_raw(
+        port,
+        format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n folded\r\nAuthorization: Bearer {}\r\nContent-Length: 0\r\n\r\n", tok.as_str()).as_bytes(),
+    ).await;
+    assert_eq!(r_fold.status, 400);
+
+    let r_plus = send_raw(
+        port,
+        format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: +2\r\n\r\n{{}}", tok.as_str()).as_bytes(),
+    ).await;
+    assert_eq!(r_plus.status, 400);
+
+    // 2. Unknown explicit thread_id returns error instead of falling back to default slot.
+    let sid = init_session(port, "/mcp/claude", tok.as_str()).await;
+    let (_, bad_tid) = call_tool(
+        port,
+        "/mcp/claude",
+        tok.as_str(),
+        &sid,
+        "inbox",
+        json!({ "thread_id": "nonexistent-thread" }),
+    )
+    .await;
+    assert_eq!(bad_tid["isError"], true);
+
+    // 3. Explicit banner: "" clears banner instead of restoring saved banner.
+    let (_, set_res) = call_tool(
+        port,
+        "/mcp/claude",
+        tok.as_str(),
+        &sid,
+        "announce",
+        json!({ "banner": "old-banner", "thread_id": "t-clear" }),
+    )
+    .await;
+    assert_eq!(set_res["structuredContent"]["banner"], "old-banner");
+    let (_, clr_res) = call_tool(
+        port,
+        "/mcp/claude",
+        tok.as_str(),
+        &sid,
+        "announce",
+        json!({ "banner": "", "thread_id": "t-clear" }),
+    )
+    .await;
+    assert!(clr_res["structuredContent"]["banner"].is_null());
+
+    // 4. ask reports delivery_state: queued_local when no outbound worker channel is attached.
+    let (_, ask_res) = call_tool(
+        port,
+        "/mcp/claude",
+        tok.as_str(),
+        &sid,
+        "ask",
+        json!({
+            "target_node": "beta",
+            "to_mailbox": "~codex/00000001",
+            "body": "hello"
+        }),
+    )
+    .await;
+    assert_eq!(ask_res["isError"], false);
+    assert_eq!(
+        ask_res["structuredContent"]["delivery_state"],
+        "queued_local"
+    );
+
+    // 5. MAX_SLOTS_PER_SESSION = 32 enforced (default slot counts as 1).
+    let mut hit_limit = false;
+    for i in 0..33 {
+        let (_, r) = call_tool(
+            port,
+            "/mcp/claude",
+            tok.as_str(),
+            &sid,
+            "announce",
+            json!({ "new_session": true, "banner": format!("s{i}") }),
+        )
+        .await;
+        if r["isError"] == true {
+            hit_limit = true;
+            break;
+        }
+    }
+    assert!(hit_limit, "expected MAX_SLOTS_PER_SESSION cap to trigger");
+
+    handle.shutdown();
+
+    // 6. TOML inline mcp_servers table removal.
+    let toml_path = dir.path().join("codex-inline.toml");
+    fs::write(
+        &toml_path,
+        "mcp_servers = { un-agent-link = { url = \"http://127.0.0.1:47890/mcp/codex\", bearer_token_env_var = \"UAL_TOK\" }, other = { command = \"x\", args = [] } }\n",
+    )
+    .unwrap();
+    let res = edit_client_config(
+        ClientDialect::Codex,
+        EditOp::Remove,
+        &toml_path,
+        &TransportSpec::Stdio {
+            command: "un-agent-link".to_owned(),
+            args: Vec::new(),
+        },
+        &EditOptions {
+            profile: "default",
+            agent: "codex",
+            allow_plaintext_in_git: false,
+            token_store: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(res.change, ChangeKind::Removed);
+    let updated = fs::read_to_string(&toml_path).unwrap();
+    assert!(!updated.contains("un-agent-link"));
+    assert!(updated.contains("other"));
+}

@@ -5,15 +5,17 @@
 #![forbid(unsafe_code)]
 
 use crate::v2::artifact_journal::{
-    ArtifactJournalConfig, ArtifactStoreOutcome, stage_and_commit_artifact,
+    ArtifactJournalConfig, ArtifactStoreOutcome, reconcile_artifacts_on_startup,
+    stage_and_commit_artifact_shared,
 };
 use crate::v2::store::{
-    DeliverApplyOutcome, IssuerRenewalOutcome, PersistedReplayOutcome, ProgressApplyOutcome,
-    ReplayCheckResult, V2Store, V2StoreError,
+    DEFAULT_RECORD_RETENTION_SECS, DeliverApplyOutcome, IssuerRenewalOutcome,
+    PersistedReplayOutcome, ProgressApplyOutcome, ReplayCheckResult, V2Store, V2StoreError,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use un_agent_link_protocol::cert::{
     LeafExtV2, LeafIssueParams, VerifiedLeafCert, VerifiedRecipient, issue_leaf_cert,
@@ -28,7 +30,7 @@ use un_agent_link_protocol::envelope::{
 use un_agent_link_protocol::error::VerifiedEnvelopeMeta;
 use un_agent_link_protocol::identity::{ClusterId, MailboxId, NodeName, pubkey_sha256};
 use un_agent_link_protocol::payloads::{
-    DeliverKind, InfoMessageV2, InfoSnapshotV2, RenewResponseV2, StateSyncBundleV2,
+    DeliverKind, InfoMessageV2, InfoSnapshotV2, RenewResponseV2, SessionClaimV2, StateSyncBundleV2,
     StateSyncMessageV2, StateSyncReqV2,
 };
 use un_agent_link_protocol::state::{
@@ -162,6 +164,7 @@ impl PeerDirectory {
     }
 
     /// Update snapshot only if `(snapshot_generation, snapshot_seq)` strictly advances.
+    /// Preserves any previously observed certificate with a higher `cert_seq`.
     pub fn update_snapshot(
         &mut self,
         node: NodeName,
@@ -171,16 +174,23 @@ impl PeerDirectory {
         now_unix: u64,
     ) -> bool {
         let incoming_ord = (snapshot.snapshot_generation, snapshot.snapshot_seq);
-        if let Some(existing) = self.peers.get(&node)
-            && incoming_ord <= (existing.snapshot_generation, existing.snapshot_seq)
-        {
-            return false;
-        }
+        let (keep_cert_der, keep_cert) = if let Some(existing) = self.peers.get(&node) {
+            if incoming_ord <= (existing.snapshot_generation, existing.snapshot_seq) {
+                return false;
+            }
+            if leaf_cert.ext.cert_seq < existing.leaf_cert.ext.cert_seq {
+                (existing.leaf_cert_der.clone(), existing.leaf_cert.clone())
+            } else {
+                (leaf_cert_der, leaf_cert)
+            }
+        } else {
+            (leaf_cert_der, leaf_cert)
+        };
         self.peers.insert(
             node,
             PeerSnapshotRecord {
-                leaf_cert_der,
-                leaf_cert,
+                leaf_cert_der: keep_cert_der,
+                leaf_cert: keep_cert,
                 snapshot_generation: incoming_ord.0,
                 snapshot_seq: incoming_ord.1,
                 last_seen: now_unix,
@@ -225,6 +235,7 @@ pub struct V2DaemonRuntime {
     pub byte_budget: Arc<InFlightByteBudget>,
     pub peers: Arc<RwLock<PeerDirectory>>,
     pub local_mailboxes: Arc<RwLock<BTreeSet<String>>>,
+    local_active_sessions: RwLock<Vec<SessionClaimV2>>,
     snapshot_seq: AtomicU64,
     sse_notifier: RwLock<Option<SseNotifier>>,
 }
@@ -261,9 +272,56 @@ impl V2DaemonRuntime {
             byte_budget: Arc::new(byte_budget),
             peers: Arc::new(RwLock::new(PeerDirectory::new())),
             local_mailboxes: Arc::new(RwLock::new(mailboxes)),
+            local_active_sessions: RwLock::new(Vec::new()),
             snapshot_seq: AtomicU64::new(0),
             sse_notifier: RwLock::new(None),
         }
+    }
+
+    pub fn set_active_sessions(&self, sessions: Vec<SessionClaimV2>) {
+        *self
+            .local_active_sessions
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = sessions;
+    }
+
+    pub fn local_active_sessions(&self) -> Vec<SessionClaimV2> {
+        self.local_active_sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Run crash-recovery and startup hygiene tasks (artifact reconcile, outbox recovery,
+    /// replay cache and expired record pruning).
+    pub fn run_startup_maintenance(&self, now_unix: u64) -> Result<(), V2StoreError> {
+        let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = reconcile_artifacts_on_startup(&mut s, &self.artifact_cfg)?;
+        let _ = s.reset_in_flight_outbox_on_startup(now_unix)?;
+        let _ = s.prune_replay_cache(now_unix)?;
+        let _ =
+            s.prune_expired_records(&self.artifact_cfg, now_unix, DEFAULT_RECORD_RETENTION_SECS)?;
+        Ok(())
+    }
+
+    /// Run periodic background maintenance (expiry sweeps, revocation pruning,
+    /// overdue renewal revocations, replay cache & retention pruning).
+    pub fn run_periodic_maintenance(&self, now_unix: u64) -> Result<(), V2StoreError> {
+        {
+            let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = s.expire_consultations(now_unix)?;
+            if s.trust_state() != DaemonTrustState::RecoverySyncOnly {
+                let _ = s.prune_expired_revocations(now_unix)?;
+            }
+            let _ = s.prune_replay_cache(now_unix)?;
+            let _ = s.prune_expired_records(
+                &self.artifact_cfg,
+                now_unix,
+                DEFAULT_RECORD_RETENTION_SECS,
+            )?;
+        }
+        let _ = self.process_due_renewal_revocations(now_unix)?;
+        Ok(())
     }
 
     pub fn set_sse_notifier(&self, notifier: SseNotifier) {
@@ -368,7 +426,7 @@ impl V2DaemonRuntime {
             node_description,
             tags,
             fixed_mailboxes,
-            active_sessions: Vec::new(),
+            active_sessions: self.local_active_sessions(),
             revocation_entry_count: rev_count,
             revocation_set_hash: rev_hash,
             issuance_event_count: iss_count,
@@ -535,8 +593,11 @@ impl V2DaemonRuntime {
         let ok = match opened.payload {
             PayloadV2::Info(info) => match *info {
                 InfoMessageV2::Snapshot(snap) if snap.validate_for_put().is_ok() => {
+                    let sender_cert_sha = sha256(&opened.envelope.sender_cert_der);
                     {
                         let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = s.confirm_enrollment_by_cert_sha256(sender_cert_sha, now_unix);
+                        s.issuances_mut().observe_leaf(&opened.sender_cert);
                         if let Some(ie) = snap.issuer_epoch.clone() {
                             let _ = s.insert_issuer_epoch(ie);
                         }
@@ -670,11 +731,27 @@ impl V2DaemonRuntime {
         }
         let hashes_match = s.revocations().set_hash() == bundle.rev_set_hash
             && s.issuances().set_hash() == bundle.iss_set_hash;
-        if hashes_match
+        let pruned_hashes_match = if hashes_match {
+            true
+        } else {
+            let mut pruned_copy = s.revocations().clone();
+            let _ = pruned_copy.prune(now_unix, s.issuances());
+            pruned_copy.set_hash() == bundle.rev_set_hash
+                && s.issuances().set_hash() == bundle.iss_set_hash
+        };
+        let full_scan_converged = sent_req.rev_after_digest.is_none()
+            && sent_req.iss_after_digest.is_none()
             && !validated.rev_has_more
             && !validated.iss_has_more
             && validated.page_error.is_none()
-        {
+            && inserted_revocations == 0
+            && inserted_issuances == 0
+            && (hashes_match || pruned_hashes_match);
+        let exact_final_page = hashes_match
+            && !validated.rev_has_more
+            && !validated.iss_has_more
+            && validated.page_error.is_none();
+        if exact_final_page || full_scan_converged {
             s.mark_verified_sync_completed()?;
         }
         Ok(StateSyncStepOutcome {
@@ -684,7 +761,7 @@ impl V2DaemonRuntime {
             iss_has_more: validated.iss_has_more,
             next_rev_cursor: validated.last_rev_digest,
             next_iss_cursor: validated.last_iss_digest,
-            hashes_match,
+            hashes_match: hashes_match || pruned_hashes_match,
             had_page_error: validated.page_error.is_some(),
         })
     }
@@ -807,6 +884,7 @@ impl V2DaemonRuntime {
             let check = {
                 let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
                 let _ = s.confirm_enrollment_by_cert_sha256(sender_cert_sha, now_unix);
+                s.issuances_mut().observe_leaf(&opened.sender_cert);
                 s.check_or_insert_replay(
                     &sender,
                     expected_purpose.code(),
@@ -869,6 +947,7 @@ impl V2DaemonRuntime {
         } else {
             let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
             let _ = s.confirm_enrollment_by_cert_sha256(sender_cert_sha, now_unix);
+            s.issuances_mut().observe_leaf(&opened.sender_cert);
         }
 
         match opened.payload {
@@ -1130,10 +1209,9 @@ impl V2DaemonRuntime {
                     .unwrap_or_else(|e| e.into_inner())
                     .local_node
                     .clone();
-                let res = {
-                    let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
-                    let asker = if s
-                        .get_consultation(&local, &art.request_id)
+                let asker = {
+                    let s = self.store.lock().unwrap_or_else(|e| e.into_inner());
+                    if s.get_consultation(&local, &art.request_id)
                         .ok()
                         .flatten()
                         .is_some()
@@ -1141,16 +1219,16 @@ impl V2DaemonRuntime {
                         local.clone()
                     } else {
                         sender.clone()
-                    };
-                    stage_and_commit_artifact(
-                        &mut s,
-                        &self.artifact_cfg,
-                        &sender,
-                        &asker,
-                        &art,
-                        now_unix,
-                    )
+                    }
                 };
+                let res = stage_and_commit_artifact_shared(
+                    &self.store,
+                    &self.artifact_cfg,
+                    &sender,
+                    &asker,
+                    &art,
+                    now_unix,
+                );
                 let (status, subcode, detail) = match res {
                     Ok(ArtifactStoreOutcome::Committed(d)) => (
                         AckStatus::Ok,
@@ -1173,6 +1251,7 @@ impl V2DaemonRuntime {
                     }
                     Ok(ArtifactStoreOutcome::InProgress)
                     | Err(V2StoreError::Database(_))
+                    | Err(V2StoreError::Floor(_))
                     | Err(V2StoreError::Io(_)) => {
                         (AckStatus::Overloaded, AckSubcode::None, Vec::new())
                     }
@@ -1279,7 +1358,12 @@ impl V2DaemonRuntime {
         // Check existing renewal by (sender, old_cert_serial) BEFORE minting a new cert serial!
         match s.lookup_issuer_renewal(sender, old_leaf.serial) {
             Ok(Some(existing)) => {
-                if existing.renewal_id == req.renewal_id
+                if existing.state == "new_serial_revoked" {
+                    if existing.renewal_id == req.renewal_id {
+                        return (AckStatus::Rejected, AckSubcode::RequestClosed, Vec::new());
+                    }
+                    // Replacement renewal with a fresh renewal_id is allowed after expiry (§7.4).
+                } else if existing.renewal_id == req.renewal_id
                     && existing.new_ed25519_pubkey == req.new_ed25519_pubkey
                     && existing.new_enc_x25519_pub == req.new_enc_x25519_pub
                 {
@@ -1288,8 +1372,9 @@ impl V2DaemonRuntime {
                         AckSubcode::None,
                         existing.response_cbor,
                     );
+                } else {
+                    return (AckStatus::Invalid, AckSubcode::IdConflict, Vec::new());
                 }
-                return (AckStatus::Invalid, AckSubcode::IdConflict, Vec::new());
             }
             Ok(None) => {}
             Err(_) => return (AckStatus::Overloaded, AckSubcode::None, Vec::new()),
@@ -1379,9 +1464,9 @@ impl V2DaemonRuntime {
             Err(V2StoreError::RenewalConflict) => {
                 (AckStatus::Invalid, AckSubcode::IdConflict, Vec::new())
             }
-            Err(V2StoreError::Database(_)) | Err(V2StoreError::Io(_)) => {
-                (AckStatus::Overloaded, AckSubcode::None, Vec::new())
-            }
+            Err(V2StoreError::Database(_))
+            | Err(V2StoreError::Floor(_))
+            | Err(V2StoreError::Io(_)) => (AckStatus::Overloaded, AckSubcode::None, Vec::new()),
             Err(_) => (AckStatus::Rejected, AckSubcode::None, Vec::new()),
         }
     }
@@ -1402,15 +1487,19 @@ impl V2DaemonRuntime {
         };
         let ca_key = Ed25519Keypair::from_seed(ca_seed);
         let mut s = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        if !s.can_issue() {
+            return Ok(0);
+        }
         let due = s.due_renewal_revocations(now_unix)?;
         let mut count = 0usize;
+        let mut first_err: Option<V2StoreError> = None;
         for item in due {
             let reason = if item.target_is_new_serial {
                 "uncommitted renewal certificate expired"
             } else {
                 "renewed predecessor certificate"
             };
-            let entry = RevocationEntryV2::sign(
+            let entry = match RevocationEntryV2::sign(
                 &ca_key,
                 cluster_id,
                 RevocationScope::Certificate,
@@ -1421,14 +1510,33 @@ impl V2DaemonRuntime {
                 now_unix,
                 reason.to_owned(),
                 item.target_cert_not_after,
-            )?;
-            s.mark_renewal_revoked(
+            ) {
+                Ok(e) => e,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e.into());
+                    }
+                    continue;
+                }
+            };
+            match s.mark_renewal_revoked(
                 &item.node_name,
                 item.old_cert_serial,
                 item.target_is_new_serial,
                 entry,
-            )?;
-            count += 1;
+            ) {
+                Ok(()) => count += 1,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if count == 0
+            && let Some(err) = first_err
+        {
+            return Err(err);
         }
         Ok(count)
     }
@@ -1465,11 +1573,24 @@ impl V2DaemonRuntime {
                 subcode,
                 detail_cbor: detail_cbor.clone(),
             };
-            let _ = self
+            let persist_res = self
                 .store
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .store_replay_outcome(&meta.sender_node, meta.purpose.code(), meta.nonce, &outcome);
+            if persist_res.is_err() {
+                self.replay_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .cancel(permit);
+                return self.emit_signed_ack(
+                    meta,
+                    AckStatus::Overloaded,
+                    AckSubcode::None,
+                    Vec::new(),
+                    now_unix,
+                );
+            }
         }
         self.replay_cache
             .lock()
@@ -1539,24 +1660,39 @@ impl Drop for WorkerHandles {
     }
 }
 
-fn dispatch_inbound_item(runtime: Arc<V2DaemonRuntime>, item: InboundItem, now_unix: u64) {
-    tokio::task::spawn_blocking(move || match item {
-        InboundItem::Publication(pub_item) => {
-            if pub_item.key.purpose() == Purpose::Info {
-                let _ = runtime.handle_inbound_info_put(&pub_item.payload, now_unix);
+const WORKER_LIMIT_CONTROL: usize = 4;
+const WORKER_LIMIT_DELIVER: usize = 8;
+const WORKER_LIMIT_ARTIFACT: usize = 2;
+const WORKER_LIMIT_ADMIN_AND_SYNC: usize = 4;
+
+fn dispatch_inbound_item(
+    runtime: Arc<V2DaemonRuntime>,
+    item: InboundItem,
+    now_unix: u64,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        match item {
+            InboundItem::Publication(pub_item) => {
+                if pub_item.key.purpose() == Purpose::Info {
+                    let _ = runtime.handle_inbound_info_put(&pub_item.payload, now_unix);
+                }
             }
-        }
-        InboundItem::Query(query) => {
-            let purpose = query.key.purpose();
-            let action = runtime.handle_inbound_query(purpose, &query.payload, now_unix);
-            if let InboundAction::ReplyBytes(bytes) = action {
-                let _ = query.reply.send(bytes);
+            InboundItem::Query(query) => {
+                let purpose = query.key.purpose();
+                let action = runtime.handle_inbound_query(purpose, &query.payload, now_unix);
+                if let InboundAction::ReplyBytes(bytes) = action {
+                    let _ = query.reply.send(bytes);
+                }
             }
         }
     });
 }
 
 /// Spawn 4 isolated inbound worker tasks bound to an `InMemoryNode` (works without `zenoh` feature).
+/// Each lane acquires its bounded concurrency permit BEFORE dequeueing the next item so
+/// backpressure propagates directly into `InboundQueues`.
 pub fn spawn_in_memory_workers(
     node: Arc<InMemoryNode>,
     runtime: Arc<V2DaemonRuntime>,
@@ -1565,33 +1701,61 @@ pub fn spawn_in_memory_workers(
     let mut tasks = Vec::with_capacity(4);
     {
         let (n, r, c) = (node.clone(), runtime.clone(), clock.clone());
+        let sem = Arc::new(Semaphore::new(WORKER_LIMIT_CONTROL));
         tasks.push(tokio::spawn(async move {
-            while let Some(item) = n.recv_control().await {
-                dispatch_inbound_item(r.clone(), item.item, c());
+            loop {
+                let Ok(permit) = sem.clone().acquire_owned().await else {
+                    break;
+                };
+                let Some(item) = n.recv_control().await else {
+                    break;
+                };
+                dispatch_inbound_item(r.clone(), item.item, c(), permit);
             }
         }));
     }
     {
         let (n, r, c) = (node.clone(), runtime.clone(), clock.clone());
+        let sem = Arc::new(Semaphore::new(WORKER_LIMIT_DELIVER));
         tasks.push(tokio::spawn(async move {
-            while let Some(item) = n.recv_deliver().await {
-                dispatch_inbound_item(r.clone(), item.item, c());
+            loop {
+                let Ok(permit) = sem.clone().acquire_owned().await else {
+                    break;
+                };
+                let Some(item) = n.recv_deliver().await else {
+                    break;
+                };
+                dispatch_inbound_item(r.clone(), item.item, c(), permit);
             }
         }));
     }
     {
         let (n, r, c) = (node.clone(), runtime.clone(), clock.clone());
+        let sem = Arc::new(Semaphore::new(WORKER_LIMIT_ARTIFACT));
         tasks.push(tokio::spawn(async move {
-            while let Some(item) = n.recv_artifact().await {
-                dispatch_inbound_item(r.clone(), item.item, c());
+            loop {
+                let Ok(permit) = sem.clone().acquire_owned().await else {
+                    break;
+                };
+                let Some(item) = n.recv_artifact().await else {
+                    break;
+                };
+                dispatch_inbound_item(r.clone(), item.item, c(), permit);
             }
         }));
     }
     {
         let (n, r, c) = (node, runtime, clock);
+        let sem = Arc::new(Semaphore::new(WORKER_LIMIT_ADMIN_AND_SYNC));
         tasks.push(tokio::spawn(async move {
-            while let Some(item) = n.recv_admin_and_sync().await {
-                dispatch_inbound_item(r.clone(), item.item, c());
+            loop {
+                let Ok(permit) = sem.clone().acquire_owned().await else {
+                    break;
+                };
+                let Some(item) = n.recv_admin_and_sync().await else {
+                    break;
+                };
+                dispatch_inbound_item(r.clone(), item.item, c(), permit);
             }
         }));
     }
@@ -1599,6 +1763,8 @@ pub fn spawn_in_memory_workers(
 }
 
 /// Spawn 4 isolated inbound worker tasks bound to real Zenoh `InboundReceivers`.
+/// Each lane acquires its bounded concurrency permit BEFORE dequeueing the next item so
+/// backpressure propagates directly into `InboundQueues`.
 #[cfg(feature = "zenoh")]
 pub fn spawn_zenoh_workers(
     receivers: un_agent_link_zenoh::InboundReceivers,
@@ -1609,33 +1775,61 @@ pub fn spawn_zenoh_workers(
     let mut tasks = Vec::with_capacity(4);
     {
         let (n, r, c) = (rx.clone(), runtime.clone(), clock.clone());
+        let sem = Arc::new(Semaphore::new(WORKER_LIMIT_CONTROL));
         tasks.push(tokio::spawn(async move {
-            while let Some(item) = n.recv_control().await {
-                dispatch_inbound_item(r.clone(), item.item, c());
+            loop {
+                let Ok(permit) = sem.clone().acquire_owned().await else {
+                    break;
+                };
+                let Some(item) = n.recv_control().await else {
+                    break;
+                };
+                dispatch_inbound_item(r.clone(), item.item, c(), permit);
             }
         }));
     }
     {
         let (n, r, c) = (rx.clone(), runtime.clone(), clock.clone());
+        let sem = Arc::new(Semaphore::new(WORKER_LIMIT_DELIVER));
         tasks.push(tokio::spawn(async move {
-            while let Some(item) = n.recv_deliver().await {
-                dispatch_inbound_item(r.clone(), item.item, c());
+            loop {
+                let Ok(permit) = sem.clone().acquire_owned().await else {
+                    break;
+                };
+                let Some(item) = n.recv_deliver().await else {
+                    break;
+                };
+                dispatch_inbound_item(r.clone(), item.item, c(), permit);
             }
         }));
     }
     {
         let (n, r, c) = (rx.clone(), runtime.clone(), clock.clone());
+        let sem = Arc::new(Semaphore::new(WORKER_LIMIT_ARTIFACT));
         tasks.push(tokio::spawn(async move {
-            while let Some(item) = n.recv_artifact().await {
-                dispatch_inbound_item(r.clone(), item.item, c());
+            loop {
+                let Ok(permit) = sem.clone().acquire_owned().await else {
+                    break;
+                };
+                let Some(item) = n.recv_artifact().await else {
+                    break;
+                };
+                dispatch_inbound_item(r.clone(), item.item, c(), permit);
             }
         }));
     }
     {
         let (n, r, c) = (rx, runtime, clock);
+        let sem = Arc::new(Semaphore::new(WORKER_LIMIT_ADMIN_AND_SYNC));
         tasks.push(tokio::spawn(async move {
-            while let Some(item) = n.recv_admin_and_sync().await {
-                dispatch_inbound_item(r.clone(), item.item, c());
+            loop {
+                let Ok(permit) = sem.clone().acquire_owned().await else {
+                    break;
+                };
+                let Some(item) = n.recv_admin_and_sync().await else {
+                    break;
+                };
+                dispatch_inbound_item(r.clone(), item.item, c(), permit);
             }
         }));
     }

@@ -8,6 +8,7 @@ use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use un_agent_link_protocol::crypto::{random_bytes, sha256};
 use un_agent_link_protocol::identity::{NodeName, SafeFilename, to_lower_hex};
 use un_agent_link_protocol::payloads::{ArtifactAckDetailV2, ArtifactV2};
@@ -116,20 +117,19 @@ fn reserve_artifact_row(
         .connection_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-    let existing: Option<(Vec<u8>, String, String)> = tx
+    let existing: Option<(String, Vec<u8>, String, i64, String)> = tx
         .query_row(
-            "SELECT sha256, opaque_name, state FROM artifacts
-             WHERE sender_node = ?1 AND asker_node = ?2 AND request_id = ?3 AND safe_filename = ?4",
+            "SELECT sender_node, sha256, opaque_name, size_bytes, state FROM artifacts
+             WHERE asker_node = ?1 AND request_id = ?2 AND safe_filename = ?3",
             params![
-                sender_node.as_str(),
                 asker_node.as_str(),
                 artifact.request_id.as_str(),
                 artifact.safe_filename.as_str(),
             ],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    if let Some((stored_sha_raw, opaque_name, state)) = existing {
+    if let Some((stored_sender, stored_sha_raw, opaque_name, stored_size_i64, state)) = existing {
         let stored_sha: [u8; 32] = stored_sha_raw
             .try_into()
             .map_err(|_| V2StoreError::Corrupt("bad stored artifact sha256"))?;
@@ -145,6 +145,43 @@ fn reserve_artifact_row(
                     sha256: stored_sha,
                 },
             )));
+        }
+        if state == "file_ready" {
+            let final_path = cfg.root_dir.join(&opaque_name);
+            let valid_on_disk = match (
+                u64::try_from(stored_size_i64).ok(),
+                fs::symlink_metadata(&final_path),
+            ) {
+                (Some(exp_size), Ok(meta))
+                    if meta.is_file()
+                        && !meta.file_type().is_symlink()
+                        && meta.len() == exp_size =>
+                {
+                    fs::read(&final_path).is_ok_and(|bytes| sha256(&bytes) == stored_sha)
+                }
+                _ => false,
+            };
+            if valid_on_disk {
+                tx.execute(
+                    "UPDATE artifacts SET state = 'committed', temp_name = NULL
+                     WHERE sender_node = ?1 AND asker_node = ?2 AND request_id = ?3 AND safe_filename = ?4",
+                    params![
+                        stored_sender,
+                        asker_node.as_str(),
+                        artifact.request_id.as_str(),
+                        artifact.safe_filename.as_str(),
+                    ],
+                )?;
+                tx.commit()?;
+                let relative_name = SafeFilename::parse(&opaque_name)
+                    .map_err(|_| V2StoreError::Corrupt("bad opaque artifact filename"))?;
+                return Ok(ReserveResult::Early(ArtifactStoreOutcome::Committed(
+                    ArtifactAckDetailV2 {
+                        relative_name,
+                        sha256: stored_sha,
+                    },
+                )));
+            }
         }
         return Ok(ReserveResult::Early(ArtifactStoreOutcome::InProgress));
     }
@@ -318,6 +355,128 @@ pub fn stage_artifact_up_to_rename(
         request_id: artifact.request_id.as_str().to_owned(),
         safe_filename: artifact.safe_filename.as_str().to_owned(),
         opaque_name,
+        sha256: artifact.sha256,
+    }))
+}
+
+/// Atomically reserve (short lock), write/fsync/rename/dir-fsync (zero lock), and commit
+/// (short lock) an inbound `ArtifactV2` without blocking concurrent queues on disk I/O.
+pub fn stage_and_commit_artifact_shared(
+    store: &Mutex<V2Store>,
+    cfg: &ArtifactJournalConfig,
+    sender_node: &NodeName,
+    asker_node: &NodeName,
+    artifact: &ArtifactV2,
+    now_unix: u64,
+) -> Result<ArtifactStoreOutcome, V2StoreError> {
+    artifact.validate()?;
+    ensure_safe_root_dir(&cfg.root_dir)?;
+
+    let (opaque_name, temp_name) = {
+        let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+        match reserve_artifact_row(&mut s, cfg, sender_node, asker_node, artifact, now_unix)? {
+            ReserveResult::Early(outcome) => return Ok(outcome),
+            ReserveResult::Reserved {
+                opaque_name,
+                temp_name,
+            } => {
+                s.connection_mut().execute(
+                    "UPDATE artifacts SET state = 'writing'
+                     WHERE sender_node = ?1 AND asker_node = ?2 AND request_id = ?3 AND safe_filename = ?4",
+                    params![
+                        sender_node.as_str(),
+                        asker_node.as_str(),
+                        artifact.request_id.as_str(),
+                        artifact.safe_filename.as_str(),
+                    ],
+                )?;
+                (opaque_name, temp_name)
+            }
+        }
+    };
+
+    let temp_path = cfg.root_dir.join(&temp_name);
+    let final_path = cfg.root_dir.join(&opaque_name);
+    let io_res: Result<(), V2StoreError> = (|| {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&temp_path)?;
+        f.write_all(&artifact.content)?;
+        f.sync_all()?;
+        drop(f);
+        if fs::symlink_metadata(&final_path).is_ok() {
+            return Err(V2StoreError::Corrupt(
+                "opaque final artifact path already exists",
+            ));
+        }
+        fs::rename(&temp_path, &final_path)?;
+        #[cfg(unix)]
+        {
+            File::open(&cfg.root_dir)?.sync_all()?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = io_res {
+        remove_file_if_present(&temp_path);
+        remove_file_if_present(&final_path);
+        let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = s.connection_mut().execute(
+            "DELETE FROM artifacts
+             WHERE sender_node = ?1 AND asker_node = ?2 AND request_id = ?3 AND safe_filename = ?4",
+            params![
+                sender_node.as_str(),
+                asker_node.as_str(),
+                artifact.request_id.as_str(),
+                artifact.safe_filename.as_str(),
+            ],
+        );
+        return Err(err);
+    }
+
+    let commit_res = {
+        let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = s
+            .connection_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE artifacts SET state = 'committed', temp_name = NULL
+             WHERE sender_node = ?1 AND asker_node = ?2 AND request_id = ?3 AND safe_filename = ?4",
+            params![
+                sender_node.as_str(),
+                asker_node.as_str(),
+                artifact.request_id.as_str(),
+                artifact.safe_filename.as_str(),
+            ],
+        )?;
+        tx.commit()
+    };
+    if let Err(err) = commit_res {
+        // Leave `final_path` in place so startup reconciliation promotes it if valid,
+        // or mark `file_ready` best-effort.
+        let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = s.connection_mut().execute(
+            "UPDATE artifacts SET state = 'file_ready'
+             WHERE sender_node = ?1 AND asker_node = ?2 AND request_id = ?3 AND safe_filename = ?4",
+            params![
+                sender_node.as_str(),
+                asker_node.as_str(),
+                artifact.request_id.as_str(),
+                artifact.safe_filename.as_str(),
+            ],
+        );
+        return Err(V2StoreError::Database(err));
+    }
+
+    let relative_name = SafeFilename::parse(&opaque_name)
+        .map_err(|_| V2StoreError::Corrupt("bad opaque artifact filename"))?;
+    Ok(ArtifactStoreOutcome::Committed(ArtifactAckDetailV2 {
+        relative_name,
         sha256: artifact.sha256,
     }))
 }

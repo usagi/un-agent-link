@@ -272,19 +272,19 @@ fn external_floor_detects_db_deletion_and_rollback() {
         assert_eq!(s.revocation_floor(), 2);
         // Recovery cannot complete while below floor or without verified sync flag.
         assert!(matches!(
-            s.complete_recovery_sync(false),
+            s.complete_recovery_sync(false, NOW),
             Err(V2StoreError::TrustStateViolation(_))
         ));
         // Inserting both entries satisfies floor; without verified sync it still refuses.
         s.insert_revocation(rev_a.clone(), NOW).unwrap();
         s.insert_revocation(rev_b.clone(), NOW).unwrap();
         assert!(matches!(
-            s.complete_recovery_sync(false),
+            s.complete_recovery_sync(false, NOW),
             Err(V2StoreError::TrustStateViolation(_))
         ));
         s.mark_verified_sync_completed().unwrap();
         assert_eq!(
-            s.complete_recovery_sync(false).unwrap(),
+            s.complete_recovery_sync(false, NOW).unwrap(),
             RecoveryCompletion::Recovered
         );
         assert_eq!(s.trust_state(), DaemonTrustState::Healthy);
@@ -1272,7 +1272,7 @@ fn pre_prune_backup_rollback_and_missing_floor_enter_recovery() {
             Err(V2StoreError::TrustStateViolation(_))
         ));
         assert!(matches!(
-            s.complete_recovery_sync(false),
+            s.complete_recovery_sync(false, NOW),
             Err(V2StoreError::TrustStateViolation(_))
         ));
     }
@@ -1350,6 +1350,7 @@ fn two_phase_floor_crash_after_db_commit_finalizes_pending() {
         un_agent_link_protocol::state::RevocationSet::new().set_hash(),
         un_agent_link_protocol::state::IssuanceSet::new().set_hash(),
         None,
+        Vec::new(),
         Some(PendingFloorMarker::new(
             post_gen,
             1,
@@ -1357,6 +1358,7 @@ fn two_phase_floor_crash_after_db_commit_finalizes_pending() {
             post_rev_hash,
             post_iss_hash,
             None,
+            Vec::new(),
         )),
     );
     write_floor_atomic(&floor, &stale_marker).unwrap();
@@ -1517,4 +1519,246 @@ fn deliver_mailbox_not_found_per_sender_open_cap_and_inbox_limit() {
     // list_inbox_for_mailbox is bounded to MAX_INBOX_LIST_LIMIT (100).
     let inbox = s.list_inbox_for_mailbox(&mb("codex"), NOW).unwrap();
     assert_eq!(inbox.len() as i64, MAX_INBOX_LIST_LIMIT);
+}
+
+#[test]
+fn replacement_renewal_after_new_serial_revoked_and_deterministic_ttl() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ed25519Keypair::generate().unwrap();
+    let mut s = open_fresh(&dir, &ca, "alpha-admin", DaemonTrustState::Healthy);
+    s.mark_initialized().unwrap();
+
+    let old_ser = serial(40);
+    let iss1 = make_issuance(&ca, "node-r", 41, 1, NOW + 86_400);
+    let rid1 = [0x11; 16];
+    let sha1 = [0x21; 32];
+    assert_eq!(
+        s.record_issuer_renewal(
+            &node("node-r"),
+            old_ser,
+            NOW + 10_000,
+            rid1,
+            iss1,
+            sha1,
+            [0x31; 32],
+            [0x41; 32],
+            b"resp1",
+            NOW,
+        )
+        .unwrap(),
+        un_agent_link::v2::IssuerRenewalOutcome::Issued
+    );
+
+    // Commit at or past issued_at + 3_600 s MUST be rejected deterministically before sweep.
+    assert!(matches!(
+        s.record_issuer_renewal_commit(&node("node-r"), rid1, sha1, NOW + 3_600),
+        Err(V2StoreError::InvalidInput(_))
+    ));
+
+    // Expire and revoke the uncommitted new_cert_serial.
+    let due = s.due_renewal_revocations(NOW + 3_600).unwrap();
+    assert_eq!(due.len(), 1);
+    assert!(due[0].target_is_new_serial);
+    let rev = RevocationEntryV2::sign(
+        &ca,
+        cluster_id(),
+        RevocationScope::Certificate,
+        node("node-r"),
+        None,
+        Some(due[0].target_cert_serial),
+        node("alpha-admin"),
+        NOW + 3_601,
+        "expired uncommitted".to_owned(),
+        due[0].target_cert_not_after,
+    )
+    .unwrap();
+    s.mark_renewal_revoked(&node("node-r"), old_ser, true, rev)
+        .unwrap();
+
+    // Replaying the expired renewal_id MUST fail.
+    let iss_replay = make_issuance(&ca, "node-r", 42, 1, NOW + 90_000);
+    assert!(matches!(
+        s.record_issuer_renewal(
+            &node("node-r"),
+            old_ser,
+            NOW + 10_000,
+            rid1,
+            iss_replay.clone(),
+            [0x22; 32],
+            [0x32; 32],
+            [0x42; 32],
+            b"resp-replay",
+            NOW + 3_602,
+        ),
+        Err(V2StoreError::InvalidInput(_))
+    ));
+
+    // Replacement renewal with a fresh renewal_id succeeds and archives the expired record.
+    let rid2 = [0x99; 16];
+    assert_eq!(
+        s.record_issuer_renewal(
+            &node("node-r"),
+            old_ser,
+            NOW + 10_000,
+            rid2,
+            iss_replay,
+            [0x22; 32],
+            [0x32; 32],
+            [0x42; 32],
+            b"resp2",
+            NOW + 3_602,
+        )
+        .unwrap(),
+        un_agent_link::v2::IssuerRenewalOutcome::Issued
+    );
+    let raw_db = Connection::open(dir.path().join("ual-v2.sqlite3")).unwrap();
+    let hist_count: i64 = raw_db
+        .query_row("SELECT COUNT(*) FROM issuer_renewal_history", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(hist_count, 1);
+}
+
+#[test]
+fn fair_inbox_durable_outbox_shared_artifact_uniqueness_and_prune() {
+    let dir = tempfile::tempdir().unwrap();
+    let art_cfg = ArtifactJournalConfig::new(dir.path().join("artifacts"));
+    let ca = Ed25519Keypair::generate().unwrap();
+    let mut s = open_fresh(&dir, &ca, "node-a", DaemonTrustState::Healthy);
+    s.mark_initialized().unwrap();
+
+    let mut allowed = BTreeSet::new();
+    allowed.insert(mb("codex").as_str().to_owned());
+
+    // Flood from node-b (3 asks) + 1 ask from node-c (later timestamp).
+    for i in 0..3u64 {
+        let mut tid = [0u8; 16];
+        tid[15] = i as u8 + 1;
+        let ask = DeliverV2 {
+            kind: DeliverKind::Ask,
+            transfer_id: tid,
+            request_id: rid(&format!("{:032x}", 100 + i)),
+            from_mailbox_id: mb("claude"),
+            to_mailbox_id: mb("codex"),
+            body_utf8: format!("b{i}"),
+            consultation_expires_at: NOW + 600,
+            from_banner: None,
+        };
+        assert_eq!(
+            s.apply_inbound_deliver(
+                &node("node-b"),
+                &node("node-a"),
+                &ask,
+                &allowed,
+                NOW + i,
+                NOW + i,
+            )
+            .unwrap(),
+            DeliverApplyOutcome::Applied
+        );
+    }
+    let ask_c = DeliverV2 {
+        kind: DeliverKind::Ask,
+        transfer_id: [0xC1; 16],
+        request_id: rid("ccccccccccccccccccccccccccccccc1"),
+        from_mailbox_id: mb("claude"),
+        to_mailbox_id: mb("codex"),
+        body_utf8: "c0".to_owned(),
+        consultation_expires_at: NOW + 600,
+        from_banner: None,
+    };
+    s.apply_inbound_deliver(
+        &node("node-c"),
+        &node("node-a"),
+        &ask_c,
+        &allowed,
+        NOW + 10,
+        NOW + 10,
+    )
+    .unwrap();
+
+    // Round-robin fairness: first 2 items include BOTH node-b and node-c.
+    let top2 = s
+        .list_inbox_for_mailbox_paged(&mb("codex"), NOW + 10, 2, None)
+        .unwrap();
+    let senders: BTreeSet<&str> = top2.iter().map(|c| c.asker_node.as_str()).collect();
+    assert!(senders.contains("node-b"));
+    assert!(senders.contains("node-c"));
+
+    // Outbox lifecycle: local ask inserts pending outbox row -> claim -> reset -> claim -> deliver.
+    let local_rid = rid("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1");
+    s.create_local_ask_with_retry(un_agent_link::v2::AskRetryRequest {
+        profile: "default",
+        agent: "codex",
+        retry_key: None,
+        request_id: &local_rid,
+        transfer_id: [0xA1; 16],
+        target_node: &node("node-b"),
+        from_mailbox_id: &mb("codex"),
+        to_mailbox_id: &mb("claude"),
+        body_utf8: "hi",
+        from_banner: None,
+        ttl_secs: 60,
+        now_unix: NOW,
+    })
+    .unwrap();
+    let claimed = s.claim_due_outbox(10, NOW).unwrap();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].state, un_agent_link::v2::OutboxState::InFlight);
+    assert_eq!(s.reset_in_flight_outbox_on_startup(NOW + 1).unwrap(), 1);
+    let reclaimed = s.claim_due_outbox(10, NOW + 1).unwrap();
+    assert_eq!(reclaimed.len(), 1);
+    assert_eq!(reclaimed[0].attempts, 2);
+    assert!(s.mark_outbox_delivered(reclaimed[0].id, NOW + 2).unwrap());
+
+    // Consultation-wide artifact uniqueness across participants (asker vs target).
+    let art_data = b"artifact-one".to_vec();
+    let art1 = ArtifactV2 {
+        request_id: local_rid.clone(),
+        safe_filename: SafeFilename::parse("shared.txt").unwrap(),
+        sha256: sha256(&art_data),
+        content: art_data,
+    };
+    let art_other_data = b"artifact-two".to_vec();
+    let art2 = ArtifactV2 {
+        request_id: local_rid.clone(),
+        safe_filename: SafeFilename::parse("shared.txt").unwrap(),
+        sha256: sha256(&art_other_data),
+        content: art_other_data,
+    };
+    let shared_store = std::sync::Mutex::new(s);
+    assert!(matches!(
+        un_agent_link::v2::stage_and_commit_artifact_shared(
+            &shared_store,
+            &art_cfg,
+            &node("node-a"),
+            &node("node-a"),
+            &art1,
+            NOW,
+        )
+        .unwrap(),
+        ArtifactStoreOutcome::Committed(_)
+    ));
+    assert_eq!(
+        un_agent_link::v2::stage_and_commit_artifact_shared(
+            &shared_store,
+            &art_cfg,
+            &node("node-b"),
+            &node("node-a"),
+            &art2,
+            NOW,
+        )
+        .unwrap(),
+        ArtifactStoreOutcome::IdConflict
+    );
+
+    // Prune expired records removes closed consultations, artifacts, backing files, and delivered outbox.
+    let mut s = shared_store.into_inner().unwrap();
+    assert_eq!(s.expire_consultations(NOW + 1_000).unwrap(), 5);
+    let report = s.prune_expired_records(&art_cfg, NOW + 2_000, 100).unwrap();
+    assert_eq!(report.pruned_consultations, 5);
+    assert_eq!(report.pruned_artifacts, 1);
+    assert_eq!(report.pruned_artifact_files, 1);
+    assert_eq!(report.pruned_outbox, 1);
 }

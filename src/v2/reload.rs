@@ -67,14 +67,21 @@ impl From<PersistedBackoff> for ReloadBackoffSnapshot {
     }
 }
 
-/// Load persisted reload backoff state from `V2Store`, falling back to a fresh state on parse error.
-pub fn load_reload_backoff(store: &V2Store, now_ms: u64) -> Option<ReloadBackoffState> {
-    let raw = store.reload_backoff_json().ok().flatten()?;
-    let parsed: PersistedBackoff = serde_json::from_str(&raw).ok()?;
-    Some(ReloadBackoffState::from_snapshot_for_restart(
+/// Load persisted reload backoff state from `V2Store`, returning `Err` if storage fails
+/// or the persisted JSON is corrupt/unreadable so callers can surface a diagnostic warning.
+pub fn load_reload_backoff(
+    store: &V2Store,
+    now_ms: u64,
+) -> Result<Option<ReloadBackoffState>, V2StoreError> {
+    let Some(raw) = store.reload_backoff_json()? else {
+        return Ok(None);
+    };
+    let parsed: PersistedBackoff = serde_json::from_str(&raw)
+        .map_err(|_| V2StoreError::Corrupt("corrupt reload_backoff_json"))?;
+    Ok(Some(ReloadBackoffState::from_snapshot_for_restart(
         parsed.into(),
         now_ms,
-    ))
+    )))
 }
 
 /// Persist reload backoff state into `V2Store` outside ephemeral TLS session memory.
@@ -149,7 +156,10 @@ where
                 };
             let (swapped, drain_outcome, _drain_err) = prepared.swap_and_drain(drain_timeout).await;
             if let Err(err) = commit_hook().await {
-                let finished = swapped.finish(backoff).await;
+                // Keep caller's failure counter intact: finish on a scratch clone, then
+                // record the commit failure against the caller's `backoff`.
+                let mut scratch = ReloadBackoffState::from_snapshot(backoff.snapshot());
+                let finished = swapped.finish(&mut scratch).await;
                 backoff.record_failure(now_ms);
                 return Err(Box::new(LiveReloadError {
                     controller: Some(finished.controller),
@@ -161,6 +171,7 @@ where
             Ok((finished.controller, new_rx, drain_outcome))
         }
         ReloadStrategy::StopThenRebind => {
+            let prev_failures = backoff.consecutive_failures();
             match reload_stop_then_rebind(
                 controller,
                 new_cfg,
@@ -173,6 +184,10 @@ where
             {
                 Ok((ctrl, new_rx, outcome)) => {
                     if let Err(err) = commit_hook().await {
+                        // Preserve pre-swap consecutive_failures across commit_hook failure.
+                        let mut restored = backoff.snapshot();
+                        restored.consecutive_failures = prev_failures;
+                        *backoff = ReloadBackoffState::from_snapshot(restored);
                         backoff.record_failure(now_ms);
                         return Err(Box::new(LiveReloadError {
                             controller: Some(ctrl),

@@ -15,7 +15,8 @@ use std::path::Path;
 use un_agent_link_protocol::identity::{ClusterId, to_lower_hex};
 
 pub const FLOOR_MARKER_VERSION: u32 = 2;
-const MAX_FLOOR_FILE_BYTES: u64 = 64 * 1024;
+pub const MAX_FLOOR_DIGESTS: usize = 512;
+const MAX_FLOOR_FILE_BYTES: u64 = 128 * 1024;
 const DPAPI_ENTROPY: &[u8] = b"UN-AgentLink/v2/trust-floor";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,9 +28,12 @@ pub struct PendingFloorMarker {
     pub revocation_set_hash_hex: String,
     pub issuance_set_hash_hex: String,
     pub last_checkpoint_cbor_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_revocation_digests_hex: Vec<String>,
 }
 
 impl PendingFloorMarker {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         generation: u64,
         revocation_floor: u64,
@@ -37,6 +41,7 @@ impl PendingFloorMarker {
         revocation_set_hash: [u8; 32],
         issuance_set_hash: [u8; 32],
         last_checkpoint_cbor: Option<&[u8]>,
+        required_revocation_digests_hex: Vec<String>,
     ) -> Self {
         Self {
             generation,
@@ -45,6 +50,7 @@ impl PendingFloorMarker {
             revocation_set_hash_hex: to_lower_hex(&revocation_set_hash),
             issuance_set_hash_hex: to_lower_hex(&issuance_set_hash),
             last_checkpoint_cbor_hex: last_checkpoint_cbor.map(to_lower_hex),
+            required_revocation_digests_hex,
         }
     }
 
@@ -90,6 +96,8 @@ pub struct ExternalFloorMarker {
     pub revocation_set_hash_hex: String,
     pub issuance_set_hash_hex: String,
     pub last_checkpoint_cbor_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_revocation_digests_hex: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<PendingFloorMarker>,
 }
@@ -105,6 +113,7 @@ impl ExternalFloorMarker {
         revocation_set_hash: [u8; 32],
         issuance_set_hash: [u8; 32],
         last_checkpoint_cbor: Option<&[u8]>,
+        required_revocation_digests_hex: Vec<String>,
         pending: Option<PendingFloorMarker>,
     ) -> Self {
         Self {
@@ -117,6 +126,7 @@ impl ExternalFloorMarker {
             revocation_set_hash_hex: to_lower_hex(&revocation_set_hash),
             issuance_set_hash_hex: to_lower_hex(&issuance_set_hash),
             last_checkpoint_cbor_hex: last_checkpoint_cbor.map(to_lower_hex),
+            required_revocation_digests_hex,
             pending,
         }
     }
@@ -192,6 +202,7 @@ impl ExternalFloorMarker {
             self.revocation_set_hash_hex = p.revocation_set_hash_hex;
             self.issuance_set_hash_hex = p.issuance_set_hash_hex;
             self.last_checkpoint_cbor_hex = p.last_checkpoint_cbor_hex;
+            self.required_revocation_digests_hex = p.required_revocation_digests_hex;
         }
     }
 }
@@ -346,10 +357,27 @@ pub fn read_floor(path: &Path) -> Result<Option<ExternalFloorMarker>, FloorError
     let _ = marker.revocation_set_hash()?;
     let _ = marker.issuance_set_hash()?;
     let _ = marker.last_checkpoint_cbor()?;
+    if marker.required_revocation_digests_hex.len() > MAX_FLOOR_DIGESTS {
+        return Err(FloorError::Invalid("too many required revocation digests"));
+    }
+    for h in &marker.required_revocation_digests_hex {
+        let _ = decode_hex_fixed::<32>(h)
+            .map_err(|_| FloorError::Invalid("invalid required revocation digest hex"))?;
+    }
     if let Some(ref p) = marker.pending {
         let _ = p.revocation_set_hash()?;
         let _ = p.issuance_set_hash()?;
         let _ = p.last_checkpoint_cbor()?;
+        if p.required_revocation_digests_hex.len() > MAX_FLOOR_DIGESTS {
+            return Err(FloorError::Invalid(
+                "too many pending required revocation digests",
+            ));
+        }
+        for h in &p.required_revocation_digests_hex {
+            let _ = decode_hex_fixed::<32>(h).map_err(|_| {
+                FloorError::Invalid("invalid pending required revocation digest hex")
+            })?;
+        }
     }
     Ok(Some(marker))
 }

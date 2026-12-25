@@ -17,6 +17,7 @@ CREATE TABLE daemon_meta (
     applied_cert_epoch INTEGER NOT NULL DEFAULT 0 CHECK(applied_cert_epoch >= 0),
     recovery_expected_rev_hash BLOB CHECK(recovery_expected_rev_hash IS NULL OR length(recovery_expected_rev_hash) = 32),
     recovery_expected_iss_hash BLOB CHECK(recovery_expected_iss_hash IS NULL OR length(recovery_expected_iss_hash) = 32),
+    recovery_required_rev_digests_json TEXT,
     recovery_reason TEXT,
     recovery_sync_verified INTEGER NOT NULL DEFAULT 0 CHECK(recovery_sync_verified IN (0, 1)),
     restored_sync_verified INTEGER NOT NULL DEFAULT 0 CHECK(restored_sync_verified IN (0, 1)),
@@ -154,6 +155,35 @@ CREATE TABLE issuer_renewals (
     PRIMARY KEY(node_name, old_cert_serial)
 ) STRICT;
 
+CREATE TABLE issuer_renewal_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_name TEXT NOT NULL,
+    old_cert_serial BLOB NOT NULL CHECK(length(old_cert_serial) = 16),
+    renewal_id BLOB NOT NULL CHECK(length(renewal_id) = 16),
+    new_cert_serial BLOB NOT NULL CHECK(length(new_cert_serial) = 16),
+    state TEXT NOT NULL,
+    issued_at INTEGER NOT NULL,
+    archived_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK(kind IN ('ask', 'reply', 'receipt', 'artifact')),
+    target_node TEXT NOT NULL,
+    asker_node TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    transfer_id BLOB CHECK(transfer_id IS NULL OR length(transfer_id) = 16),
+    safe_filename TEXT,
+    payload_json TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('pending', 'in_flight', 'delivered', 'failed')),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+    next_attempt_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX outbox_due ON outbox(state, next_attempt_at);
+
 CREATE TABLE node_renewal_state (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
     renewal_id BLOB NOT NULL CHECK(length(renewal_id) = 16),
@@ -193,9 +223,13 @@ CREATE INDEX invite_enrollments_cert_sha ON invite_enrollments(cert_sha256);
 CREATE TABLE approve_enrollments (
     request_id BLOB PRIMARY KEY CHECK(length(request_id) = 16),
     joiner_node TEXT NOT NULL,
+    joiner_ed25519_pub BLOB NOT NULL CHECK(length(joiner_ed25519_pub) = 32),
+    joiner_enc_x25519_pub BLOB NOT NULL CHECK(length(joiner_enc_x25519_pub) = 32),
     cert_serial BLOB NOT NULL CHECK(length(cert_serial) = 16),
     cert_sha256 BLOB NOT NULL CHECK(length(cert_sha256) = 32),
     state TEXT NOT NULL CHECK(state IN ('issued', 'confirmed')),
+    node_cert_der BLOB NOT NULL,
+    bundle_cbor BLOB NOT NULL,
     created_at INTEGER NOT NULL,
     confirmed_at INTEGER
 ) STRICT;
@@ -213,7 +247,8 @@ CREATE TABLE artifacts (
     temp_name TEXT,
     state TEXT NOT NULL CHECK(state IN ('reserved', 'writing', 'file_ready', 'committed', 'recovery_required')),
     created_at INTEGER NOT NULL,
-    PRIMARY KEY(sender_node, asker_node, request_id, safe_filename)
+    PRIMARY KEY(sender_node, asker_node, request_id, safe_filename),
+    UNIQUE(asker_node, request_id, safe_filename)
 ) STRICT;
 
 CREATE INDEX artifacts_sender ON artifacts(sender_node);

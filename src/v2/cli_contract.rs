@@ -198,7 +198,7 @@ pub fn build_doctor_v2_report(
     }
 
     let credential_reload_mismatch = match (&transport, load_reload_backoff(store, 0)) {
-        (Some(diag), Some(bo)) => {
+        (Some(diag), Ok(Some(bo))) => {
             let snap = bo.snapshot();
             let cert_mismatch = snap
                 .active_cert_sha256
@@ -211,6 +211,10 @@ pub fn build_doctor_v2_report(
                 .is_some_and(|hex| hex != diag.active_acl_sha256_hex)
                 || to_lower_hex(&snap.persisted_acl_sha256) != diag.active_acl_sha256_hex;
             cert_mismatch || acl_mismatch
+        }
+        (_, Err(_)) => {
+            warnings.push("reload_backoff_unreadable".to_owned());
+            false
         }
         _ => false,
     };

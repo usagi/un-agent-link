@@ -7,8 +7,10 @@
 
 #![forbid(unsafe_code)]
 
+use crate::v2::artifact_journal::ArtifactJournalConfig;
 use crate::v2::floor::{
-    ExternalFloorMarker, FloorError, FloorMatch, PendingFloorMarker, read_floor, write_floor_atomic,
+    ExternalFloorMarker, FloorError, FloorMatch, MAX_FLOOR_DIGESTS, PendingFloorMarker,
+    decode_hex_fixed, read_floor, write_floor_atomic,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::json;
@@ -38,6 +40,8 @@ const RENEWAL_COMMIT_REVOKE_DELAY_SECS: u64 = 60;
 const RENEWAL_PENDING_TTL_SECS: u64 = 3_600;
 pub const MAX_OPEN_CONSULTATIONS_PER_SENDER: u64 = 256;
 pub const MAX_INBOX_LIST_LIMIT: i64 = 100;
+pub const MAX_PERSISTENT_REPLAY_PER_SENDER: i64 = 4_096;
+pub const DEFAULT_RECORD_RETENTION_SECS: u64 = 7 * 86_400;
 
 #[derive(Debug)]
 pub enum V2StoreError {
@@ -228,6 +232,34 @@ fn blob_to_fixed<const N: usize>(bytes: Vec<u8>, label: &'static str) -> Result<
     bytes.try_into().map_err(|_| V2StoreError::Corrupt(label))
 }
 
+fn decode_hex_digest_list(raw: &[String]) -> Result<Vec<[u8; 32]>> {
+    raw.iter()
+        .map(|h| {
+            decode_hex_fixed::<32>(h)
+                .map_err(|_| V2StoreError::Corrupt("invalid required revocation digest hex"))
+        })
+        .collect()
+}
+
+fn parse_digest_list_json(raw: Option<&str>) -> Result<Vec<[u8; 32]>> {
+    let Some(s) = raw else {
+        return Ok(Vec::new());
+    };
+    let list: Vec<String> = serde_json::from_str(s)
+        .map_err(|_| V2StoreError::Corrupt("invalid recovery_required_rev_digests_json"))?;
+    decode_hex_digest_list(&list)
+}
+
+fn encode_digest_list_json(digests: &[[u8; 32]]) -> Result<Option<String>> {
+    if digests.is_empty() {
+        return Ok(None);
+    }
+    let hex_list: Vec<String> = digests.iter().map(|d| to_lower_hex(d)).collect();
+    let json = serde_json::to_string(&hex_list)
+        .map_err(|_| V2StoreError::Corrupt("failed to serialize required revocation digests"))?;
+    Ok(Some(json))
+}
+
 fn schema_objects(db: &Connection) -> Result<BTreeMap<String, String>> {
     Ok(db
         .prepare("SELECT name, sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'")?
@@ -368,6 +400,17 @@ pub struct ProgressRecord {
     pub closed_tombstone_until: Option<u64>,
 }
 
+impl ConsultationRecord {
+    /// Return `ConsultationState::Expired` when an `Open` row has passed `expires_at`.
+    pub fn effective_state(&self, now_unix: u64) -> ConsultationState {
+        if self.state == ConsultationState::Open && self.expires_at <= now_unix {
+            ConsultationState::Expired
+        } else {
+            self.state
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PersistedReplayOutcome {
     pub status: AckStatus,
@@ -396,12 +439,111 @@ pub enum IssuerRenewalOutcome {
     IdempotentRetry(Vec<u8>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxKind {
+    Ask,
+    Reply,
+    Receipt,
+    Artifact,
+}
+
+impl OutboxKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Reply => "reply",
+            Self::Receipt => "receipt",
+            Self::Artifact => "artifact",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "ask" => Ok(Self::Ask),
+            "reply" => Ok(Self::Reply),
+            "receipt" => Ok(Self::Receipt),
+            "artifact" => Ok(Self::Artifact),
+            _ => Err(V2StoreError::Corrupt("invalid outbox kind")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxState {
+    Pending,
+    InFlight,
+    Delivered,
+    Failed,
+}
+
+impl OutboxState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::InFlight => "in_flight",
+            Self::Delivered => "delivered",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "pending" => Ok(Self::Pending),
+            "in_flight" => Ok(Self::InFlight),
+            "delivered" => Ok(Self::Delivered),
+            "failed" => Ok(Self::Failed),
+            _ => Err(V2StoreError::Corrupt("invalid outbox state")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxItem {
+    pub id: i64,
+    pub kind: OutboxKind,
+    pub target_node: NodeName,
+    pub asker_node: NodeName,
+    pub request_id: RequestId,
+    pub transfer_id: Option<[u8; 16]>,
+    pub safe_filename: Option<String>,
+    pub payload_json: String,
+    pub state: OutboxState,
+    pub attempts: u64,
+    pub next_attempt_at: u64,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PruneReport {
+    pub pruned_consultations: usize,
+    pub pruned_dedups: usize,
+    pub pruned_progress: usize,
+    pub pruned_artifacts: usize,
+    pub pruned_artifact_files: usize,
+    pub pruned_outbox: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApproveEnrollmentRecord {
+    pub request_id: [u8; 16],
+    pub joiner_node: NodeName,
+    pub joiner_ed25519_pub: [u8; 32],
+    pub joiner_enc_x25519_pub: [u8; 32],
+    pub cert_serial: CertSerial,
+    pub cert_sha256: [u8; 32],
+    pub state: String,
+    pub node_cert_der: Vec<u8>,
+    pub bundle_cbor: Vec<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExistingRenewalRecord {
     pub renewal_id: [u8; 16],
     pub new_cert_sha256: [u8; 32],
     pub new_ed25519_pubkey: [u8; 32],
     pub new_enc_x25519_pub: [u8; 32],
+    pub state: String,
     pub response_cbor: Vec<u8>,
 }
 
@@ -465,6 +607,7 @@ pub struct V2Store {
     issuance_floor: u64,
     recovery_expected_rev_hash: Option<[u8; 32]>,
     recovery_expected_iss_hash: Option<[u8; 32]>,
+    recovery_required_rev_digests: Vec<[u8; 32]>,
     recovery_reason: Option<String>,
     recovery_sync_verified: bool,
     restored_sync_verified: bool,
@@ -544,6 +687,7 @@ impl V2Store {
             applied_cert_epoch,
             mut recovery_expected_rev_hash,
             mut recovery_expected_iss_hash,
+            mut recovery_required_rev_digests,
             mut recovery_reason,
             mut recovery_sync_verified,
             mut restored_sync_verified,
@@ -556,8 +700,9 @@ impl V2Store {
                     revocation_floor, issuance_floor, revocation_set_hash,
                     issuance_set_hash, applied_cert_epoch,
                     recovery_expected_rev_hash, recovery_expected_iss_hash,
+                    recovery_required_rev_digests_json,
                     recovery_reason, recovery_sync_verified, restored_sync_verified
-                ) VALUES (1, ?1, ?2, 0, ?3, ?4, 1, 0, 0, 0, ?5, ?6, 0, NULL, NULL, NULL, 0, 0)",
+                ) VALUES (1, ?1, ?2, 0, ?3, ?4, 1, 0, 0, 0, ?5, ?6, 0, NULL, NULL, NULL, NULL, 0, 0)",
                 params![
                     cluster_id.0.as_slice(),
                     local_node.as_str(),
@@ -580,6 +725,7 @@ impl V2Store {
                 0u64,
                 None,
                 None,
+                Vec::new(),
                 None,
                 false,
                 false,
@@ -592,6 +738,7 @@ impl V2Store {
                             revocation_floor, issuance_floor, revocation_set_hash,
                             issuance_set_hash, applied_cert_epoch,
                             recovery_expected_rev_hash, recovery_expected_iss_hash,
+                            recovery_required_rev_digests_json,
                             recovery_reason, recovery_sync_verified, restored_sync_verified
                      FROM daemon_meta WHERE singleton = 1",
                     [],
@@ -612,8 +759,9 @@ impl V2Store {
                             r.get::<_, Option<Vec<u8>>>(12)?,
                             r.get::<_, Option<Vec<u8>>>(13)?,
                             r.get::<_, Option<String>>(14)?,
-                            r.get::<_, i64>(15)?,
+                            r.get::<_, Option<String>>(15)?,
                             r.get::<_, i64>(16)?,
+                            r.get::<_, i64>(17)?,
                         ))
                     },
                 )
@@ -646,6 +794,7 @@ impl V2Store {
                 .13
                 .map(|b| blob_to_fixed::<32>(b, "bad recovery_expected_iss_hash"))
                 .transpose()?;
+            let req_digests = parse_digest_list_json(row.14.as_deref())?;
             (
                 row.2 != 0,
                 parse_trust_state(&row.3)?,
@@ -663,9 +812,10 @@ impl V2Store {
                     .map_err(|_| V2StoreError::Corrupt("negative applied_cert_epoch"))?,
                 exp_rev_hash,
                 exp_iss_hash,
-                row.14,
-                row.15 != 0,
+                req_digests,
+                row.15,
                 row.16 != 0,
+                row.17 != 0,
             )
         };
 
@@ -793,18 +943,17 @@ impl V2Store {
         };
 
         // Reconcile actual verified sets against DB metadata and two-phase external floor marker.
+        // Determine FloorMatch BEFORE adopting floor counts so post-prune MatchesPending never
+        // leaks a higher pre-prune count from the old external marker.
         let rev_count = revocations.len() as u64;
         let rev_hash = revocations.set_hash();
         let iss_count = issuances.len() as u64;
         let iss_hash = issuances.set_hash();
 
-        let ext_rev_floor = ext.as_ref().map_or(0, |m| m.revocation_floor);
-        let ext_iss_floor = ext.as_ref().map_or(0, |m| m.issuance_floor);
-        let required_rev_floor = db_rev_floor.max(ext_rev_floor);
-        let required_iss_floor = db_iss_floor.max(ext_iss_floor);
-
         let mut needs_recovery = trust_state == DaemonTrustState::RecoverySyncOnly;
         let mut finalize_marker: Option<ExternalFloorMarker> = None;
+        let mut adopted_floors: Option<(u64, u64)> = None;
+        let mut recovery_floor_candidate = (db_rev_floor, db_iss_floor);
 
         if !db_was_empty
             && (rev_count != db_rev_floor
@@ -821,20 +970,38 @@ impl V2Store {
 
         match ext {
             None => {
-                // Missing external trust-floor marker after initialization MUST trigger recovery.
-                if db_initialized {
+                // Missing external trust-floor marker after initialization or any floor mutation MUST trigger recovery.
+                if db_initialized || floor_generation > 0 {
                     needs_recovery = true;
                     recovery_reason
                         .get_or_insert_with(|| "external trust-floor marker missing".to_owned());
                     recovery_expected_rev_hash.get_or_insert(db_rev_hash);
                     recovery_expected_iss_hash.get_or_insert(db_iss_hash);
+                    if recovery_required_rev_digests.is_empty()
+                        && rev_hash == db_rev_hash
+                        && rev_count > 0
+                        && rev_count <= MAX_FLOOR_DIGESTS as u64
+                    {
+                        recovery_required_rev_digests = Self::collect_rev_digests_set(&revocations)
+                            .into_iter()
+                            .collect();
+                    }
                 }
             }
             Some(mut marker) => {
+                let ext_rev_floor = marker.revocation_floor;
+                let ext_iss_floor = marker.issuance_floor;
+                recovery_floor_candidate = (
+                    db_rev_floor.max(ext_rev_floor),
+                    db_iss_floor.max(ext_iss_floor),
+                );
                 if trust_state == DaemonTrustState::RecoverySyncOnly {
-                    // Preserve required floor & expected hashes while remaining in recovery.
                     recovery_expected_rev_hash.get_or_insert(marker.revocation_set_hash()?);
                     recovery_expected_iss_hash.get_or_insert(marker.issuance_set_hash()?);
+                    if recovery_required_rev_digests.is_empty() {
+                        recovery_required_rev_digests =
+                            decode_hex_digest_list(&marker.required_revocation_digests_hex)?;
+                    }
                     recovery_reason
                         .get_or_insert_with(|| "persisted recovery_sync_only state".to_owned());
                 } else if !db_initialized
@@ -853,6 +1020,7 @@ impl V2Store {
                         iss_hash,
                     )? {
                         FloorMatch::MatchesCurrent => {
+                            adopted_floors = Some((marker.revocation_floor, marker.issuance_floor));
                             if marker.pending.is_some() {
                                 marker.pending = None;
                                 finalize_marker = Some(marker);
@@ -861,6 +1029,7 @@ impl V2Store {
                         FloorMatch::MatchesPending => {
                             marker.finalize_pending(db_initialized);
                             floor_generation = marker.generation;
+                            adopted_floors = Some((marker.revocation_floor, marker.issuance_floor));
                             finalize_marker = Some(marker);
                         }
                         FloorMatch::Mismatch => {
@@ -876,6 +1045,8 @@ impl V2Store {
                             });
                             recovery_expected_rev_hash = Some(marker.revocation_set_hash()?);
                             recovery_expected_iss_hash = Some(marker.issuance_set_hash()?);
+                            recovery_required_rev_digests =
+                                decode_hex_digest_list(&marker.required_revocation_digests_hex)?;
                             recovery_sync_verified = false;
                             restored_sync_verified = false;
                         }
@@ -888,31 +1059,34 @@ impl V2Store {
             let reason = recovery_reason
                 .clone()
                 .unwrap_or_else(|| "trust-floor recovery required".to_owned());
+            let (req_rev, req_iss) = recovery_floor_candidate;
+            let req_digests_json = encode_digest_list_json(&recovery_required_rev_digests)?;
             trust_state = DaemonTrustState::RecoverySyncOnly;
             tx.execute(
                 "UPDATE daemon_meta
                  SET trust_state = ?1, revocation_floor = ?2, issuance_floor = ?3,
                      recovery_expected_rev_hash = ?4, recovery_expected_iss_hash = ?5,
-                     recovery_reason = ?6, recovery_sync_verified = ?7, restored_sync_verified = ?8
+                     recovery_required_rev_digests_json = ?6,
+                     recovery_reason = ?7, recovery_sync_verified = ?8, restored_sync_verified = ?9
                  WHERE singleton = 1",
                 params![
                     trust_state_str(trust_state),
-                    required_rev_floor as i64,
-                    required_iss_floor as i64,
+                    req_rev as i64,
+                    req_iss as i64,
                     recovery_expected_rev_hash.as_ref().map(|h| h.as_slice()),
                     recovery_expected_iss_hash.as_ref().map(|h| h.as_slice()),
+                    req_digests_json,
                     reason,
                     i64::from(recovery_sync_verified),
                     i64::from(restored_sync_verified),
                 ],
             )?;
             recovery_reason = Some(reason);
-            (required_rev_floor, required_iss_floor)
+            (req_rev, req_iss)
+        } else if let Some((f_rev, f_iss)) = adopted_floors {
+            (f_rev, f_iss)
         } else {
-            (
-                required_rev_floor.max(rev_count),
-                required_iss_floor.max(iss_count),
-            )
+            (db_rev_floor.max(rev_count), db_iss_floor.max(iss_count))
         };
 
         tx.commit()?;
@@ -936,6 +1110,7 @@ impl V2Store {
             issuance_floor: final_iss_floor,
             recovery_expected_rev_hash,
             recovery_expected_iss_hash,
+            recovery_required_rev_digests,
             recovery_reason,
             recovery_sync_verified,
             restored_sync_verified,
@@ -1013,6 +1188,10 @@ impl V2Store {
         &self.issuances
     }
 
+    pub fn issuances_mut(&mut self) -> &mut IssuanceSet {
+        &mut self.issuances
+    }
+
     pub fn issuer_epochs(&self) -> &IssuerEpochStore {
         &self.issuer_epochs
     }
@@ -1040,6 +1219,31 @@ impl V2Store {
             .ok_or(V2StoreError::Corrupt("floor_generation overflow"))
     }
 
+    fn collect_rev_digests_hex(set: &RevocationSet) -> Vec<String> {
+        if set.len() > MAX_FLOOR_DIGESTS {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(set.len());
+        let mut cursor = None;
+        loop {
+            let Ok((page, has_more)) = set.page_after(cursor, 64) else {
+                return Vec::new();
+            };
+            for e in page {
+                let Ok(d) = e.entry_digest() else {
+                    return Vec::new();
+                };
+                cursor = Some(d);
+                out.push(to_lower_hex(&d));
+            }
+            if !has_more {
+                break;
+            }
+        }
+        out.sort();
+        out
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn stage_pending_floor(
         &self,
@@ -1057,6 +1261,7 @@ impl V2Store {
             rev_hash,
             iss_hash,
             checkpoint_cbor,
+            Self::collect_rev_digests_hex(&self.revocations),
         );
         let marker = ExternalFloorMarker::new(
             self.cluster_id,
@@ -1067,6 +1272,43 @@ impl V2Store {
             self.revocations.set_hash(),
             self.issuances.set_hash(),
             self.latest_checkpoint_cbor.as_deref(),
+            Self::collect_rev_digests_hex(&self.revocations),
+            Some(pending),
+        );
+        write_floor_atomic(&self.floor_path, &marker)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stage_pending_floor_with_digests(
+        &self,
+        next_gen: u64,
+        rev_floor: u64,
+        iss_floor: u64,
+        rev_hash: [u8; 32],
+        iss_hash: [u8; 32],
+        checkpoint_cbor: Option<&[u8]>,
+        next_digests_hex: Vec<String>,
+    ) -> Result<()> {
+        let pending = PendingFloorMarker::new(
+            next_gen,
+            rev_floor,
+            iss_floor,
+            rev_hash,
+            iss_hash,
+            checkpoint_cbor,
+            next_digests_hex,
+        );
+        let marker = ExternalFloorMarker::new(
+            self.cluster_id,
+            self.initialized,
+            self.floor_generation,
+            self.revocation_floor,
+            self.issuance_floor,
+            self.revocations.set_hash(),
+            self.issuances.set_hash(),
+            self.latest_checkpoint_cbor.as_deref(),
+            Self::collect_rev_digests_hex(&self.revocations),
             Some(pending),
         );
         write_floor_atomic(&self.floor_path, &marker)?;
@@ -1093,6 +1335,7 @@ impl V2Store {
             rev_hash,
             iss_hash,
             checkpoint_cbor,
+            Self::collect_rev_digests_hex(&self.revocations),
             None,
         );
         write_floor_atomic(&self.floor_path, &marker)?;
@@ -1245,20 +1488,28 @@ impl V2Store {
     }
 
     /// Exit `RecoverySyncOnly` once a verified sync completed and recovered union satisfies
-    /// required floor/hashes (or explicit operator single-peer override with logged warning).
+    /// required floor inclusion/hashes (or explicit operator single-peer override with warning).
+    /// Performs legitimate pruning of expired `scope = 3` entries and writes the updated floor
+    /// via the two-phase external marker protocol.
     pub fn complete_recovery_sync(
         &mut self,
         allow_single_peer_override: bool,
+        now_unix: u64,
     ) -> Result<RecoveryCompletion> {
         if self.trust_state != DaemonTrustState::RecoverySyncOnly {
             return Err(V2StoreError::TrustStateViolation(
                 "not in recovery_sync_only state",
             ));
         }
-        let rev_count = self.revocations.len() as u64;
+        let mut pruned_revs = self.revocations.clone();
+        let pruned_count = pruned_revs.prune(now_unix, &self.issuances);
+        let cur_rev_digests = Self::collect_rev_digests_set(&self.revocations);
+        let pruned_rev_digests = Self::collect_rev_digests_set(&pruned_revs);
+        let rev_count = pruned_revs.len() as u64;
         let iss_count = self.issuances.len() as u64;
-        let rev_hash = self.revocations.set_hash();
+        let rev_hash = pruned_revs.set_hash();
         let iss_hash = self.issuances.set_hash();
+
         let completion = if allow_single_peer_override {
             RecoveryCompletion::SinglePeerOverrideUsed {
                 warning: "single-peer recovery override used; verify cluster revocation state",
@@ -1269,17 +1520,37 @@ impl V2Store {
                     "recovery sync has not been verified against a peer",
                 ));
             }
-            if rev_count < self.revocation_floor || iss_count < self.issuance_floor {
-                return Err(V2StoreError::TrustStateViolation(
-                    "recovered set counts are still below external floor",
-                ));
+            if !self.recovery_required_rev_digests.is_empty() {
+                // Inclusion check: every required digest that is NOT an already-prunable expired
+                // scope = 3 entry MUST exist in the recovered revocation set.
+                for req_d in &self.recovery_required_rev_digests {
+                    if !cur_rev_digests.contains(req_d) {
+                        return Err(V2StoreError::TrustStateViolation(
+                            "recovered revocation set is missing required floor entry",
+                        ));
+                    }
+                }
+                if (self.revocations.len() as u64) < self.revocation_floor {
+                    return Err(V2StoreError::TrustStateViolation(
+                        "recovered revocation count is below external floor",
+                    ));
+                }
+            } else if self.revocation_floor > 0 {
+                // No digest list persisted (e.g. missing floor file or > MAX_FLOOR_DIGESTS):
+                // require exact hash match (before or after pruning) to prevent silent loss.
+                let raw_hash = self.revocations.set_hash();
+                let matches_expected = self
+                    .recovery_expected_rev_hash
+                    .is_some_and(|exp| raw_hash == exp || rev_hash == exp);
+                if !matches_expected {
+                    return Err(V2StoreError::TrustStateViolation(
+                        "recovered revocation_set_hash does not match expected floor hash",
+                    ));
+                }
             }
-            if let Some(exp_rev) = self.recovery_expected_rev_hash
-                && rev_count == self.revocation_floor
-                && rev_hash != exp_rev
-            {
+            if iss_count < self.issuance_floor {
                 return Err(V2StoreError::TrustStateViolation(
-                    "recovered revocation_set_hash does not match expected floor hash",
+                    "recovered issuance count is still below external floor",
                 ));
             }
             if let Some(exp_iss) = self.recovery_expected_iss_hash
@@ -1292,21 +1563,48 @@ impl V2Store {
             }
             RecoveryCompletion::Recovered
         };
+
         let next_state = if self.standby_until_promoted {
             DaemonTrustState::RestoredHold
         } else {
             DaemonTrustState::Healthy
         };
         let next_gen = self.next_floor_generation()?;
+        let next_digests_hex = Self::collect_rev_digests_hex(&pruned_revs);
+        self.stage_pending_floor_with_digests(
+            next_gen,
+            rev_count,
+            iss_count,
+            rev_hash,
+            iss_hash,
+            self.latest_checkpoint_cbor.as_deref(),
+            next_digests_hex,
+        )?;
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if pruned_count > 0 {
+            let existing: Vec<Vec<u8>> = tx
+                .prepare("SELECT entry_digest FROM revocations WHERE scope = 3")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for raw in existing {
+                let d = blob_to_fixed::<32>(raw, "bad revocation digest")?;
+                if !pruned_rev_digests.contains(&d) {
+                    tx.execute(
+                        "DELETE FROM revocations WHERE entry_digest = ?1",
+                        params![d.as_slice()],
+                    )?;
+                }
+            }
+        }
         tx.execute(
             "UPDATE daemon_meta
              SET initialized = 1, trust_state = ?1, floor_generation = ?2,
                  revocation_floor = ?3, issuance_floor = ?4,
                  revocation_set_hash = ?5, issuance_set_hash = ?6,
                  recovery_expected_rev_hash = NULL, recovery_expected_iss_hash = NULL,
+                 recovery_required_rev_digests_json = NULL,
                  recovery_reason = NULL, recovery_sync_verified = 0
              WHERE singleton = 1",
             params![
@@ -1319,6 +1617,7 @@ impl V2Store {
             ],
         )?;
         tx.commit()?;
+        self.revocations = pruned_revs;
         self.initialized = true;
         self.trust_state = next_state;
         self.floor_generation = next_gen;
@@ -1326,6 +1625,7 @@ impl V2Store {
         self.issuance_floor = iss_count;
         self.recovery_expected_rev_hash = None;
         self.recovery_expected_iss_hash = None;
+        self.recovery_required_rev_digests.clear();
         self.recovery_reason = None;
         self.recovery_sync_verified = false;
         self.finalize_external_floor(
@@ -1338,6 +1638,23 @@ impl V2Store {
             self.latest_checkpoint_cbor.as_deref(),
         )?;
         Ok(completion)
+    }
+
+    fn collect_rev_digests_set(set: &RevocationSet) -> BTreeSet<[u8; 32]> {
+        let mut keep = BTreeSet::new();
+        let mut cursor = None;
+        while let Ok((page, has_more)) = set.page_after(cursor, 64) {
+            for e in page {
+                if let Ok(d) = e.entry_digest() {
+                    cursor = Some(d);
+                    keep.insert(d);
+                }
+            }
+            if !has_more {
+                break;
+            }
+        }
+        keep
     }
 
     /// Place the node into `RestoredHold` as standby (cannot issue until explicit `ca promote`).
@@ -1627,13 +1944,14 @@ impl V2Store {
             self.next_floor_generation()?
         };
         if !in_recovery {
-            self.stage_pending_floor(
+            self.stage_pending_floor_with_digests(
                 next_gen,
                 new_floor,
                 self.issuance_floor,
                 new_hash,
                 self.issuances.set_hash(),
                 self.latest_checkpoint_cbor.as_deref(),
+                Self::collect_rev_digests_hex(&next_set),
             )?;
         }
         let tx = self
@@ -1779,13 +2097,15 @@ impl V2Store {
         let new_hash = next_set.set_hash();
         let new_floor = next_set.len() as u64;
         let next_gen = self.next_floor_generation()?;
-        self.stage_pending_floor(
+        let next_digests_hex = Self::collect_rev_digests_hex(&next_set);
+        self.stage_pending_floor_with_digests(
             next_gen,
             new_floor,
             self.issuance_floor,
             new_hash,
             self.issuances.set_hash(),
             self.latest_checkpoint_cbor.as_deref(),
+            next_digests_hex,
         )?;
         let tx = self
             .db
@@ -1889,6 +2209,15 @@ impl V2Store {
                 subcode,
                 detail_cbor: detail_opt.unwrap_or_default(),
             }));
+        }
+        // Check if we can evict expired entries before rejecting on per-sender replay cap.
+        let sender_count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM replay_cache WHERE sender_node = ?1",
+            params![sender_node.as_str()],
+            |r| r.get(0),
+        )?;
+        if sender_count >= MAX_PERSISTENT_REPLAY_PER_SENDER {
+            return Err(V2StoreError::QuotaExceeded);
         }
         tx.execute(
             "INSERT INTO replay_cache (
@@ -2106,6 +2435,28 @@ impl V2Store {
                 ],
             )?;
         }
+        let outbox_payload = json!({
+            "from_mailbox_id": req.from_mailbox_id.as_str(),
+            "to_mailbox_id": req.to_mailbox_id.as_str(),
+            "body_utf8": req.body_utf8,
+            "from_banner": req.from_banner,
+            "expires_at": expires_at,
+        })
+        .to_string();
+        tx.execute(
+            "INSERT INTO outbox (
+                kind, target_node, asker_node, request_id, transfer_id, safe_filename,
+                payload_json, state, attempts, next_attempt_at, created_at, updated_at
+            ) VALUES ('ask', ?1, ?2, ?3, ?4, NULL, ?5, 'pending', 0, ?6, ?6, ?6)",
+            params![
+                req.target_node.as_str(),
+                local_node.as_str(),
+                req.request_id.as_str(),
+                req.transfer_id.as_slice(),
+                outbox_payload,
+                req.now_unix as i64,
+            ],
+        )?;
         tx.commit()?;
         Ok(RetryOutcome::Created {
             request_id: req.request_id.clone(),
@@ -2596,29 +2947,46 @@ impl V2Store {
         }))
     }
 
+    /// Return active progress only; closed consultations with a dedup tombstone return `None`.
+    pub fn get_active_progress(
+        &self,
+        asker_node: &NodeName,
+        request_id: &RequestId,
+    ) -> Result<Option<ProgressRecord>> {
+        let Some(rec) = self.get_progress(asker_node, request_id)? else {
+            return Ok(None);
+        };
+        if rec.closed_tombstone_until.is_some() {
+            Ok(None)
+        } else {
+            Ok(Some(rec))
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Two-Phase Certificate Renewal Persistence (§7.4)
     // -----------------------------------------------------------------------
 
     /// Look up any existing renewal record for `(node_name, old_cert_serial)` BEFORE minting
-    /// a new certificate serial so identical retries return the original response.
+    /// a new certificate serial so identical retries return the original response (unless
+    /// `state == "new_serial_revoked"`).
     pub fn lookup_issuer_renewal(
         &self,
         node_name: &NodeName,
         old_cert_serial: CertSerial,
     ) -> Result<Option<ExistingRenewalRecord>> {
-        type RenewalLookupRow = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+        type RenewalLookupRow = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, String, Vec<u8>);
         let row: Option<RenewalLookupRow> = self
             .db
             .query_row(
-                "SELECT renewal_id, new_cert_sha256, new_ed25519_pubkey, new_enc_x25519_pub, response_cbor
+                "SELECT renewal_id, new_cert_sha256, new_ed25519_pubkey, new_enc_x25519_pub, state, response_cbor
                  FROM issuer_renewals
                  WHERE node_name = ?1 AND old_cert_serial = ?2",
                 params![node_name.as_str(), old_cert_serial.as_bytes().as_slice()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .optional()?;
-        let Some((rid_raw, cert_hash_raw, ed_raw, enc_raw, response_cbor)) = row else {
+        let Some((rid_raw, cert_hash_raw, ed_raw, enc_raw, state, response_cbor)) = row else {
             return Ok(None);
         };
         Ok(Some(ExistingRenewalRecord {
@@ -2626,11 +2994,15 @@ impl V2Store {
             new_cert_sha256: blob_to_fixed::<32>(cert_hash_raw, "bad stored new_cert_sha256")?,
             new_ed25519_pubkey: blob_to_fixed::<32>(ed_raw, "bad stored new_ed25519_pubkey")?,
             new_enc_x25519_pub: blob_to_fixed::<32>(enc_raw, "bad stored new_enc_x25519_pub")?,
+            state,
             response_cbor,
         }))
     }
 
     /// Atomically persist `IssuanceEventV2` and the renewal record BEFORE returning `RenewResponseV2`.
+    /// If the previous row for `(node_name, old_cert_serial)` reached `new_serial_revoked` (expired
+    /// uncommitted renewal), archives that row into `issuer_renewal_history` and permits a
+    /// replacement renewal using a fresh `renewal_id`.
     #[allow(clippy::too_many_arguments)]
     pub fn record_issuer_renewal(
         &mut self,
@@ -2669,7 +3041,14 @@ impl V2Store {
 
         // Pre-check existing renewal before staging pending external floor.
         if let Some(existing) = self.lookup_issuer_renewal(node_name, old_cert_serial)? {
-            if existing.renewal_id == renewal_id
+            if existing.state == "new_serial_revoked" {
+                if existing.renewal_id == renewal_id {
+                    return Err(V2StoreError::InvalidInput(
+                        "expired uncommitted renewal_id cannot be replayed",
+                    ));
+                }
+                // Fall through: archive expired row and issue replacement renewal.
+            } else if existing.renewal_id == renewal_id
                 && existing.new_ed25519_pubkey == new_ed25519_pubkey
                 && existing.new_enc_x25519_pub == new_enc_x25519_pub
                 && existing.new_cert_sha256 == new_cert_sha256
@@ -2677,8 +3056,9 @@ impl V2Store {
                 return Ok(IssuerRenewalOutcome::IdempotentRetry(
                     existing.response_cbor,
                 ));
+            } else {
+                return Err(V2StoreError::RenewalConflict);
             }
-            return Err(V2StoreError::RenewalConflict);
         }
 
         if !in_recovery {
@@ -2695,29 +3075,86 @@ impl V2Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        type RenewalLookupRow = (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
-        let existing: Option<RenewalLookupRow> = tx
+        type RenewalRow = (
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+            Vec<u8>,
+            String,
+            i64,
+            Vec<u8>,
+        );
+        let existing: Option<RenewalRow> = tx
             .query_row(
-                "SELECT renewal_id, new_cert_sha256, new_ed25519_pubkey, new_enc_x25519_pub, response_cbor
+                "SELECT renewal_id, new_cert_serial, new_cert_sha256, new_ed25519_pubkey,
+                        new_enc_x25519_pub, state, issued_at, response_cbor
                  FROM issuer_renewals
                  WHERE node_name = ?1 AND old_cert_serial = ?2",
                 params![node_name.as_str(), old_cert_serial.as_bytes().as_slice()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                    ))
+                },
             )
             .optional()?;
-        if let Some((rid_raw, cert_hash_raw, ed_raw, enc_raw, cached_resp)) = existing {
+        if let Some((
+            rid_raw,
+            new_ser_raw,
+            cert_hash_raw,
+            ed_raw,
+            enc_raw,
+            state,
+            issued_at,
+            cached_resp,
+        )) = existing
+        {
             let stored_rid = blob_to_fixed::<16>(rid_raw, "bad stored renewal_id")?;
-            let stored_hash = blob_to_fixed::<32>(cert_hash_raw, "bad stored new_cert_sha256")?;
-            let stored_ed = blob_to_fixed::<32>(ed_raw, "bad stored new_ed25519_pubkey")?;
-            let stored_enc = blob_to_fixed::<32>(enc_raw, "bad stored new_enc_x25519_pub")?;
-            if stored_rid == renewal_id
-                && stored_hash == new_cert_sha256
-                && stored_ed == new_ed25519_pubkey
-                && stored_enc == new_enc_x25519_pub
-            {
-                return Ok(IssuerRenewalOutcome::IdempotentRetry(cached_resp));
+            if state == "new_serial_revoked" {
+                if stored_rid == renewal_id {
+                    return Err(V2StoreError::InvalidInput(
+                        "expired uncommitted renewal_id cannot be replayed",
+                    ));
+                }
+                tx.execute(
+                    "INSERT INTO issuer_renewal_history (
+                        node_name, old_cert_serial, renewal_id, new_cert_serial, state, issued_at, archived_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        node_name.as_str(),
+                        old_cert_serial.as_bytes().as_slice(),
+                        stored_rid.as_slice(),
+                        new_ser_raw.as_slice(),
+                        state,
+                        issued_at,
+                        now_unix as i64,
+                    ],
+                )?;
+                tx.execute(
+                    "DELETE FROM issuer_renewals WHERE node_name = ?1 AND old_cert_serial = ?2",
+                    params![node_name.as_str(), old_cert_serial.as_bytes().as_slice()],
+                )?;
+            } else {
+                let stored_hash = blob_to_fixed::<32>(cert_hash_raw, "bad stored new_cert_sha256")?;
+                let stored_ed = blob_to_fixed::<32>(ed_raw, "bad stored new_ed25519_pubkey")?;
+                let stored_enc = blob_to_fixed::<32>(enc_raw, "bad stored new_enc_x25519_pub")?;
+                if stored_rid == renewal_id
+                    && stored_hash == new_cert_sha256
+                    && stored_ed == new_ed25519_pubkey
+                    && stored_enc == new_enc_x25519_pub
+                {
+                    return Ok(IssuerRenewalOutcome::IdempotentRetry(cached_resp));
+                }
+                return Err(V2StoreError::RenewalConflict);
             }
-            return Err(V2StoreError::RenewalConflict);
         }
 
         tx.execute(
@@ -2781,6 +3218,7 @@ impl V2Store {
     }
 
     /// Record `RenewCommitV2`, deriving `old_cert_serial` strictly from the issuer's persisted record.
+    /// Rejects commits arriving at or past `issued_at + 3_600 s` deterministically even before the sweep runs.
     pub fn record_issuer_renewal_commit(
         &mut self,
         sender_node: &NodeName,
@@ -2791,19 +3229,19 @@ impl V2Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row: Option<(Vec<u8>, String)> = tx
+        let row: Option<(Vec<u8>, String, i64)> = tx
             .query_row(
-                "SELECT old_cert_serial, state FROM issuer_renewals
+                "SELECT old_cert_serial, state, issued_at FROM issuer_renewals
                  WHERE node_name = ?1 AND renewal_id = ?2 AND new_cert_sha256 = ?3",
                 params![
                     sender_node.as_str(),
                     renewal_id.as_slice(),
                     sender_cert_sha256.as_slice(),
                 ],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let Some((old_serial_raw, state)) = row else {
+        let Some((old_serial_raw, state, issued_at)) = row else {
             return Err(V2StoreError::InvalidInput(
                 "matching renewal record not found for commit",
             ));
@@ -2813,6 +3251,12 @@ impl V2Store {
             "bad stored old_cert_serial",
         )?)?;
         if state == "issued_pending" {
+            let issued_u64 = u64::try_from(issued_at).unwrap_or(0);
+            if now_unix >= issued_u64.saturating_add(RENEWAL_PENDING_TTL_SECS) {
+                return Err(V2StoreError::InvalidInput(
+                    "uncommitted renewal exceeded pending TTL",
+                ));
+            }
             let due = now_unix.saturating_add(RENEWAL_COMMIT_REVOKE_DELAY_SECS) as i64;
             tx.execute(
                 "UPDATE issuer_renewals
@@ -2946,13 +3390,14 @@ impl V2Store {
             self.next_floor_generation()?
         };
         if !in_recovery {
-            self.stage_pending_floor(
+            self.stage_pending_floor_with_digests(
                 next_gen,
                 new_floor,
                 self.issuance_floor,
                 new_hash,
                 self.issuances.set_hash(),
                 self.latest_checkpoint_cbor.as_deref(),
+                Self::collect_rev_digests_hex(&next_revs),
             )?;
         }
         let next_state = if target_is_new_serial {
@@ -3434,15 +3879,70 @@ impl V2Store {
         Ok(n > 0)
     }
 
+    /// Look up an existing approve enrollment by `(request_id, joiner_node, ed_pub, enc_pub)`
+    /// for idempotent certificate response replay on reconnect/retry.
+    pub fn lookup_approve_enrollment(
+        &self,
+        request_id: [u8; 16],
+        joiner_node: &NodeName,
+        joiner_ed25519_pub: &[u8; 32],
+        joiner_enc_x25519_pub: &[u8; 32],
+    ) -> Result<Option<ApproveEnrollmentRecord>> {
+        let row = self
+            .db
+            .query_row(
+                "SELECT cert_serial, cert_sha256, state, node_cert_der, bundle_cbor
+                 FROM approve_enrollments
+                 WHERE request_id = ?1 AND joiner_node = ?2
+                   AND joiner_ed25519_pub = ?3 AND joiner_enc_x25519_pub = ?4",
+                params![
+                    request_id.as_slice(),
+                    joiner_node.as_str(),
+                    joiner_ed25519_pub.as_slice(),
+                    joiner_enc_x25519_pub.as_slice(),
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                        r.get::<_, Vec<u8>>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((ser_raw, sha_raw, state, node_cert_der, bundle_cbor)) = row else {
+            return Ok(None);
+        };
+        Ok(Some(ApproveEnrollmentRecord {
+            request_id,
+            joiner_node: joiner_node.clone(),
+            joiner_ed25519_pub: *joiner_ed25519_pub,
+            joiner_enc_x25519_pub: *joiner_enc_x25519_pub,
+            cert_serial: CertSerial::from_bytes(blob_to_fixed::<16>(
+                ser_raw,
+                "bad approve cert_serial",
+            )?)?,
+            cert_sha256: blob_to_fixed::<32>(sha_raw, "bad approve cert_sha256")?,
+            state,
+            node_cert_der,
+            bundle_cbor,
+        }))
+    }
+
     /// Atomically validate node-name availability, persist `IssuanceEventV2`, and record
-    /// the approve enrollment for later confirmation.
+    /// the approve enrollment (including cached bundle for idempotent replay).
+    #[allow(clippy::too_many_arguments)]
     pub fn persist_approve_enrollment(
         &mut self,
         request_id: [u8; 16],
         joiner_node: &NodeName,
         joiner_ed25519_pub: [u8; 32],
+        joiner_enc_x25519_pub: [u8; 32],
         issuance_event: IssuanceEventV2,
         node_cert_der: &[u8],
+        bundle_cbor: &[u8],
         now_unix: u64,
     ) -> Result<()> {
         issuance_event.verify(&self.ca_pub, self.cluster_id)?;
@@ -3505,13 +4005,18 @@ impl V2Store {
         }
         tx.execute(
             "INSERT INTO approve_enrollments (
-                request_id, joiner_node, cert_serial, cert_sha256, state, created_at, confirmed_at
-            ) VALUES (?1, ?2, ?3, ?4, 'issued', ?5, NULL)",
+                request_id, joiner_node, joiner_ed25519_pub, joiner_enc_x25519_pub,
+                cert_serial, cert_sha256, state, node_cert_der, bundle_cbor, created_at, confirmed_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'issued', ?7, ?8, ?9, NULL)",
             params![
                 request_id.as_slice(),
                 joiner_node.as_str(),
+                joiner_ed25519_pub.as_slice(),
+                joiner_enc_x25519_pub.as_slice(),
                 issuance_event.cert_serial.as_bytes().as_slice(),
                 cert_sha.as_slice(),
+                node_cert_der,
+                bundle_cbor,
                 now_unix as i64,
             ],
         )?;
@@ -3561,52 +4066,125 @@ impl V2Store {
     // Local MCP Read / Reply / Artifact Metadata Helpers
     // -----------------------------------------------------------------------
 
-    /// List open, unexpired inbound consultations addressed to `to_mailbox_id` on `local_node` (capped at 100).
+    /// List open, unexpired inbound consultations addressed to `to_mailbox_id` on `local_node`
+    /// using per-sender round-robin fairness (capped at `MAX_INBOX_LIST_LIMIT`).
     pub fn list_inbox_for_mailbox(
         &self,
         to_mailbox_id: &MailboxId,
         now_unix: u64,
     ) -> Result<Vec<ConsultationRecord>> {
-        let mut stmt = self.db.prepare(
+        self.list_inbox_for_mailbox_paged(
+            to_mailbox_id,
+            now_unix,
+            MAX_INBOX_LIST_LIMIT as usize,
+            None,
+        )
+    }
+
+    /// List open, unexpired inbound consultations with per-sender round-robin fairness and
+    /// cursor pagination (`after` = `(created_at, request_id)` in FIFO order when provided).
+    pub fn list_inbox_for_mailbox_paged(
+        &self,
+        to_mailbox_id: &MailboxId,
+        now_unix: u64,
+        limit: usize,
+        after: Option<(u64, &str)>,
+    ) -> Result<Vec<ConsultationRecord>> {
+        let capped = limit.clamp(1, MAX_INBOX_LIST_LIMIT as usize) as i64;
+        let sql = if after.is_some() {
             "SELECT asker_node, request_id, target_node, from_mailbox_id, to_mailbox_id,
                     ask_transfer_id, body_utf8, from_banner, state, delivery_state,
                     answer_utf8, answer_transfer_id, answered_at, expires_at, created_at
              FROM consultations
              WHERE target_node = ?1 AND to_mailbox_id = ?2
                AND state = 'open' AND expires_at > ?3
+               AND (created_at > ?4 OR (created_at = ?4 AND request_id > ?5))
              ORDER BY created_at ASC, request_id ASC
-             LIMIT ?4",
-        )?;
-        let rows = stmt.query_map(
-            params![
-                self.local_node.as_str(),
-                to_mailbox_id.as_str(),
-                now_unix as i64,
-                MAX_INBOX_LIST_LIMIT,
-            ],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, Vec<u8>>(5)?,
-                    r.get::<_, String>(6)?,
-                    r.get::<_, Option<String>>(7)?,
-                    r.get::<_, String>(8)?,
-                    r.get::<_, String>(9)?,
-                    r.get::<_, Option<String>>(10)?,
-                    r.get::<_, Option<Vec<u8>>>(11)?,
-                    r.get::<_, Option<i64>>(12)?,
-                    r.get::<_, i64>(13)?,
-                    r.get::<_, i64>(14)?,
-                ))
-            },
-        )?;
-        let mut out = Vec::new();
-        for row in rows {
-            let r = row?;
+             LIMIT ?6"
+        } else {
+            "WITH ranked AS (
+                SELECT asker_node, request_id, target_node, from_mailbox_id, to_mailbox_id,
+                       ask_transfer_id, body_utf8, from_banner, state, delivery_state,
+                       answer_utf8, answer_transfer_id, answered_at, expires_at, created_at,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY asker_node
+                           ORDER BY created_at ASC, request_id ASC
+                       ) AS sender_rank
+                FROM consultations
+                WHERE target_node = ?1 AND to_mailbox_id = ?2
+                  AND state = 'open' AND expires_at > ?3
+             )
+             SELECT asker_node, request_id, target_node, from_mailbox_id, to_mailbox_id,
+                    ask_transfer_id, body_utf8, from_banner, state, delivery_state,
+                    answer_utf8, answer_transfer_id, answered_at, expires_at, created_at
+             FROM ranked
+             ORDER BY sender_rank ASC, created_at ASC, asker_node ASC, request_id ASC
+             LIMIT ?4"
+        };
+        let mut stmt = self.db.prepare(sql)?;
+        type ConsultRow = (
+            String,
+            String,
+            String,
+            String,
+            String,
+            Vec<u8>,
+            String,
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+            Option<Vec<u8>>,
+            Option<i64>,
+            i64,
+            i64,
+        );
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ConsultRow> {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
+                r.get(11)?,
+                r.get(12)?,
+                r.get(13)?,
+                r.get(14)?,
+            ))
+        };
+        let rows: Vec<ConsultRow> = if let Some((after_ts, after_rid)) = after {
+            stmt.query_map(
+                params![
+                    self.local_node.as_str(),
+                    to_mailbox_id.as_str(),
+                    now_unix as i64,
+                    after_ts as i64,
+                    after_rid,
+                    capped,
+                ],
+                map_row,
+            )?
+            .collect::<rusqlite::Result<_>>()?
+        } else {
+            stmt.query_map(
+                params![
+                    self.local_node.as_str(),
+                    to_mailbox_id.as_str(),
+                    now_unix as i64,
+                    capped,
+                ],
+                map_row,
+            )?
+            .collect::<rusqlite::Result<_>>()?
+        };
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
             out.push(ConsultationRecord {
                 asker_node: NodeName::parse(&r.0)
                     .map_err(|_| V2StoreError::Corrupt("bad asker_node"))?,
@@ -3636,7 +4214,8 @@ impl V2Store {
         Ok(out)
     }
 
-    /// Answer an open consultation addressed to `responder_mailbox_id` on `local_node`.
+    /// Answer an open consultation addressed to `responder_mailbox_id` on `local_node`,
+    /// atomically enqueueing a durable outbound `reply` row in `outbox`.
     pub fn reply_local_consultation(
         &mut self,
         responder_mailbox_id: &MailboxId,
@@ -3655,15 +4234,15 @@ impl V2Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let row: Option<(String, String, String, i64)> = tx
+        let row: Option<(String, String, String, String, i64)> = tx
             .query_row(
-                "SELECT target_node, to_mailbox_id, state, expires_at
+                "SELECT target_node, from_mailbox_id, to_mailbox_id, state, expires_at
                  FROM consultations WHERE asker_node = ?1 AND request_id = ?2",
                 params![asker_node.as_str(), request_id.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
-        let Some((target, to_mb, state_s, exp)) = row else {
+        let Some((target, from_mb, to_mb, state_s, exp)) = row else {
             return Err(V2StoreError::UnauthorizedOrClosed);
         };
         if target != local_node.as_str() || to_mb != responder_mailbox_id.as_str() {
@@ -3697,11 +4276,329 @@ impl V2Store {
                 now_unix.saturating_add(PROGRESS_TOMBSTONE_SECS) as i64,
             ],
         )?;
+        let outbox_payload = json!({
+            "from_mailbox_id": responder_mailbox_id.as_str(),
+            "to_mailbox_id": from_mb,
+            "body_utf8": answer_utf8,
+        })
+        .to_string();
+        tx.execute(
+            "INSERT INTO outbox (
+                kind, target_node, asker_node, request_id, transfer_id, safe_filename,
+                payload_json, state, attempts, next_attempt_at, created_at, updated_at
+            ) VALUES ('reply', ?1, ?1, ?2, ?3, NULL, ?4, 'pending', 0, ?5, ?5, ?5)",
+            params![
+                asker_node.as_str(),
+                request_id.as_str(),
+                answer_transfer_id.as_slice(),
+                outbox_payload,
+                now_unix as i64,
+            ],
+        )?;
         tx.commit()?;
         self.get_consultation(asker_node, request_id)?
             .ok_or(V2StoreError::Corrupt(
                 "missing consultation right after reply commit",
             ))
+    }
+
+    // -----------------------------------------------------------------------
+    // Durable Outbox & Record Retention Pruning
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enqueue_artifact_outbox(
+        &mut self,
+        target_node: &NodeName,
+        asker_node: &NodeName,
+        request_id: &RequestId,
+        safe_filename: &str,
+        sha256_bytes: [u8; 32],
+        now_unix: u64,
+    ) -> Result<i64> {
+        let payload_json = json!({
+            "sha256_hex": to_lower_hex(&sha256_bytes),
+        })
+        .to_string();
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO outbox (
+                kind, target_node, asker_node, request_id, transfer_id, safe_filename,
+                payload_json, state, attempts, next_attempt_at, created_at, updated_at
+            ) VALUES ('artifact', ?1, ?2, ?3, NULL, ?4, ?5, 'pending', 0, ?6, ?6, ?6)",
+            params![
+                target_node.as_str(),
+                asker_node.as_str(),
+                request_id.as_str(),
+                safe_filename,
+                payload_json,
+                now_unix as i64,
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn reset_in_flight_outbox_on_startup(&mut self, now_unix: u64) -> Result<usize> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "UPDATE outbox SET state = 'pending', next_attempt_at = ?1, updated_at = ?1
+             WHERE state = 'in_flight'",
+            params![now_unix as i64],
+        )?;
+        tx.commit()?;
+        Ok(n)
+    }
+
+    pub fn claim_due_outbox(&mut self, limit: usize, now_unix: u64) -> Result<Vec<OutboxItem>> {
+        let capped = limit.clamp(1, 64) as i64;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        type OutboxRow = (
+            i64,
+            String,
+            String,
+            String,
+            String,
+            Option<Vec<u8>>,
+            Option<String>,
+            String,
+            i64,
+            i64,
+            i64,
+        );
+        let rows: Vec<OutboxRow> = tx
+            .prepare(
+                "SELECT id, kind, target_node, asker_node, request_id, transfer_id,
+                        safe_filename, payload_json, attempts, next_attempt_at, created_at
+                 FROM outbox
+                 WHERE state = 'pending' AND next_attempt_at <= ?1
+                 ORDER BY next_attempt_at ASC, id ASC
+                 LIMIT ?2",
+            )?
+            .query_map(params![now_unix as i64, capped], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut items = Vec::with_capacity(rows.len());
+        for r in rows {
+            let new_attempts = r.8.saturating_add(1);
+            tx.execute(
+                "UPDATE outbox SET state = 'in_flight', attempts = ?2, updated_at = ?3 WHERE id = ?1",
+                params![r.0, new_attempts, now_unix as i64],
+            )?;
+            items.push(OutboxItem {
+                id: r.0,
+                kind: OutboxKind::parse(&r.1)?,
+                target_node: NodeName::parse(&r.2)
+                    .map_err(|_| V2StoreError::Corrupt("bad outbox target_node"))?,
+                asker_node: NodeName::parse(&r.3)
+                    .map_err(|_| V2StoreError::Corrupt("bad outbox asker_node"))?,
+                request_id: RequestId::parse(&r.4)
+                    .map_err(|_| V2StoreError::Corrupt("bad outbox request_id"))?,
+                transfer_id: r
+                    .5
+                    .map(|b| blob_to_fixed::<16>(b, "bad outbox transfer_id"))
+                    .transpose()?,
+                safe_filename: r.6,
+                payload_json: r.7,
+                state: OutboxState::InFlight,
+                attempts: new_attempts as u64,
+                next_attempt_at: r.9 as u64,
+                created_at: r.10 as u64,
+                updated_at: now_unix,
+            });
+        }
+        tx.commit()?;
+        Ok(items)
+    }
+
+    pub fn mark_outbox_delivered(&mut self, id: i64, now_unix: u64) -> Result<bool> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "UPDATE outbox SET state = 'delivered', updated_at = ?2 WHERE id = ?1",
+            params![id, now_unix as i64],
+        )?;
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    pub fn mark_outbox_retry(
+        &mut self,
+        id: i64,
+        next_attempt_at: u64,
+        now_unix: u64,
+    ) -> Result<bool> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "UPDATE outbox SET state = 'pending', next_attempt_at = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, next_attempt_at as i64, now_unix as i64],
+        )?;
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    pub fn mark_outbox_failed(&mut self, id: i64, now_unix: u64) -> Result<bool> {
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "UPDATE outbox SET state = 'failed', updated_at = ?2 WHERE id = ?1",
+            params![id, now_unix as i64],
+        )?;
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    pub fn list_outbox_for_request(
+        &self,
+        asker_node: &NodeName,
+        request_id: &RequestId,
+    ) -> Result<Vec<OutboxItem>> {
+        let mut stmt = self.db.prepare(
+            "SELECT id, kind, target_node, asker_node, request_id, transfer_id,
+                    safe_filename, payload_json, state, attempts, next_attempt_at,
+                    created_at, updated_at
+             FROM outbox
+             WHERE asker_node = ?1 AND request_id = ?2
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![asker_node.as_str(), request_id.as_str()], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<Vec<u8>>>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, i64>(9)?,
+                r.get::<_, i64>(10)?,
+                r.get::<_, i64>(11)?,
+                r.get::<_, i64>(12)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let r = row?;
+            out.push(OutboxItem {
+                id: r.0,
+                kind: OutboxKind::parse(&r.1)?,
+                target_node: NodeName::parse(&r.2)
+                    .map_err(|_| V2StoreError::Corrupt("bad outbox target_node"))?,
+                asker_node: NodeName::parse(&r.3)
+                    .map_err(|_| V2StoreError::Corrupt("bad outbox asker_node"))?,
+                request_id: RequestId::parse(&r.4)
+                    .map_err(|_| V2StoreError::Corrupt("bad outbox request_id"))?,
+                transfer_id: r
+                    .5
+                    .map(|b| blob_to_fixed::<16>(b, "bad outbox transfer_id"))
+                    .transpose()?,
+                safe_filename: r.6,
+                payload_json: r.7,
+                state: OutboxState::parse(&r.8)?,
+                attempts: r.9 as u64,
+                next_attempt_at: r.10 as u64,
+                created_at: r.11 as u64,
+                updated_at: r.12 as u64,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Reclaim closed consultations, transfer dedup entries, progress tombstones,
+    /// completed/failed outbox rows, and expired artifact metadata + backing files.
+    pub fn prune_expired_records(
+        &mut self,
+        cfg: &ArtifactJournalConfig,
+        now_unix: u64,
+        retention_secs: u64,
+    ) -> Result<PruneReport> {
+        let cutoff = now_unix.saturating_sub(retention_secs) as i64;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let closed_keys: Vec<(String, String)> = tx
+            .prepare(
+                "SELECT asker_node, request_id FROM consultations
+                 WHERE state IN ('answered', 'expired', 'cancelled')
+                   AND COALESCE(answered_at, expires_at) <= ?1",
+            )?
+            .query_map(params![cutoff], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+
+        let mut report = PruneReport::default();
+        let mut files_to_remove = Vec::new();
+        for (asker, rid) in &closed_keys {
+            let opaque_names: Vec<String> = tx
+                .prepare(
+                    "SELECT opaque_name FROM artifacts WHERE asker_node = ?1 AND request_id = ?2",
+                )?
+                .query_map(params![asker, rid], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            files_to_remove.extend(opaque_names);
+            report.pruned_artifacts += tx.execute(
+                "DELETE FROM artifacts WHERE asker_node = ?1 AND request_id = ?2",
+                params![asker, rid],
+            )?;
+            report.pruned_progress += tx.execute(
+                "DELETE FROM progress_state WHERE asker_node = ?1 AND request_id = ?2",
+                params![asker, rid],
+            )?;
+            report.pruned_dedups += tx.execute(
+                "DELETE FROM transfer_dedup WHERE asker_node = ?1 AND request_id = ?2",
+                params![asker, rid],
+            )?;
+            report.pruned_consultations += tx.execute(
+                "DELETE FROM consultations WHERE asker_node = ?1 AND request_id = ?2",
+                params![asker, rid],
+            )?;
+        }
+        report.pruned_progress += tx.execute(
+            "DELETE FROM progress_state
+             WHERE closed_tombstone_until IS NOT NULL AND closed_tombstone_until <= ?1",
+            params![now_unix as i64],
+        )?;
+        report.pruned_outbox += tx.execute(
+            "DELETE FROM outbox WHERE state IN ('delivered', 'failed') AND updated_at <= ?1",
+            params![cutoff],
+        )?;
+        tx.commit()?;
+
+        for opaque in files_to_remove {
+            let path = cfg.root_dir.join(opaque);
+            if let Ok(meta) = std::fs::symlink_metadata(&path)
+                && (meta.is_file() || meta.file_type().is_symlink())
+                && std::fs::remove_file(&path).is_ok()
+            {
+                report.pruned_artifact_files += 1;
+            }
+        }
+        Ok(report)
     }
 
     /// Look up a consultation by `request_id`, preferring `asker_node == local_node`,

@@ -190,6 +190,7 @@ fn random_id_hex() -> Result<String, TokenError> {
 pub struct TokenStore {
     path: PathBuf,
     file: TokenStoreFile,
+    dirty_revocations: bool,
 }
 
 impl TokenStore {
@@ -210,7 +211,25 @@ impl TokenStore {
             }
             None => TokenStoreFile::default(),
         };
-        Ok(Self { path, file })
+        Ok(Self {
+            path,
+            file,
+            dirty_revocations: false,
+        })
+    }
+
+    pub fn has_dirty_revocations(&self) -> bool {
+        self.dirty_revocations
+    }
+
+    /// Retry persisting any in-memory emergency revocations whose initial write failed.
+    pub fn flush_pending_revocations(&mut self) -> Result<(), TokenError> {
+        if !self.dirty_revocations {
+            return Ok(());
+        }
+        Self::persist_file(&self.path, &self.file)?;
+        self.dirty_revocations = false;
+        Ok(())
     }
 
     pub fn records(&self) -> &[TokenRecord] {
@@ -221,17 +240,74 @@ impl TokenStore {
         &self.file.rotations
     }
 
-    fn persist(&self) -> Result<(), TokenError> {
+    fn persist_file(path: &Path, file: &TokenStoreFile) -> Result<(), TokenError> {
         let bytes = Zeroizing::new(
-            serde_json::to_vec(&self.file)
+            serde_json::to_vec(file)
                 .map_err(|_| TokenError::Invalid("failed to serialize token store"))?,
         );
-        write_private_file_atomic(
-            &self.path,
-            &bytes,
-            TOKEN_STORE_ENTROPY,
-            MAX_TOKEN_STORE_BYTES,
-        )?;
+        write_private_file_atomic(path, &bytes, TOKEN_STORE_ENTROPY, MAX_TOKEN_STORE_BYTES)?;
+        Ok(())
+    }
+
+    /// Normalize rotation records and surviving peer tokens after emergency revocation
+    /// of `revoked` token IDs (shared across token, agent, and port revocation paths).
+    fn normalize_rotations_after_revoke(
+        file: &mut TokenStoreFile,
+        revoked: &[String],
+        now_unix: u64,
+    ) {
+        let mut promote_to_active = Vec::new();
+        let mut retire_prepared = Vec::new();
+        for rot in &mut file.rotations {
+            if rot.phase == RotationPhase::Retired {
+                continue;
+            }
+            let old_revoked = revoked.contains(&rot.old_token_id);
+            let new_revoked = revoked.contains(&rot.new_token_id);
+            if old_revoked || new_revoked {
+                match rot.phase {
+                    RotationPhase::Prepared => {
+                        if new_revoked && !old_revoked {
+                            promote_to_active.push(rot.old_token_id.clone());
+                        } else if old_revoked && !new_revoked {
+                            // Prepared token was never activated; retire it instead of promoting.
+                            retire_prepared.push(rot.new_token_id.clone());
+                        }
+                    }
+                    RotationPhase::DualAccepted
+                    | RotationPhase::NewSessionConfirmed
+                    | RotationPhase::Migrated => {
+                        if old_revoked && !new_revoked {
+                            promote_to_active.push(rot.new_token_id.clone());
+                        } else if new_revoked && !old_revoked {
+                            promote_to_active.push(rot.old_token_id.clone());
+                        }
+                    }
+                    RotationPhase::Retired => {}
+                }
+                rot.phase = RotationPhase::Retired;
+            }
+        }
+        for tok in &mut file.tokens {
+            if promote_to_active.contains(&tok.token_id)
+                && matches!(
+                    tok.status,
+                    TokenStatus::DualAccepted | TokenStatus::RotatingOld
+                )
+            {
+                tok.status = TokenStatus::Active;
+            } else if retire_prepared.contains(&tok.token_id) && tok.status == TokenStatus::Prepared
+            {
+                tok.status = TokenStatus::Retired;
+                tok.retired_at = Some(now_unix);
+            }
+        }
+    }
+
+    fn commit_candidate(&mut self, candidate: TokenStoreFile) -> Result<(), TokenError> {
+        Self::persist_file(&self.path, &candidate)?;
+        self.file = candidate;
+        self.dirty_revocations = false;
         Ok(())
     }
 
@@ -257,7 +333,8 @@ impl TokenStore {
         let family_id = random_id_hex()?;
         let token_id = random_id_hex()?;
         let (raw, digest_hex) = generate_token_secret()?;
-        self.file.tokens.push(TokenRecord {
+        let mut candidate = self.file.clone();
+        candidate.tokens.push(TokenRecord {
             profile: profile.to_owned(),
             agent: agent.to_owned(),
             token_family_id: family_id.clone(),
@@ -268,7 +345,7 @@ impl TokenStore {
             created_at: now_unix,
             retired_at: None,
         });
-        self.persist()?;
+        self.commit_candidate(candidate)?;
         Ok((
             AuthenticatedToken {
                 profile: profile.to_owned(),
@@ -310,7 +387,8 @@ impl TokenStore {
 
         let new_token_id = random_id_hex()?;
         let (raw, digest_hex) = generate_token_secret()?;
-        self.file.tokens.push(TokenRecord {
+        let mut candidate = self.file.clone();
+        candidate.tokens.push(TokenRecord {
             profile: profile.to_owned(),
             agent: agent.to_owned(),
             token_family_id: old.token_family_id.clone(),
@@ -321,7 +399,7 @@ impl TokenStore {
             created_at: now_unix,
             retired_at: None,
         });
-        self.file.rotations.push(RotationRecord {
+        candidate.rotations.push(RotationRecord {
             profile: profile.to_owned(),
             agent: agent.to_owned(),
             token_family_id: old.token_family_id.clone(),
@@ -331,7 +409,7 @@ impl TokenStore {
             retire_deadline: 0,
             grace_secs,
         });
-        self.persist()?;
+        self.commit_candidate(candidate)?;
         Ok((
             AuthenticatedToken {
                 profile: profile.to_owned(),
@@ -351,8 +429,8 @@ impl TokenStore {
         agent: &str,
         now_unix: u64,
     ) -> Result<(), TokenError> {
-        let rot = self
-            .file
+        let mut candidate = self.file.clone();
+        let rot = candidate
             .rotations
             .iter_mut()
             .find(|r| {
@@ -363,20 +441,20 @@ impl TokenStore {
         let new_id = rot.new_token_id.clone();
         rot.phase = RotationPhase::DualAccepted;
         rot.retire_deadline = now_unix.saturating_add(rot.grace_secs);
-        for tok in &mut self.file.tokens {
+        for tok in &mut candidate.tokens {
             if tok.token_id == old_id {
                 tok.status = TokenStatus::RotatingOld;
             } else if tok.token_id == new_id {
                 tok.status = TokenStatus::DualAccepted;
             }
         }
-        self.persist()
+        self.commit_candidate(candidate)
     }
 
     /// Transition `DualAccepted -> NewSessionConfirmed` when a new token opens an MCP session.
     pub fn confirm_new_session(&mut self, token_id: &str) -> Result<bool, TokenError> {
-        let Some(rot) = self
-            .file
+        let mut candidate = self.file.clone();
+        let Some(rot) = candidate
             .rotations
             .iter_mut()
             .find(|r| r.new_token_id == token_id && r.phase == RotationPhase::DualAccepted)
@@ -384,14 +462,14 @@ impl TokenStore {
             return Ok(false);
         };
         rot.phase = RotationPhase::NewSessionConfirmed;
-        self.persist()?;
+        self.commit_candidate(candidate)?;
         Ok(true)
     }
 
     /// Transition `NewSessionConfirmed -> Migrated`.
     pub fn mark_migrated(&mut self, profile: &str, agent: &str) -> Result<(), TokenError> {
-        let rot = self
-            .file
+        let mut candidate = self.file.clone();
+        let rot = candidate
             .rotations
             .iter_mut()
             .find(|r| {
@@ -403,7 +481,7 @@ impl TokenStore {
                 "new session has not been confirmed yet",
             ))?;
         rot.phase = RotationPhase::Migrated;
-        self.persist()
+        self.commit_candidate(candidate)
     }
 
     /// Retire all `Migrated` or deadline-expired rotations, returning retired old `token_id`s.
@@ -411,9 +489,10 @@ impl TokenStore {
         &mut self,
         now_unix: u64,
     ) -> Result<Vec<String>, TokenError> {
+        let mut candidate = self.file.clone();
         let mut retired_ids = Vec::new();
         let mut promote_ids = Vec::new();
-        for rot in &mut self.file.rotations {
+        for rot in &mut candidate.rotations {
             let should_retire = match rot.phase {
                 RotationPhase::Migrated => true,
                 RotationPhase::DualAccepted | RotationPhase::NewSessionConfirmed => {
@@ -430,7 +509,7 @@ impl TokenStore {
         if retired_ids.is_empty() {
             return Ok(retired_ids);
         }
-        for tok in &mut self.file.tokens {
+        for tok in &mut candidate.tokens {
             if retired_ids.contains(&tok.token_id) && tok.status != TokenStatus::Revoked {
                 tok.status = TokenStatus::Retired;
                 tok.retired_at = Some(now_unix);
@@ -440,7 +519,7 @@ impl TokenStore {
                 tok.status = TokenStatus::Active;
             }
         }
-        self.persist()?;
+        self.commit_candidate(candidate)?;
         Ok(retired_ids)
     }
 
@@ -474,6 +553,9 @@ impl TokenStore {
         expected_port: Option<u16>,
         now_unix: u64,
     ) -> Result<(Option<AuthenticatedToken>, Vec<String>), TokenError> {
+        if self.dirty_revocations {
+            let _ = self.flush_pending_revocations();
+        }
         let newly_retired = self.retire_completed_or_expired(now_unix)?;
         let presented = sha256(raw_bearer.as_bytes());
         let mut matched: Option<AuthenticatedToken> = None;
@@ -511,14 +593,14 @@ impl TokenStore {
         found
     }
 
-    /// Emergency-revoke a specific token ID immediately.
-    /// When revoking one side of an active rotation, restores/promotes the surviving
-    /// peer token back to `Active` so the agent is not stranded.
-    pub fn emergency_revoke_token(
+    /// Emergency-revoke a specific token ID immediately in memory and attempt persistence.
+    /// Returns `(revoked_ids, persist_result)`. On persist failure, `dirty_revocations` is set
+    /// so later `flush_pending_revocations()` or writes persist the revocation.
+    pub fn emergency_revoke_token_immediate(
         &mut self,
         token_id: &str,
         now_unix: u64,
-    ) -> Result<Vec<String>, TokenError> {
+    ) -> (Vec<String>, Result<(), TokenError>) {
         let mut revoked = Vec::new();
         for tok in &mut self.file.tokens {
             if tok.token_id == token_id && tok.status != TokenStatus::Revoked {
@@ -527,57 +609,64 @@ impl TokenStore {
                 revoked.push(tok.token_id.clone());
             }
         }
-        if !revoked.is_empty() {
-            let mut promote_to_active = Vec::new();
-            let mut retire_prepared = Vec::new();
-            for rot in &mut self.file.rotations {
-                if rot.phase == RotationPhase::Retired {
-                    continue;
-                }
-                let old_revoked = revoked.contains(&rot.old_token_id);
-                let new_revoked = revoked.contains(&rot.new_token_id);
-                if old_revoked || new_revoked {
-                    match rot.phase {
-                        RotationPhase::Prepared => {
-                            if new_revoked && !old_revoked {
-                                promote_to_active.push(rot.old_token_id.clone());
-                            } else if old_revoked && !new_revoked {
-                                // Prepared token was never activated; retire it instead of promoting.
-                                retire_prepared.push(rot.new_token_id.clone());
-                            }
-                        }
-                        RotationPhase::DualAccepted
-                        | RotationPhase::NewSessionConfirmed
-                        | RotationPhase::Migrated => {
-                            if old_revoked && !new_revoked {
-                                promote_to_active.push(rot.new_token_id.clone());
-                            } else if new_revoked && !old_revoked {
-                                promote_to_active.push(rot.old_token_id.clone());
-                            }
-                        }
-                        RotationPhase::Retired => {}
-                    }
-                    rot.phase = RotationPhase::Retired;
-                }
-            }
-            for tok in &mut self.file.tokens {
-                if promote_to_active.contains(&tok.token_id)
-                    && matches!(
-                        tok.status,
-                        TokenStatus::DualAccepted | TokenStatus::RotatingOld
-                    )
-                {
-                    tok.status = TokenStatus::Active;
-                } else if retire_prepared.contains(&tok.token_id)
-                    && tok.status == TokenStatus::Prepared
-                {
-                    tok.status = TokenStatus::Retired;
-                    tok.retired_at = Some(now_unix);
-                }
-            }
-            self.persist()?;
+        if revoked.is_empty() {
+            return (revoked, Ok(()));
         }
+        Self::normalize_rotations_after_revoke(&mut self.file, &revoked, now_unix);
+        match Self::persist_file(&self.path, &self.file) {
+            Ok(()) => {
+                self.dirty_revocations = false;
+                (revoked, Ok(()))
+            }
+            Err(e) => {
+                self.dirty_revocations = true;
+                (revoked, Err(e))
+            }
+        }
+    }
+
+    /// Emergency-revoke a specific token ID immediately.
+    /// When revoking one side of an active rotation, restores/promotes the surviving
+    /// peer token back to `Active` so the agent is not stranded.
+    pub fn emergency_revoke_token(
+        &mut self,
+        token_id: &str,
+        now_unix: u64,
+    ) -> Result<Vec<String>, TokenError> {
+        let (revoked, res) = self.emergency_revoke_token_immediate(token_id, now_unix);
+        res?;
         Ok(revoked)
+    }
+
+    /// Emergency-revoke all non-revoked tokens for `(profile, agent)` immediately in memory.
+    pub fn emergency_revoke_agent_immediate(
+        &mut self,
+        profile: &str,
+        agent: &str,
+        now_unix: u64,
+    ) -> (Vec<String>, Result<(), TokenError>) {
+        let mut revoked = Vec::new();
+        for tok in &mut self.file.tokens {
+            if tok.profile == profile && tok.agent == agent && tok.status != TokenStatus::Revoked {
+                tok.status = TokenStatus::Revoked;
+                tok.retired_at = Some(now_unix);
+                revoked.push(tok.token_id.clone());
+            }
+        }
+        if revoked.is_empty() {
+            return (revoked, Ok(()));
+        }
+        Self::normalize_rotations_after_revoke(&mut self.file, &revoked, now_unix);
+        match Self::persist_file(&self.path, &self.file) {
+            Ok(()) => {
+                self.dirty_revocations = false;
+                (revoked, Ok(()))
+            }
+            Err(e) => {
+                self.dirty_revocations = true;
+                (revoked, Err(e))
+            }
+        }
     }
 
     /// Emergency-revoke all non-revoked tokens for `(profile, agent)`.
@@ -587,31 +676,18 @@ impl TokenStore {
         agent: &str,
         now_unix: u64,
     ) -> Result<Vec<String>, TokenError> {
-        let mut revoked = Vec::new();
-        for tok in &mut self.file.tokens {
-            if tok.profile == profile && tok.agent == agent && tok.status != TokenStatus::Revoked {
-                tok.status = TokenStatus::Revoked;
-                tok.retired_at = Some(now_unix);
-                revoked.push(tok.token_id.clone());
-            }
-        }
-        if !revoked.is_empty() {
-            for rot in &mut self.file.rotations {
-                if rot.profile == profile && rot.agent == agent {
-                    rot.phase = RotationPhase::Retired;
-                }
-            }
-            self.persist()?;
-        }
+        let (revoked, res) = self.emergency_revoke_agent_immediate(profile, agent, now_unix);
+        res?;
         Ok(revoked)
     }
 
-    /// Emergency-revoke all non-revoked tokens bound to `port` (port-squatting defense, §3).
-    pub fn emergency_revoke_port(
+    /// Emergency-revoke all non-revoked tokens bound to `port` immediately in memory
+    /// (port-squatting defense, §3).
+    pub fn emergency_revoke_port_immediate(
         &mut self,
         port: u16,
         now_unix: u64,
-    ) -> Result<Vec<String>, TokenError> {
+    ) -> (Vec<String>, Result<(), TokenError>) {
         let mut revoked = Vec::new();
         for tok in &mut self.file.tokens {
             if tok.bound_port == port && tok.status != TokenStatus::Revoked {
@@ -620,14 +696,30 @@ impl TokenStore {
                 revoked.push(tok.token_id.clone());
             }
         }
-        if !revoked.is_empty() {
-            for rot in &mut self.file.rotations {
-                if revoked.contains(&rot.old_token_id) || revoked.contains(&rot.new_token_id) {
-                    rot.phase = RotationPhase::Retired;
-                }
-            }
-            self.persist()?;
+        if revoked.is_empty() {
+            return (revoked, Ok(()));
         }
+        Self::normalize_rotations_after_revoke(&mut self.file, &revoked, now_unix);
+        match Self::persist_file(&self.path, &self.file) {
+            Ok(()) => {
+                self.dirty_revocations = false;
+                (revoked, Ok(()))
+            }
+            Err(e) => {
+                self.dirty_revocations = true;
+                (revoked, Err(e))
+            }
+        }
+    }
+
+    /// Emergency-revoke all non-revoked tokens bound to `port` (port-squatting defense, §3).
+    pub fn emergency_revoke_port(
+        &mut self,
+        port: u16,
+        now_unix: u64,
+    ) -> Result<Vec<String>, TokenError> {
+        let (revoked, res) = self.emergency_revoke_port_immediate(port, now_unix);
+        res?;
         Ok(revoked)
     }
 }

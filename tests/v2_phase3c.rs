@@ -1196,7 +1196,9 @@ fn auto_renew_backoff_persistence_artifact_route_and_doctor_cli_json() {
         DaemonTrustState::Healthy,
     )
     .unwrap();
-    let restored = load_reload_backoff(&reopened, NOW * 1_000).unwrap();
+    let restored = load_reload_backoff(&reopened, NOW * 1_000)
+        .unwrap()
+        .unwrap();
     assert!(!restored.should_attempt_reload(NOW * 1_000 + 1_000));
     assert!(restored.should_attempt_reload(NOW * 1_000 + 10_000));
 
@@ -1467,4 +1469,87 @@ async fn real_zenoh_mtls_loopback_e2e_and_live_reload() {
     assert!(err.receivers.is_some());
     assert!(backoff.snapshot().consecutive_failures >= 1);
     let _ = ctrl_a;
+}
+
+#[test]
+fn doctor_warns_on_corrupt_reload_backoff_and_peer_directory_preserves_higher_cert_seq() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = generate_ca(cluster_id(), NOW - 60, NOW + 365 * 86_400).unwrap();
+    let mut store = V2Store::open(
+        dir.path().join("doc.sqlite3"),
+        dir.path().join("doc-floor.json"),
+        cluster_id(),
+        node("alpha"),
+        ca.keypair.public_bytes(),
+        DaemonTrustState::Healthy,
+    )
+    .unwrap();
+    store.mark_initialized().unwrap();
+    store.set_reload_backoff_json(Some("{not-json")).unwrap();
+    let report = un_agent_link::v2::build_doctor_v2_report(&store, None, None);
+    assert!(
+        report
+            .warnings
+            .iter()
+            .any(|w| w == "reload_backoff_unreadable"),
+        "expected reload_backoff_unreadable warning, got {:?}",
+        report.warnings
+    );
+
+    // PeerDirectory::update_snapshot must not downgrade a higher cert_seq leaf cert.
+    let ed = Ed25519Keypair::generate().unwrap();
+    let x = X25519Secret::generate().unwrap();
+    let init_pk = pubkey_sha256(&ed.public_bytes());
+    let old_der = issue_leaf_cert(LeafIssueParams {
+        ca_cert_der: &ca.cert_der,
+        ca_key: &ca.keypair,
+        node_name: &node("beta"),
+        leaf_ed25519_pub: &ed.public_bytes(),
+        ext: &LeafExtV2 {
+            cert_seq: 0,
+            enc_x25519_pub: x.public_bytes(),
+            initial_pubkey_sha256: init_pk,
+        },
+        serial: serial(50),
+        not_before_unix: NOW - 60,
+        not_after_unix: NOW + 90 * 86_400,
+    })
+    .unwrap();
+    let old_leaf = verify_leaf_cert(&ca.cert_der, &old_der, &node("beta"), NOW).unwrap();
+    let new_der = issue_leaf_cert(LeafIssueParams {
+        ca_cert_der: &ca.cert_der,
+        ca_key: &ca.keypair,
+        node_name: &node("beta"),
+        leaf_ed25519_pub: &ed.public_bytes(),
+        ext: &LeafExtV2 {
+            cert_seq: 2,
+            enc_x25519_pub: x.public_bytes(),
+            initial_pubkey_sha256: init_pk,
+        },
+        serial: serial(51),
+        not_before_unix: NOW - 60,
+        not_after_unix: NOW + 90 * 86_400,
+    })
+    .unwrap();
+    let new_leaf = verify_leaf_cert(&ca.cert_der, &new_der, &node("beta"), NOW).unwrap();
+    let mut peers = un_agent_link::v2::PeerDirectory::new();
+    peers.observe_cert(node("beta"), new_der, new_leaf, NOW);
+    let snap = un_agent_link_protocol::payloads::InfoSnapshotV2 {
+        snapshot_generation: 1,
+        snapshot_seq: 1,
+        snapshot_expires_at: NOW + 120,
+        node_description: "beta".to_owned(),
+        tags: Vec::new(),
+        fixed_mailboxes: Vec::new(),
+        active_sessions: Vec::new(),
+        revocation_entry_count: 0,
+        revocation_set_hash: [0; 32],
+        issuance_event_count: 0,
+        issuance_set_hash: [0; 32],
+        issuer_epoch: None,
+        cert_epoch: None,
+        in_reply_to: None,
+    };
+    assert!(peers.update_snapshot(node("beta"), old_der, old_leaf, snap, NOW + 1));
+    assert_eq!(peers.get(&node("beta")).unwrap().leaf_cert.ext.cert_seq, 2);
 }
