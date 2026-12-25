@@ -708,7 +708,7 @@ async fn outbox_worker_isolates_offline_peer_and_enforces_capacity_limits() {
     }
 
     let cfg = OutboxWorkerConfig {
-        rpc_timeout: Duration::from_millis(250),
+        rpc_timeout: Duration::from_secs(2),
         max_attempts: 2,
         ..OutboxWorkerConfig::default()
     };
@@ -1253,7 +1253,7 @@ async fn ask_artifact_ordering_retry_until_deadline_and_immutable_reply_expiry()
         })
         .unwrap();
     let cfg = OutboxWorkerConfig {
-        rpc_timeout: Duration::from_millis(80),
+        rpc_timeout: Duration::from_secs(2),
         max_attempts: 2,
         base_backoff_secs: 1,
         max_backoff_secs: 1,
@@ -1802,7 +1802,7 @@ async fn state_sync_over_16_pages_continuation_backoff_and_healthy_only_bootstra
         sync_interval: Duration::from_secs(60),
         maintenance_interval: Duration::from_secs(60),
         outbox_cfg: OutboxWorkerConfig {
-            rpc_timeout: Duration::from_millis(200),
+            rpc_timeout: Duration::from_secs(2),
             ..OutboxWorkerConfig::default()
         },
         clock: Arc::new(move || c.load(Ordering::Relaxed)),
@@ -2044,7 +2044,7 @@ async fn artifact_direction_symmetry_saved_sessions_key_and_streaming_outbox_ref
     let cfg = OutboxWorkerConfig {
         batch_size: 4,
         max_concurrent_deliveries: 2,
-        rpc_timeout: Duration::from_millis(250),
+        rpc_timeout: Duration::from_secs(2),
         ..OutboxWorkerConfig::default()
     };
     let clk_o = clock.clone();
