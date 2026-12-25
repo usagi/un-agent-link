@@ -3308,12 +3308,18 @@ fn validate_pending_renewal_consistency(
     db_rec: Option<&NodeRenewalRecord>,
     ca_cert_der: &[u8],
     local_node: &NodeName,
+    active_leaf_sha: [u8; 32],
     now_unix: u64,
 ) -> Result<(), V2DaemonError> {
     if let Some(rec) = db_rec {
         if rec.renewal_id != st.renewal_id {
             return Err(V2DaemonError::InvalidConfig(
                 "pending renewal_id mismatch with DB".to_owned(),
+            ));
+        }
+        if rec.requested_epoch != st.requested_epoch {
+            return Err(V2DaemonError::InvalidConfig(
+                "pending requested_epoch mismatch with DB".to_owned(),
             ));
         }
         if let (Some(file_sha), Some(db_sha)) = (st.new_cert_sha256, rec.new_cert_sha256)
@@ -3323,6 +3329,28 @@ fn validate_pending_renewal_consistency(
                 "pending renewal cert hash mismatch with DB".to_owned(),
             ));
         }
+        if renewal_stage_rank(rec.state) >= renewal_stage_rank(NodeRenewalStage::ResponseVerified)
+            && st.new_cert_der.is_none()
+        {
+            return Err(V2DaemonError::InvalidConfig(
+                "DB stage expects new_cert_der but pending file lacks it".to_owned(),
+            ));
+        }
+    }
+    if st.is_self_renewal {
+        if st.self_issuance_event_cbor.is_none()
+            || st.self_resp_cbor.is_none()
+            || st.old_cert_serial.is_none()
+            || st.old_cert_not_after.is_none()
+        {
+            return Err(V2DaemonError::InvalidConfig(
+                "incomplete self-renewal fields in pending file".to_owned(),
+            ));
+        }
+    } else if st.admin_node.is_none() {
+        return Err(V2DaemonError::InvalidConfig(
+            "missing admin_node in pending member renewal".to_owned(),
+        ));
     }
     if let Some(ref prev_cert) = st.prev_cert_der {
         let (prev_leaf, _) = verify_leaf_cert_allowing_expired(
@@ -3361,9 +3389,12 @@ fn validate_pending_renewal_consistency(
             V2DaemonError::InvalidConfig("missing new_cert_der in pending renewal".to_owned())
         })?;
         let computed_sha = sha256(new_cert);
-        if let Some(expected_sha) = st.new_cert_sha256
-            && expected_sha != computed_sha
-        {
+        let Some(expected_sha) = st.new_cert_sha256 else {
+            return Err(V2DaemonError::InvalidConfig(
+                "missing new_cert_sha256 in pending renewal".to_owned(),
+            ));
+        };
+        if expected_sha != computed_sha {
             return Err(V2DaemonError::InvalidConfig(
                 "pending new_cert_sha256 mismatch".to_owned(),
             ));
@@ -3384,6 +3415,21 @@ fn validate_pending_renewal_consistency(
             return Err(V2DaemonError::InvalidConfig(
                 "pending new x25519 key mismatch".to_owned(),
             ));
+        }
+        if renewal_stage_rank(st.stage)
+            >= renewal_stage_rank(NodeRenewalStage::CredentialsInstalled)
+        {
+            let matches_new = active_leaf_sha == expected_sha;
+            let matches_prev = st
+                .prev_cert_der
+                .as_deref()
+                .is_some_and(|p| active_leaf_sha == sha256(p));
+            if !matches_new && !matches_prev {
+                return Err(V2DaemonError::InvalidConfig(
+                    "active leaf certificate matches neither pending new nor predecessor cert"
+                        .to_owned(),
+                ));
+            }
         }
     }
     Ok(())
@@ -3676,6 +3722,7 @@ async fn run_auto_renewal_once(
     };
     let (trust_state, can_issue, latest_epoch, applied_epoch, active_issuer_node, db_renewal_rec) = {
         let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+        let db_rec = s.load_node_renewal_state()?;
         (
             s.trust_state(),
             s.can_issue(),
@@ -3686,7 +3733,7 @@ async fn run_auto_renewal_once(
                 .ok()
                 .flatten()
                 .map(|e| e.active_issuer_node.clone()),
-            s.load_node_renewal_state().ok().flatten(),
+            db_rec,
         )
     };
     let has_pending_db = db_renewal_rec.is_some();
@@ -3694,14 +3741,25 @@ async fn run_auto_renewal_once(
         return Ok(false);
     }
 
-    if let Some(ref p) = existing_pending {
+    let initial_active_sha = sha256(&leaf_der);
+    if let Some(ref mut p) = existing_pending {
         validate_pending_renewal_consistency(
             p,
             db_renewal_rec.as_ref(),
             &ca_cert_der,
             &local_node,
+            initial_active_sha,
             now,
         )?;
+        // Conservatively treat a renewal as CommitPending if either file or DB recorded it.
+        if let Some(ref rec) = db_renewal_rec
+            && rec.state == NodeRenewalStage::CommitPending
+            && renewal_stage_rank(p.stage) < renewal_stage_rank(NodeRenewalStage::CommitPending)
+            && renewal_stage_rank(p.stage)
+                >= renewal_stage_rank(NodeRenewalStage::CredentialsInstalled)
+        {
+            p.stage = NodeRenewalStage::CommitPending;
+        }
     }
 
     // Use predecessor leaf when resuming a pending renewal so expiry of S1 or S2 never blocks completion.
@@ -3731,33 +3789,175 @@ async fn run_auto_renewal_once(
         return Ok(false);
     }
 
-    // Case A: Local active issuer self-renews with crash-safe order:
-    //   1. Persist pending bundle + prev backup FIRST
-    //   2. Atomically install new identity bundle (no DB revocation scheduled if write fails!)
-    //   3. Reload live TLS (must succeed before DB commit!)
-    //   4. Record idempotent issuer renewal + commit + epoch + clear pending
-    let is_self_flow = existing_pending
-        .as_ref()
-        .map_or(can_issue && has_ca_key, |p| p.is_self_renewal);
-    if is_self_flow && can_issue && has_ca_key {
-        if let Some(p) = existing_pending.take() {
-            let active_sha = sha256(&leaf_der);
-            let s2_installed = renewal_stage_rank(p.stage)
-                >= renewal_stage_rank(NodeRenewalStage::CredentialsInstalled)
-                || p.new_cert_sha256 == Some(active_sha);
+    // Role-transition handling:
+    // - A promoted active issuer holding an older member pending MUST resolve it before self-renewing.
+    // - A demoted issuer holding a self-renewal pending MUST NEVER fall through to member Case B.
+    if let Some(ref p) = existing_pending
+        && !p.is_self_renewal
+        && can_issue
+        && has_ca_key
+    {
+        let p = existing_pending.take().unwrap();
+        let active_sha = sha256(&leaf_der);
+        let s2_installed = renewal_stage_rank(p.stage)
+            >= renewal_stage_rank(NodeRenewalStage::CredentialsInstalled)
+            || p.new_cert_sha256 == Some(active_sha);
+        if !s2_installed {
+            {
+                let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+                s.clear_node_renewal_state()?;
+            }
+            if let Err(e) = fs::remove_file(&pend_path)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(V2DaemonError::Io(e));
+            }
+            // Proceed directly to Case A self-renewal with no stale member pending.
+        } else {
             let old_serial = p.old_cert_serial.unwrap_or(old_leaf.serial);
-            let already_committed = {
+            let new_cert_der = p.new_cert_der.clone().ok_or_else(|| {
+                V2DaemonError::InvalidConfig("missing new_cert_der in member pending".to_owned())
+            })?;
+            let new_cert_sha = p.new_cert_sha256.unwrap_or_else(|| sha256(&new_cert_der));
+            let valid_new = verify_leaf_cert(&ca_cert_der, &new_cert_der, &local_node, now).ok();
+            let (already_committed, s2_revoked) = {
                 let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-                s.lookup_issuer_renewal(&local_node, old_serial)
-                    .ok()
-                    .flatten()
+                let db_committed = s
+                    .lookup_issuer_renewal(&local_node, old_serial)?
                     .is_some_and(|row| {
                         row.renewal_id == p.renewal_id
                             && matches!(
                                 row.state.as_str(),
                                 "old_serial_revocation_scheduled" | "old_serial_revoked"
                             )
-                    })
+                    });
+                let rev_committed = s.has_signed_renewal_commit_revocation(
+                    &local_node,
+                    old_serial,
+                    &p.renewal_id,
+                    &new_cert_sha,
+                );
+                let r2 = valid_new.as_ref().is_some_and(|nl| {
+                    s.revocations().is_revoked(
+                        &local_node,
+                        &pubkey_sha256(&p.new_ed.public_bytes()),
+                        nl.serial,
+                    )
+                });
+                (db_committed || rev_committed, r2)
+            };
+            if already_committed && !s2_revoked {
+                {
+                    let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+                    s.set_applied_cert_epoch(p.requested_epoch.max(applied_epoch))?;
+                    s.clear_node_renewal_state()?;
+                }
+                if let Err(e) = fs::remove_file(&pend_path)
+                    && e.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(V2DaemonError::Io(e));
+                }
+                publish_and_discover_once(
+                    runtime,
+                    swappable.as_ref(),
+                    rpc_timeout,
+                    clock(),
+                    &pdir.known_peers_path(),
+                )
+                .await;
+                return Ok(true);
+            }
+            if p.stage == NodeRenewalStage::CommitPending
+                && !s2_revoked
+                && let Some(ref nl) = valid_new
+            {
+                let adopted = {
+                    let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+                    s.record_issuer_renewal_commit_with_handover(
+                        &local_node,
+                        p.renewal_id,
+                        new_cert_sha,
+                        nl,
+                        now,
+                    )
+                };
+                if adopted.is_ok() {
+                    {
+                        let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+                        s.set_applied_cert_epoch(p.requested_epoch.max(applied_epoch))?;
+                        s.clear_node_renewal_state()?;
+                    }
+                    if let Err(e) = fs::remove_file(&pend_path)
+                        && e.kind() != io::ErrorKind::NotFound
+                    {
+                        return Err(V2DaemonError::Io(e));
+                    }
+                    publish_and_discover_once(
+                        runtime,
+                        swappable.as_ref(),
+                        rpc_timeout,
+                        clock(),
+                        &pdir.known_peers_path(),
+                    )
+                    .await;
+                    return Ok(true);
+                }
+            }
+            rollback_pending_renewal_to_predecessor(
+                pdir,
+                runtime,
+                swappable,
+                #[cfg(feature = "zenoh")]
+                zenoh_mgr,
+                readiness,
+                bootstrap_peers,
+                clock,
+                &p,
+            )
+            .await?;
+            return Ok(false);
+        }
+    }
+
+    // Case A: Local active issuer self-renews with crash-safe order:
+    //   1. Persist pending bundle + prev backup FIRST
+    //   2. Atomically install new identity bundle (no DB revocation scheduled if write fails!)
+    //   3. Reload live TLS (must succeed before DB commit!)
+    //   4. Record idempotent issuer renewal + commit + epoch + clear pending
+    // Any existing self-renewal pending MUST stay inside Case A even after demotion.
+    let is_self_flow = existing_pending
+        .as_ref()
+        .map_or(can_issue && has_ca_key, |p| p.is_self_renewal);
+    if is_self_flow {
+        if let Some(p) = existing_pending.take() {
+            let active_sha = sha256(&leaf_der);
+            let s2_installed = renewal_stage_rank(p.stage)
+                >= renewal_stage_rank(NodeRenewalStage::CredentialsInstalled)
+                || p.new_cert_sha256 == Some(active_sha);
+            let old_serial = p.old_cert_serial.unwrap_or(old_leaf.serial);
+            let new_cert_sha = p
+                .new_cert_sha256
+                .or_else(|| p.new_cert_der.as_deref().map(sha256));
+            let already_committed = {
+                let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+                let db_committed = s
+                    .lookup_issuer_renewal(&local_node, old_serial)?
+                    .is_some_and(|row| {
+                        row.renewal_id == p.renewal_id
+                            && matches!(
+                                row.state.as_str(),
+                                "old_serial_revocation_scheduled" | "old_serial_revoked"
+                            )
+                    });
+                let rev_committed = new_cert_sha.is_some_and(|sha| {
+                    s.has_signed_renewal_commit_revocation(
+                        &local_node,
+                        old_serial,
+                        &p.renewal_id,
+                        &sha,
+                    )
+                });
+                db_committed || rev_committed
             };
             if already_committed {
                 {
@@ -3779,6 +3979,35 @@ async fn run_auto_renewal_once(
                 )
                 .await;
                 return Ok(true);
+            }
+            if !can_issue || !has_ca_key {
+                // Demoted while self-renewal was uncommitted: discard or roll back so next pass
+                // renews as a normal member against the new active issuer.
+                if !s2_installed {
+                    {
+                        let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+                        s.clear_node_renewal_state()?;
+                    }
+                    if let Err(e) = fs::remove_file(&pend_path)
+                        && e.kind() != io::ErrorKind::NotFound
+                    {
+                        return Err(V2DaemonError::Io(e));
+                    }
+                } else {
+                    rollback_pending_renewal_to_predecessor(
+                        pdir,
+                        runtime,
+                        swappable,
+                        #[cfg(feature = "zenoh")]
+                        zenoh_mgr,
+                        readiness,
+                        bootstrap_peers,
+                        clock,
+                        &p,
+                    )
+                    .await?;
+                }
+                return Ok(false);
             }
             if now >= p.issued_at.saturating_add(UNCOMMITTED_RENEWAL_TTL_SECS) {
                 if !s2_installed {
@@ -3811,6 +4040,9 @@ async fn run_auto_renewal_once(
             } else {
                 existing_pending = Some(p);
             }
+        }
+        if !can_issue || !has_ca_key {
+            return Ok(false);
         }
         let active_peers = compute_active_known_peers(pdir, runtime, bootstrap_peers);
         let issuer_ready = {
@@ -3941,13 +4173,13 @@ async fn run_auto_renewal_once(
             };
             save_pending_renewal_state(&pend_path, &created)?;
             let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = s.save_node_renewal_state(
+            s.save_node_renewal_state(
                 created.renewal_id,
                 created.requested_epoch,
                 NodeRenewalStage::ResponseVerified,
                 created.new_cert_sha256,
                 now,
-            );
+            )?;
             created
         };
 
@@ -3977,6 +4209,7 @@ async fn run_auto_renewal_once(
         if renewal_stage_rank(st.stage) < renewal_stage_rank(NodeRenewalStage::CredentialsInstalled)
             || active_sha != new_cert_sha
         {
+            verify_leaf_cert(&ca_cert_der, &new_cert_der, &local_node, clock())?;
             persist_rotated_identity(
                 pdir,
                 runtime,
@@ -3989,13 +4222,13 @@ async fn run_auto_renewal_once(
             st.stage = NodeRenewalStage::CredentialsInstalled;
             save_pending_renewal_state(&pend_path, &st)?;
             let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = s.save_node_renewal_state(
+            s.save_node_renewal_state(
                 st.renewal_id,
                 st.requested_epoch,
                 NodeRenewalStage::CredentialsInstalled,
                 Some(new_cert_sha),
                 now,
-            );
+            )?;
         }
 
         // Step 3: Gate issuer commit on live TLS reload succeeding.
@@ -4018,13 +4251,13 @@ async fn run_auto_renewal_once(
             st.stage = NodeRenewalStage::TransportReloaded;
             save_pending_renewal_state(&pend_path, &st)?;
             let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = s.save_node_renewal_state(
+            s.save_node_renewal_state(
                 st.renewal_id,
                 st.requested_epoch,
                 NodeRenewalStage::TransportReloaded,
                 Some(new_cert_sha),
                 now,
-            );
+            )?;
         }
 
         // Step 4: Now that new credentials are installed and active, commit issuer renewal idempotently.
@@ -4118,7 +4351,7 @@ async fn run_auto_renewal_once(
         };
         save_pending_renewal_state(&pend_path, &created)?;
         let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = s.save_node_renewal_state(rid, ep, NodeRenewalStage::Prepared, None, now);
+        s.save_node_renewal_state(rid, ep, NodeRenewalStage::Prepared, None, now)?;
         created
     };
 
@@ -4255,9 +4488,15 @@ async fn run_auto_renewal_once(
         }
         let ack = rev;
         if ack.status == AckStatus::Rejected && ack.subcode == AckSubcode::RequestClosed {
-            let _ = fs::remove_file(&pend_path);
-            let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = s.clear_node_renewal_state();
+            {
+                let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+                s.clear_node_renewal_state()?;
+            }
+            if let Err(e) = fs::remove_file(&pend_path)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(V2DaemonError::Io(e));
+            }
             return Ok(false);
         }
         if !matches!(ack.status, AckStatus::Ok | AckStatus::Duplicate) {
@@ -4280,13 +4519,13 @@ async fn run_auto_renewal_once(
             let _ = s.insert_issuer_epoch(renew_resp.issuer_epoch);
             let _ = s.insert_cert_epoch(renew_resp.cert_epoch);
             s.issuances_mut().observe_leaf(&new_leaf);
-            let _ = s.save_node_renewal_state(
+            s.save_node_renewal_state(
                 st.renewal_id,
                 st.requested_epoch,
                 NodeRenewalStage::ResponseVerified,
                 Some(new_cert_sha),
                 now_resp,
-            );
+            )?;
         }
         st.stage = NodeRenewalStage::ResponseVerified;
         st.issued_at = now_resp;
@@ -4303,7 +4542,7 @@ async fn run_auto_renewal_once(
     let new_cert_sha = st.new_cert_sha256.unwrap_or_else(|| sha256(&new_cert_der));
     let resp_cert_epoch = st.resp_cert_epoch.unwrap_or(st.requested_epoch);
     let check_now = clock();
-    let (new_leaf_info, _new_leaf_currently_valid) = verify_leaf_cert_allowing_expired(
+    let (new_leaf_info, new_leaf_currently_valid) = verify_leaf_cert_allowing_expired(
         &ca_cert_der,
         &new_cert_der,
         &local_node,
@@ -4324,7 +4563,8 @@ async fn run_auto_renewal_once(
     // so a lost ACK across a 1h outage never discards a committed S2 or restores a revoked S1.
     if new_cert_revoked
         || (st.stage != NodeRenewalStage::CommitPending
-            && check_now >= st.issued_at.saturating_add(UNCOMMITTED_RENEWAL_TTL_SECS))
+            && (!new_leaf_currently_valid
+                || check_now >= st.issued_at.saturating_add(UNCOMMITTED_RENEWAL_TTL_SECS)))
     {
         rollback_pending_renewal_to_predecessor(
             pdir,
@@ -4352,6 +4592,7 @@ async fn run_auto_renewal_once(
     if renewal_stage_rank(st.stage) < renewal_stage_rank(NodeRenewalStage::CredentialsInstalled)
         || active_sha != new_cert_sha
     {
+        verify_leaf_cert(&ca_cert_der, &new_cert_der, &local_node, check_now)?;
         persist_rotated_identity(
             pdir,
             runtime,
@@ -4364,13 +4605,13 @@ async fn run_auto_renewal_once(
         st.stage = NodeRenewalStage::CredentialsInstalled;
         save_pending_renewal_state(&pend_path, &st)?;
         let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = s.save_node_renewal_state(
+        s.save_node_renewal_state(
             st.renewal_id,
             st.requested_epoch,
             NodeRenewalStage::CredentialsInstalled,
             Some(new_cert_sha),
             check_now,
-        );
+        )?;
     }
 
     // Stage 2 -> 3 -> 4: Live TLS reload gates CaRenewCommit. On DualSessionSwap (ephemeral
@@ -4405,20 +4646,34 @@ async fn run_auto_renewal_once(
             clock,
             true,
             move |new_outbound| async move {
-                // Persist CommitPending only after the replacement session is open and swapped.
+                // Persist CommitPending durably to BOTH file and DB BEFORE sending CaRenewCommit.
                 let cp_now = clk_hook();
                 {
                     let mut guard = st_stage_mut.lock().unwrap_or_else(|e| e.into_inner());
+                    let prev_stage = guard.stage;
                     guard.stage = NodeRenewalStage::CommitPending;
-                    if save_pending_renewal_state(&pend_hook, &guard).is_ok() {
+                    if let Err(e) = save_pending_renewal_state(&pend_hook, &guard) {
+                        guard.stage = prev_stage;
+                        return Err(un_agent_link_zenoh::TransportError::Backend(format!(
+                            "failed to persist CommitPending file before commit send: {e}"
+                        )));
+                    }
+                    let db_res = {
                         let mut s = rt_hook.store.lock().unwrap_or_else(|e| e.into_inner());
-                        let _ = s.save_node_renewal_state(
+                        s.save_node_renewal_state(
                             rid_hook,
                             req_ep_hook,
                             NodeRenewalStage::CommitPending,
                             Some(new_cert_sha),
                             cp_now,
-                        );
+                        )
+                    };
+                    if let Err(e) = db_res {
+                        guard.stage = prev_stage;
+                        let _ = save_pending_renewal_state(&pend_hook, &guard);
+                        return Err(un_agent_link_zenoh::TransportError::Backend(format!(
+                            "failed to persist CommitPending DB state before commit send: {e}"
+                        )));
                     }
                 }
                 if let Ok((ctx, res)) = send_renew_commit_over_transport(
@@ -4453,13 +4708,13 @@ async fn run_auto_renewal_once(
         st.stage = NodeRenewalStage::CommitPending;
         save_pending_renewal_state(&pend_path, &st)?;
         let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = s.save_node_renewal_state(
+        s.save_node_renewal_state(
             st.renewal_id,
             st.requested_epoch,
             NodeRenewalStage::CommitPending,
             Some(new_cert_sha),
             cp_now,
-        );
+        )?;
     }
 
     // Stage 4: Send CaRenewCommit signed with the newly installed leaf cert & key
@@ -4490,7 +4745,7 @@ async fn run_auto_renewal_once(
         Ok(b) => b,
         Err(orig_err) => {
             // zenoh-transport §2.2: rediscover active issuer epoch and sync revocations on commit timeout.
-            let _ = rediscover_active_issuer_node(
+            if let Some(next_admin) = rediscover_active_issuer_node(
                 pdir,
                 runtime,
                 swappable,
@@ -4499,20 +4754,31 @@ async fn run_auto_renewal_once(
                 clock,
                 &local_node,
             )
-            .await;
-            let (s1_revoked, s2_revoked) = {
+            .await
+                && next_admin != admin_node
+            {
+                st.admin_node = Some(next_admin);
+                save_pending_renewal_state(&pend_path, &st)?;
+            }
+            let (s1_revoked, s1_committed, s2_revoked) = {
                 let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
                 let r1 = s
                     .revocations()
                     .is_revoked(&local_node, &old_pk_sha, old_serial_for_check);
+                let c1 = s.has_signed_renewal_commit_revocation(
+                    &local_node,
+                    old_serial_for_check,
+                    &st.renewal_id,
+                    &new_cert_sha,
+                );
                 let r2 = s.revocations().is_revoked(
                     &local_node,
                     &pubkey_sha256(&st.new_ed.public_bytes()),
                     new_leaf_info.serial,
                 );
-                (r1, r2)
+                (r1, c1, r2)
             };
-            if s1_revoked && !s2_revoked {
+            if s1_committed && !s2_revoked {
                 {
                     let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
                     s.set_applied_cert_epoch(resp_cert_epoch.max(applied_epoch))?;
@@ -4539,6 +4805,12 @@ async fn run_auto_renewal_once(
                 )
                 .await?;
                 return Ok(false);
+            }
+            if s1_revoked {
+                return Err(V2DaemonError::InvalidConfig(
+                    "predecessor revoked without matching renewal commit proof; preserving pending renewal"
+                        .to_owned(),
+                ));
             }
             if clock() >= st.issued_at.saturating_add(UNCOMMITTED_RENEWAL_TTL_SECS)
                 && let (Some(prev_cert), Some(prev_ed)) =
@@ -4621,7 +4893,7 @@ async fn run_auto_renewal_once(
             let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
             let _ = s.insert_issuer_epoch(newer_epoch);
         }
-        let _ = rediscover_active_issuer_node(
+        if let Some(next_admin) = rediscover_active_issuer_node(
             pdir,
             runtime,
             swappable,
@@ -4630,20 +4902,31 @@ async fn run_auto_renewal_once(
             clock,
             &local_node,
         )
-        .await;
-        let (s1_revoked, s2_revoked) = {
+        .await
+            && next_admin != admin_node
+        {
+            st.admin_node = Some(next_admin);
+            save_pending_renewal_state(&pend_path, &st)?;
+        }
+        let (s1_revoked, s1_committed, s2_revoked) = {
             let s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
             let r1 = s
                 .revocations()
                 .is_revoked(&local_node, &old_pk_sha, old_serial_for_check);
+            let c1 = s.has_signed_renewal_commit_revocation(
+                &local_node,
+                old_serial_for_check,
+                &st.renewal_id,
+                &new_cert_sha,
+            );
             let r2 = s.revocations().is_revoked(
                 &local_node,
                 &pubkey_sha256(&st.new_ed.public_bytes()),
                 new_leaf_info.serial,
             );
-            (r1, r2)
+            (r1, c1, r2)
         };
-        if s1_revoked && !s2_revoked {
+        if s1_committed && !s2_revoked {
             {
                 let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
                 s.set_applied_cert_epoch(resp_cert_epoch.max(applied_epoch))?;
@@ -4671,6 +4954,12 @@ async fn run_auto_renewal_once(
             .await?;
             return Ok(false);
         }
+        if s1_revoked {
+            return Err(V2DaemonError::InvalidConfig(
+                "predecessor revoked without matching renewal commit proof; preserving pending renewal"
+                    .to_owned(),
+            ));
+        }
         return Err(V2DaemonError::InvalidConfig(
             "CaRenewCommit hit NotActiveIssuer; preserving both generations until confirmed"
                 .to_owned(),
@@ -4684,13 +4973,15 @@ async fn run_auto_renewal_once(
             .flatten()
             .is_some_and(|ie| ie.active_issuer_node == admin_node)
     };
-    if matches!(commit_ack.status, AckStatus::Invalid | AckStatus::Revoked)
+    let should_rollback = commit_ack.status == AckStatus::Revoked
+        || (commit_ack.status == AckStatus::Invalid
+            && (commit_ack.subcode != AckSubcode::IdConflict || current_issuer_still_admin))
         || (commit_ack.status == AckStatus::Rejected
             && (matches!(
                 commit_ack.subcode,
                 AckSubcode::RequestClosed | AckSubcode::ReplayMismatch
-            ) || (commit_ack.subcode == AckSubcode::IdConflict && current_issuer_still_admin)))
-    {
+            ) || (commit_ack.subcode == AckSubcode::IdConflict && current_issuer_still_admin)));
+    if should_rollback {
         rollback_pending_renewal_to_predecessor(
             pdir,
             runtime,

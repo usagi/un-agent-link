@@ -1774,10 +1774,11 @@ impl V2DaemonRuntime {
                         let detail = latest_issuer_epoch_cbor(&s);
                         (AckStatus::Rejected, AckSubcode::NotActiveIssuer, detail)
                     } else {
-                        match s.record_issuer_renewal_commit(
+                        match s.record_issuer_renewal_commit_with_handover(
                             &sender,
                             commit.renewal_id,
                             sender_cert_sha,
+                            &opened.sender_cert,
                             now_unix,
                         ) {
                             Ok(_) => (AckStatus::Ok, AckSubcode::None, Vec::new()),
@@ -2017,9 +2018,12 @@ impl V2DaemonRuntime {
         let mut errors = Vec::new();
         for item in due {
             let reason = if item.target_is_new_serial {
-                "uncommitted renewal certificate expired"
+                "uncommitted renewal certificate expired".to_owned()
             } else {
-                "renewed predecessor certificate"
+                crate::v2::store::renewal_commit_revocation_reason(
+                    &item.renewal_id,
+                    &item.new_cert_sha256,
+                )
             };
             let entry = match RevocationEntryV2::sign(
                 &ca_key,
@@ -2030,7 +2034,7 @@ impl V2DaemonRuntime {
                 Some(item.target_cert_serial),
                 local_node.clone(),
                 now_unix,
-                reason.to_owned(),
+                reason,
                 item.target_cert_not_after,
             ) {
                 Ok(e) => e,

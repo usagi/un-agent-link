@@ -832,9 +832,23 @@ pub struct PendingRenewalRevocation {
     pub target_cert_not_after: u64,
     pub target_is_new_serial: bool,
     pub renewal_id: [u8; 16],
+    pub new_cert_sha256: [u8; 32],
     pub state: String,
     pub issued_at: u64,
     pub revoke_due_at: Option<u64>,
+}
+
+/// Deterministic CA-signed revocation reason binding a predecessor revocation
+/// to a specific renewal commit (`renewal_id` and `new_cert_sha256`).
+pub(crate) fn renewal_commit_revocation_reason(
+    renewal_id: &[u8; 16],
+    new_cert_sha256: &[u8; 32],
+) -> String {
+    format!(
+        "renewed:{}:{}",
+        to_lower_hex(renewal_id),
+        to_lower_hex(new_cert_sha256)
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3973,13 +3987,181 @@ impl V2Store {
         Ok(old_serial)
     }
 
+    /// Check whether the verified revocation set contains a CA-signed certificate revocation
+    /// specifically binding `(node, old_serial)` to `(renewal_id, new_cert_sha256)`.
+    pub fn has_signed_renewal_commit_revocation(
+        &self,
+        node: &NodeName,
+        old_serial: CertSerial,
+        renewal_id: &[u8; 16],
+        new_cert_sha256: &[u8; 32],
+    ) -> bool {
+        let expected_reason = renewal_commit_revocation_reason(renewal_id, new_cert_sha256);
+        let mut cursor: Option<[u8; 32]> = None;
+        while let Ok((page, has_more)) = self.revocations.page_after(cursor, 64) {
+            if page.is_empty() {
+                break;
+            }
+            for entry in &page {
+                if entry.scope == un_agent_link_protocol::state::RevocationScope::Certificate
+                    && entry.target_node == *node
+                    && entry.cert_serial == Some(old_serial)
+                    && entry.reason == expected_reason
+                {
+                    return true;
+                }
+                if let Ok(d) = entry.entry_digest() {
+                    cursor = Some(d);
+                }
+            }
+            if !has_more {
+                break;
+            }
+        }
+        false
+    }
+
+    /// Record `RenewCommitV2`, allowing an active successor issuer to adopt an uncommitted
+    /// renewal issued by a previous issuer epoch when verified CA-signed `IssuanceEventV2`
+    /// entries prove both the renewal certificate and its unique predecessor.
+    pub fn record_issuer_renewal_commit_with_handover(
+        &mut self,
+        sender_node: &NodeName,
+        renewal_id: [u8; 16],
+        sender_cert_sha256: [u8; 32],
+        new_leaf: &un_agent_link_protocol::cert::VerifiedLeafCert,
+        now_unix: u64,
+    ) -> Result<CertSerial> {
+        let existing_match: Option<i64> = self
+            .db
+            .query_row(
+                "SELECT 1 FROM issuer_renewals
+                 WHERE node_name = ?1 AND (renewal_id = ?2 OR new_cert_sha256 = ?3)
+                 LIMIT 1",
+                params![
+                    sender_node.as_str(),
+                    renewal_id.as_slice(),
+                    sender_cert_sha256.as_slice(),
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing_match.is_some() {
+            return self.record_issuer_renewal_commit(
+                sender_node,
+                renewal_id,
+                sender_cert_sha256,
+                now_unix,
+            );
+        }
+        if !self.can_issue() {
+            return Err(V2StoreError::TrustStateViolation(
+                "node is not allowed to issue or adopt renewals",
+            ));
+        }
+        let cur_epoch = self
+            .issuer_epochs
+            .current_active()?
+            .map(|e| e.issuer_epoch)
+            .ok_or(V2StoreError::TrustStateViolation(
+                "missing active issuer epoch",
+            ))?;
+        if new_leaf.ext.cert_seq == 0 {
+            return Err(V2StoreError::InvalidInput(
+                "renewal handover requires cert_seq >= 1",
+            ));
+        }
+        let new_pk_sha = pubkey_sha256(&new_leaf.ed25519_pub);
+        let mut s2_iss: Option<IssuanceEventV2> = None;
+        let mut pred_matches: Vec<IssuanceEventV2> = Vec::new();
+        let mut cursor: Option<[u8; 32]> = None;
+        while let Ok((page, has_more)) = self.issuances.page_after(cursor, 64) {
+            if page.is_empty() {
+                break;
+            }
+            for ev in page {
+                if let Ok(d) = ev.entry_digest() {
+                    cursor = Some(d);
+                }
+                if ev.node_name == *sender_node
+                    && ev.initial_pubkey_sha256 == new_leaf.ext.initial_pubkey_sha256
+                {
+                    if ev.cert_serial == new_leaf.serial
+                        && ev.cert_seq == new_leaf.ext.cert_seq
+                        && ev.current_pubkey_sha256 == new_pk_sha
+                        && ev.event_kind == un_agent_link_protocol::state::IssuanceKind::Renew
+                        && ev.issuer_epoch < cur_epoch
+                    {
+                        s2_iss = Some(ev);
+                    } else if ev.cert_seq == new_leaf.ext.cert_seq - 1 {
+                        pred_matches.push(ev);
+                    }
+                }
+            }
+            if !has_more {
+                break;
+            }
+        }
+        let Some(s2_ev) = s2_iss else {
+            return Err(V2StoreError::InvalidInput(
+                "matching prior-epoch renewal issuance event not found for handover commit",
+            ));
+        };
+        if pred_matches.len() != 1 {
+            return Err(V2StoreError::InvalidInput(
+                "unique predecessor issuance event not found for handover commit",
+            ));
+        }
+        let pred = &pred_matches[0];
+        let old_serial = pred.cert_serial;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let conflict: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT renewal_id FROM issuer_renewals
+                 WHERE node_name = ?1 AND old_cert_serial = ?2",
+                params![sender_node.as_str(), old_serial.as_bytes().as_slice()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if conflict.is_some() {
+            return Err(V2StoreError::RenewalConflict);
+        }
+        let due = now_unix.saturating_add(RENEWAL_COMMIT_REVOKE_DELAY_SECS) as i64;
+        tx.execute(
+            "INSERT INTO issuer_renewals (
+                node_name, old_cert_serial, renewal_id, new_cert_serial,
+                new_cert_sha256, new_ed25519_pubkey, new_enc_x25519_pub,
+                old_cert_not_after, new_cert_not_after,
+                state, issued_at, revoke_due_at, response_cbor
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'old_serial_revocation_scheduled', ?10, ?11, ?12)",
+            params![
+                sender_node.as_str(),
+                old_serial.as_bytes().as_slice(),
+                renewal_id.as_slice(),
+                new_leaf.serial.as_bytes().as_slice(),
+                sender_cert_sha256.as_slice(),
+                new_leaf.ed25519_pub.as_slice(),
+                new_leaf.ext.enc_x25519_pub.as_slice(),
+                pred.not_after as i64,
+                new_leaf.not_after as i64,
+                s2_ev.issued_at as i64,
+                due,
+                &[] as &[u8],
+            ],
+        )?;
+        tx.commit()?;
+        Ok(old_serial)
+    }
+
     /// Return overdue committed renewals (revoking `old_cert_serial`) and expired uncommitted
     /// renewals (revoking the uncommitted `new_cert_serial` so the predecessor remains usable).
     pub fn due_renewal_revocations(&self, now_unix: u64) -> Result<Vec<PendingRenewalRevocation>> {
         let uncommitted_cutoff = now_unix.saturating_sub(RENEWAL_PENDING_TTL_SECS) as i64;
         let mut stmt = self.db.prepare(
             "SELECT node_name, old_cert_serial, old_cert_not_after, new_cert_serial, new_cert_not_after,
-                    renewal_id, state, issued_at, revoke_due_at
+                    renewal_id, new_cert_sha256, state, issued_at, revoke_due_at
              FROM issuer_renewals
              WHERE (state = 'old_serial_revocation_scheduled' AND revoke_due_at <= ?1)
                 OR (state = 'issued_pending' AND issued_at <= ?2)",
@@ -3992,15 +4174,26 @@ impl V2Store {
                 r.get::<_, Vec<u8>>(3)?,
                 r.get::<_, i64>(4)?,
                 r.get::<_, Vec<u8>>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, i64>(7)?,
-                r.get::<_, Option<i64>>(8)?,
+                r.get::<_, Vec<u8>>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, Option<i64>>(9)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (node_s, old_ser_raw, old_na, new_ser_raw, new_na, rid_raw, state, issued_at, due) =
-                row?;
+            let (
+                node_s,
+                old_ser_raw,
+                old_na,
+                new_ser_raw,
+                new_na,
+                rid_raw,
+                new_sha_raw,
+                state,
+                issued_at,
+                due,
+            ) = row?;
             let old_cert_serial = CertSerial::from_bytes(blob_to_fixed::<16>(
                 old_ser_raw,
                 "bad renewal old_cert_serial",
@@ -4023,6 +4216,7 @@ impl V2Store {
                 target_cert_not_after,
                 target_is_new_serial,
                 renewal_id: blob_to_fixed::<16>(rid_raw, "bad renewal_id")?,
+                new_cert_sha256: blob_to_fixed::<32>(new_sha_raw, "bad renewal new_cert_sha256")?,
                 state,
                 issued_at: issued_at as u64,
                 revoke_due_at: due.map(|d| d as u64),
