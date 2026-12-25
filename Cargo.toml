@@ -30,6 +30,8 @@ ring = "0.17"
 rpassword = "7"
 zeroize = "1"
 uuid = "1"
+un-agent-link-protocol = { path = "crates/un-agent-link-protocol" }
+un-agent-link-zenoh = { path = "crates/un-agent-link-zenoh" }
 rmcp = { version = "3.16", default-features = false, features = ["server", "transport-io"] }
 rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
@@ -53,7 +55,7 @@ time = { version = "0.3", optional = true }
 [features]
 default = ["zenoh", "gui"]
 gui = ["zenoh", "dep:png", "dep:unuit", "dep:softbuffer", "dep:winit", "unuit-field/shell", "unuit-field/workspace", "unuit-field/data"]
-zenoh = ["dep:gethostname","dep:if-addrs","dep:toml_edit","dep:zenoh", "dep:x509-parser", "dep:base64", "dep:rustls", "dep:rcgen", "dep:socket2", "dep:zenoh-codec", "dep:zenoh-protocol", "dep:time"]
+zenoh = ["dep:gethostname","dep:if-addrs","dep:toml_edit","dep:zenoh", "un-agent-link-zenoh/zenoh-transport", "dep:x509-parser", "dep:base64", "dep:rustls", "dep:rcgen", "dep:socket2", "dep:zenoh-codec", "dep:zenoh-protocol", "dep:time"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

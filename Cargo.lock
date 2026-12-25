@@ -3701,6 +3701,8 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml_edit",
+ "un-agent-link-protocol",
+ "un-agent-link-zenoh",
  "unuit",
  "unuit-field",
  "uuid",

@@ -1,0 +1,169 @@
+-- Protocol v2 isolated SQLite schema (`application_id = 0x55414c32`, `user_version = 1`).
+-- Kept completely separate from Protocol v1 so v1 binaries refuse to open v2 databases.
+
+CREATE TABLE daemon_meta (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    cluster_id BLOB NOT NULL CHECK(length(cluster_id) = 16),
+    local_node TEXT NOT NULL,
+    initialized INTEGER NOT NULL CHECK(initialized IN (0, 1)),
+    trust_state TEXT NOT NULL CHECK(trust_state IN ('healthy', 'bootstrap_sync_required', 'recovery_sync_only', 'restored_hold')),
+    standby_until_promoted INTEGER NOT NULL DEFAULT 0 CHECK(standby_until_promoted IN (0, 1)),
+    snapshot_generation INTEGER NOT NULL DEFAULT 1 CHECK(snapshot_generation >= 1),
+    revocation_floor INTEGER NOT NULL DEFAULT 0 CHECK(revocation_floor >= 0),
+    issuance_floor INTEGER NOT NULL DEFAULT 0 CHECK(issuance_floor >= 0),
+    revocation_set_hash BLOB NOT NULL CHECK(length(revocation_set_hash) = 32),
+    issuance_set_hash BLOB NOT NULL CHECK(length(issuance_set_hash) = 32),
+    applied_cert_epoch INTEGER NOT NULL DEFAULT 0 CHECK(applied_cert_epoch >= 0),
+    reload_backoff_json TEXT
+) STRICT;
+
+CREATE TABLE revocations (
+    entry_digest BLOB PRIMARY KEY CHECK(length(entry_digest) = 32),
+    scope INTEGER NOT NULL CHECK(scope IN (1, 2, 3)),
+    target_node TEXT NOT NULL,
+    pubkey_sha256 BLOB CHECK(pubkey_sha256 IS NULL OR length(pubkey_sha256) = 32),
+    cert_serial BLOB CHECK(cert_serial IS NULL OR length(cert_serial) = 16),
+    cert_not_after INTEGER NOT NULL,
+    cbor BLOB NOT NULL
+) STRICT;
+
+CREATE TABLE issuances (
+    entry_digest BLOB PRIMARY KEY CHECK(length(entry_digest) = 32),
+    node_name TEXT NOT NULL,
+    cert_serial BLOB NOT NULL CHECK(length(cert_serial) = 16),
+    cert_seq INTEGER NOT NULL,
+    initial_pubkey_sha256 BLOB NOT NULL CHECK(length(initial_pubkey_sha256) = 32),
+    current_pubkey_sha256 BLOB NOT NULL CHECK(length(current_pubkey_sha256) = 32),
+    not_after INTEGER NOT NULL,
+    cbor BLOB NOT NULL
+) STRICT;
+
+CREATE TABLE issuer_epochs (
+    entry_digest BLOB PRIMARY KEY CHECK(length(entry_digest) = 32),
+    issuer_epoch INTEGER NOT NULL,
+    active_issuer_node TEXT NOT NULL,
+    cbor BLOB NOT NULL
+) STRICT;
+
+CREATE TABLE cert_epochs (
+    cert_epoch INTEGER PRIMARY KEY,
+    cbor BLOB NOT NULL
+) STRICT;
+
+CREATE TABLE revocation_checkpoints (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    entry_count INTEGER NOT NULL CHECK(entry_count >= 0),
+    revocation_set_hash BLOB NOT NULL CHECK(length(revocation_set_hash) = 32),
+    issued_at INTEGER NOT NULL,
+    cbor BLOB NOT NULL
+) STRICT;
+
+CREATE TABLE replay_cache (
+    sender_node TEXT NOT NULL,
+    nonce BLOB NOT NULL CHECK(length(nonce) = 16),
+    purpose INTEGER NOT NULL,
+    request_hash BLOB NOT NULL CHECK(length(request_hash) = 32),
+    expires_at INTEGER NOT NULL,
+    ack_cbor BLOB,
+    PRIMARY KEY(sender_node, nonce)
+) STRICT;
+
+CREATE INDEX replay_cache_expires ON replay_cache(expires_at);
+
+CREATE TABLE consultations (
+    asker_node TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    target_node TEXT NOT NULL,
+    from_mailbox_id TEXT NOT NULL,
+    to_mailbox_id TEXT NOT NULL,
+    ask_transfer_id BLOB NOT NULL CHECK(length(ask_transfer_id) = 16),
+    body_utf8 TEXT NOT NULL,
+    from_banner TEXT,
+    state TEXT NOT NULL CHECK(state IN ('open', 'answered', 'expired', 'cancelled')),
+    delivery_state TEXT NOT NULL CHECK(delivery_state IN ('queued', 'awaiting_ack', 'delivered', 'uncertain', 'failed')),
+    answer_utf8 TEXT,
+    answer_transfer_id BLOB CHECK(answer_transfer_id IS NULL OR length(answer_transfer_id) = 16),
+    answered_at INTEGER,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(asker_node, request_id)
+) STRICT;
+
+CREATE INDEX consultations_target_state ON consultations(target_node, state);
+
+CREATE TABLE transfer_dedup (
+    sender_node TEXT NOT NULL,
+    transfer_id BLOB NOT NULL CHECK(length(transfer_id) = 16),
+    kind INTEGER NOT NULL CHECK(kind IN (1, 2, 3)),
+    plaintext_hash BLOB NOT NULL CHECK(length(plaintext_hash) = 32),
+    asker_node TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(sender_node, transfer_id)
+) STRICT;
+
+CREATE TABLE progress_state (
+    asker_node TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    last_seq INTEGER NOT NULL CHECK(last_seq >= 1 AND last_seq <= 64),
+    percent INTEGER CHECK(percent IS NULL OR (percent >= 0 AND percent <= 100)),
+    message TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    closed_tombstone_until INTEGER,
+    PRIMARY KEY(asker_node, request_id)
+) STRICT;
+
+CREATE TABLE retry_keys (
+    profile TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    retry_key TEXT NOT NULL,
+    request_fingerprint BLOB NOT NULL CHECK(length(request_fingerprint) = 32),
+    request_id TEXT NOT NULL,
+    transfer_id BLOB NOT NULL CHECK(length(transfer_id) = 16),
+    state TEXT NOT NULL,
+    original_result_json TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    PRIMARY KEY(profile, agent, operation, retry_key)
+) STRICT;
+
+CREATE INDEX retry_keys_expires ON retry_keys(expires_at);
+
+CREATE TABLE issuer_renewals (
+    node_name TEXT NOT NULL,
+    old_cert_serial BLOB NOT NULL CHECK(length(old_cert_serial) = 16),
+    renewal_id BLOB NOT NULL CHECK(length(renewal_id) = 16),
+    new_cert_serial BLOB NOT NULL CHECK(length(new_cert_serial) = 16),
+    new_cert_sha256 BLOB NOT NULL CHECK(length(new_cert_sha256) = 32),
+    old_cert_not_after INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('issued_pending', 'commit_recorded', 'old_serial_revocation_scheduled', 'old_serial_revoked')),
+    issued_at INTEGER NOT NULL,
+    revoke_due_at INTEGER,
+    response_cbor BLOB NOT NULL,
+    PRIMARY KEY(node_name, old_cert_serial)
+) STRICT;
+
+CREATE TABLE node_renewal_state (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    renewal_id BLOB NOT NULL CHECK(length(renewal_id) = 16),
+    requested_epoch INTEGER NOT NULL CHECK(requested_epoch >= 0),
+    state TEXT NOT NULL CHECK(state IN ('prepared', 'response_verified', 'credentials_installed', 'transport_reloaded', 'commit_pending', 'committed')),
+    new_cert_sha256 BLOB CHECK(new_cert_sha256 IS NULL OR length(new_cert_sha256) = 32),
+    updated_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE artifacts (
+    sender_node TEXT NOT NULL,
+    asker_node TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    safe_filename TEXT NOT NULL,
+    sha256 BLOB NOT NULL CHECK(length(sha256) = 32),
+    size_bytes INTEGER NOT NULL CHECK(size_bytes >= 0),
+    opaque_name TEXT NOT NULL UNIQUE,
+    temp_name TEXT,
+    state TEXT NOT NULL CHECK(state IN ('reserved', 'writing', 'file_ready', 'committed', 'recovery_required')),
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(sender_node, asker_node, request_id, safe_filename)
+) STRICT;
+
+CREATE INDEX artifacts_sender ON artifacts(sender_node);

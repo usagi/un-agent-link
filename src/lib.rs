@@ -4,6 +4,7 @@ pub mod install;
 pub mod language;
 pub mod protocol;
 pub mod sqlite;
+pub mod v2;
 
 use std::collections::HashSet;
 use std::sync::Mutex;
