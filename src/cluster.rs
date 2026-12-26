@@ -33,6 +33,8 @@ use tokio::{
 };
 use zeroize::Zeroizing;
 
+pub mod migration;
+
 pub const APPS: [&str; 3] = ["codex", "antigravity", "claude"];
 const DAY: i64 = 86400;
 const SKEW: i64 = 300;

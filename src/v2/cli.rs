@@ -409,9 +409,14 @@ fn parse_flags(args: &[&str]) -> Result<CliFlags, String> {
     Ok(f)
 }
 
-fn v2_usage() -> &'static str {
-    "un-agent-link v2 init|invite|join|start|doctor|token|mcp|revoke|ca [OPTIONS]\n\
-  v2 init [--dir DIR] [--name NODE] [--description TEXT] [--tag TAG ...] [--listen EP ...] [--connect EP ...] [--no-multicast] [--mcp-port PORT] [--json]\n\
+fn v2_usage() -> String {
+    #[cfg(all(feature = "zenoh", any(unix, windows)))]
+    let migration = "  v2 migrate --help  (offline migration from a stopped v1 cluster)\n";
+    #[cfg(not(all(feature = "zenoh", any(unix, windows))))]
+    let migration = "";
+    format!(
+        "un-agent-link v2 init|invite|join|start|doctor|token|mcp|revoke|ca [OPTIONS]\n\
+{migration}  v2 init [--dir DIR] [--name NODE] [--description TEXT] [--tag TAG ...] [--listen EP ...] [--connect EP ...] [--no-multicast] [--mcp-port PORT] [--json]\n\
   v2 invite [--dir DIR] [--bind IP:PORT] [--minutes N] [--uses N] [--json]  (NDJSON: listening, then completed; includes ca_pubkey_hash_hex for --uses > 1)\n\
   v2 join CODE --host IP:PORT [--dir DIR] [--name NODE] [--ca-pin HEX] [--listen EP ...] [--connect EP ...] [--no-multicast] [--mcp-port PORT] [--reset-pending] [--force-reset] [--reset-keys] [--accept-uncertain] [--json]\n\
   v2 start [--dir DIR] [--json]\n\
@@ -424,6 +429,7 @@ fn v2_usage() -> &'static str {
   v2 ca promote --dir DIR [--json]\n\
   v2 recover-override --dir DIR [--json]\n\
   v2 recover-ack --dir DIR [--json]"
+    )
 }
 
 fn build_rt() -> Result<tokio::runtime::Runtime, String> {
@@ -438,20 +444,10 @@ fn build_rt() -> Result<tokio::runtime::Runtime, String> {
 pub fn run_v2_cli(args: &[&str]) -> Result<(), String> {
     let as_json = args.contains(&"--json");
     let Some((&sub, rest)) = args.split_first() else {
-        return Err(format_err(
-            "v2",
-            "missing_command",
-            v2_usage().to_owned(),
-            as_json,
-        ));
+        return Err(format_err("v2", "missing_command", v2_usage(), as_json));
     };
     if sub == "--json" {
-        return Err(format_err(
-            "v2",
-            "missing_command",
-            v2_usage().to_owned(),
-            true,
-        ));
+        return Err(format_err("v2", "missing_command", v2_usage(), true));
     }
     if matches!(sub, "--help" | "-h" | "help") {
         println!("{}", v2_usage());

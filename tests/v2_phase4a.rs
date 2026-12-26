@@ -615,6 +615,102 @@ async fn outbox_worker_handles_stale_in_flight_reclaim_ack_loss_and_stale_recipi
             .unwrap()
             .is_some()
     );
+    // 4. ACK loss followed by expiry must not turn an accepted ask into a known failure.
+    // Run both orderings of the deadline worker and the retention maintenance pass.
+    for i in 0..3 {
+        let at = after_grace + 10 + i * 700;
+        let request = rid(&format!("{:032x}", 0xb010 + i));
+        clock.store(at, Ordering::Relaxed);
+        alpha_rt
+            .store
+            .lock()
+            .unwrap()
+            .create_local_ask_with_retry(AskRetryRequest {
+                profile: "default",
+                agent: "codex",
+                retry_key: None,
+                request_id: &request,
+                transfer_id: [0x40 + i as u8; 16],
+                target_node: &node("beta"),
+                from_mailbox_id: &mb("codex"),
+                to_mailbox_id: &mb("claude"),
+                body_utf8: "expire after lost ack",
+                from_banner: None,
+                ttl_secs: 600,
+                now_unix: at,
+            })
+            .unwrap();
+        bus.set_faults(FaultPlan::new(vec![FaultAction::DropReply {
+            purpose: Some(Purpose::Deliver),
+        }]));
+        let tick = || {
+            let c = clock.clone();
+            process_due_outbox_once(
+                alpha_rt.clone(),
+                alpha_net.clone(),
+                &cfg,
+                Arc::new(move || c.load(Ordering::Relaxed)),
+            )
+        };
+        if i == 2 {
+            // Advance the sender's clock at receiver commit, before RPC returns.
+            let remote = beta_rt.clone();
+            let key = request.clone();
+            let result = process_due_outbox_once(
+                alpha_rt.clone(),
+                alpha_net.clone(),
+                &cfg,
+                Arc::new(move || {
+                    if remote
+                        .store
+                        .lock()
+                        .unwrap()
+                        .get_consultation(&node("alpha"), &key)
+                        .unwrap()
+                        .is_some()
+                    {
+                        at + 601
+                    } else {
+                        at
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(result.failed, 1);
+        } else {
+            assert_eq!(tick().await.retried, 1);
+        }
+        assert!(
+            beta_rt
+                .store
+                .lock()
+                .unwrap()
+                .get_consultation(&node("alpha"), &request)
+                .unwrap()
+                .is_some()
+        );
+        bus.set_faults(FaultPlan::default());
+        clock.store(at + 601, Ordering::Relaxed);
+        if i == 0 {
+            assert_eq!(tick().await.failed, 1);
+        }
+        {
+            let mut store = alpha_rt.store.lock().unwrap();
+            store.expire_consultations(at + 601).unwrap();
+            store
+                .prune_expired_records(&alpha_rt.artifact_cfg, at + 601, 86400)
+                .unwrap();
+            assert_eq!(
+                store
+                    .get_consultation(&node("alpha"), &request)
+                    .unwrap()
+                    .unwrap()
+                    .delivery_state,
+                DeliveryState::Uncertain
+            );
+        }
+        assert_eq!(tick().await.claimed, 0);
+    }
 }
 
 #[tokio::test]
@@ -1707,6 +1803,7 @@ async fn state_sync_over_16_pages_continuation_backoff_and_healthy_only_bootstra
             connect: vec![],
             multicast: false,
             multicast_address: None,
+            multicast_interface: None,
             mcp_http_enabled: false,
             mcp_http_bind: "127.0.0.1".to_owned(),
             mcp_http_port: 0,

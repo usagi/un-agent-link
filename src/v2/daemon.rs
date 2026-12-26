@@ -448,6 +448,8 @@ pub struct V2NodeConfig {
     pub multicast: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multicast_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub multicast_interface: Option<String>,
     #[serde(default = "default_true")]
     pub mcp_http_enabled: bool,
     #[serde(default = "default_mcp_bind")]
@@ -790,6 +792,7 @@ pub struct V2InitOptions {
     pub connect: Vec<String>,
     pub multicast: bool,
     pub multicast_address: Option<String>,
+    pub multicast_interface: Option<String>,
     pub mcp_http_enabled: bool,
     pub mcp_http_bind: String,
     pub mcp_http_port: u16,
@@ -812,6 +815,7 @@ impl V2InitOptions {
             connect: Vec::new(),
             multicast: true,
             multicast_address: None,
+            multicast_interface: None,
             mcp_http_enabled: true,
             mcp_http_bind: default_mcp_bind(),
             mcp_http_port: DEFAULT_MCP_HTTP_PORT,
@@ -992,6 +996,7 @@ pub fn init_v2_cluster(
         connect: opts.connect,
         multicast: opts.multicast,
         multicast_address: opts.multicast_address,
+        multicast_interface: opts.multicast_interface,
         mcp_http_enabled: opts.mcp_http_enabled,
         mcp_http_bind: opts.mcp_http_bind.clone(),
         mcp_http_port: opts.mcp_http_port,
@@ -1069,6 +1074,7 @@ pub fn save_enrolled_v2_node(
         connect: opts.connect,
         multicast: opts.multicast,
         multicast_address: opts.multicast_address,
+        multicast_interface: opts.multicast_interface,
         mcp_http_enabled: opts.mcp_http_enabled,
         mcp_http_bind: opts.mcp_http_bind.clone(),
         mcp_http_port: opts.mcp_http_port,
@@ -6883,13 +6889,13 @@ pub async fn start_v2_daemon(
     let mode = match (cfg.listen.is_empty(), cfg.connect.is_empty()) {
         (true, true) => ConnectionMode::Auto {
             multicast_address: cfg.multicast_address.clone(),
-            multicast_interface: None,
+            multicast_interface: cfg.multicast_interface.clone(),
         },
         (false, true) => ConnectionMode::ExplicitListen {
             listen: cfg.listen.clone(),
             multicast: cfg.multicast,
             multicast_address: cfg.multicast_address.clone(),
-            multicast_interface: None,
+            multicast_interface: cfg.multicast_interface.clone(),
         },
         (true, false) => ConnectionMode::OutboundOnly {
             connect: cfg.connect.clone(),
@@ -6899,7 +6905,7 @@ pub async fn start_v2_daemon(
             connect: cfg.connect.clone(),
             multicast: cfg.multicast,
             multicast_address: cfg.multicast_address.clone(),
-            multicast_interface: None,
+            multicast_interface: cfg.multicast_interface.clone(),
         },
     };
 

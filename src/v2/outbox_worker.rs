@@ -310,12 +310,17 @@ fn mark_delivered(runtime: &V2DaemonRuntime, item: &OutboxItem, now: u64) -> Ite
     }
 }
 
-fn mark_failed(runtime: &V2DaemonRuntime, item: &OutboxItem, now: u64) -> ItemOutcome {
+fn mark_failed(
+    runtime: &V2DaemonRuntime,
+    item: &OutboxItem,
+    now: u64,
+    ack_missing: bool,
+) -> ItemOutcome {
     match runtime
         .store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .mark_outbox_failed(item.id, item.attempts, now)
+        .finish_failed_outbox(item.id, item.attempts, now, ack_missing)
     {
         Ok(true) => ItemOutcome::Failed,
         Ok(false) => ItemOutcome::StaleDiscarded,
@@ -345,7 +350,7 @@ fn mark_retry_until_deadline(
     override_delay_secs: Option<u64>,
 ) -> ItemOutcome {
     if now >= deadline_unix {
-        return mark_failed(runtime, item, now);
+        return mark_failed(runtime, item, now, true);
     }
     let delay = override_delay_secs.unwrap_or_else(|| {
         compute_backoff_secs(item.attempts, cfg.base_backoff_secs, cfg.max_backoff_secs)
@@ -371,7 +376,7 @@ fn mark_retry_or_fail(
     override_delay_secs: Option<u64>,
 ) -> ItemOutcome {
     if item.attempts >= cfg.max_attempts {
-        return mark_failed(runtime, item, now);
+        return mark_failed(runtime, item, now, true);
     }
     let delay = override_delay_secs.unwrap_or_else(|| {
         compute_backoff_secs(item.attempts, cfg.base_backoff_secs, cfg.max_backoff_secs)
@@ -662,7 +667,7 @@ async fn deliver_single_outbox_item<T: V2OutboundTransport>(
     let (key, payload, allow_artifact_compression, ttl_secs, deadline_unix, expected_art_sha) =
         match prepare_delivery(&runtime, &item, cluster_id, now).await {
             PreparedDelivery::AlreadyDelivered => return mark_delivered(&runtime, &item, now),
-            PreparedDelivery::TerminalFail => return mark_failed(&runtime, &item, now),
+            PreparedDelivery::TerminalFail => return mark_failed(&runtime, &item, now, false),
             PreparedDelivery::RetryLater => {
                 return mark_retry_or_fail(&runtime, &item, &cfg, now, None);
             }
@@ -721,10 +726,10 @@ async fn deliver_single_outbox_item<T: V2OutboundTransport>(
         })
     };
     let Ok(sealed) = sealed_res else {
-        return mark_failed(&runtime, &item, clock());
+        return mark_failed(&runtime, &item, clock(), false);
     };
     let Some(sent_ctx) = sealed.request_context else {
-        return mark_failed(&runtime, &item, clock());
+        return mark_failed(&runtime, &item, clock(), false);
     };
 
     let raw_ack = match transport
@@ -781,7 +786,7 @@ async fn deliver_single_outbox_item<T: V2OutboundTransport>(
             mark_retry_until_deadline(&runtime, &item, &cfg, now_after, deadline_unix, None)
         }
         (AckStatus::Rejected | AckStatus::Invalid | AckStatus::Revoked, _) => {
-            mark_failed(&runtime, &item, now_after)
+            mark_failed(&runtime, &item, now_after, false)
         }
     }
 }

@@ -1,0 +1,65 @@
+# v1 → v2
+
+## 日本語
+
+**停止して移行するプレビュー。** 自動化するのはプロファイル変換、バックアップ、端末の再登録。サービスの停止・起動とクライアント切替のタイミングは管理者が決める。実行ファイルを更新しただけでは移行しない。
+
+1. 全端末で新規受付を止め、未回答・未読・転送中・成否不明と通知を照合する。監督の自動再起動を止め、v1 と MCP クライアントを終了する。各端末で下の plan を実行する。
+2. v1 管理端末を1台選んで create を実行し、5分以内に指定した全端末から join を実行する。例の IP は管理端末の LAN アドレスに置き換える。単独なら IP と端末一覧を省く。参加端末は全員が揃うまで待つ。
+3. 全コマンドの成功と同じ cluster_id_hex を確認し、各端末で start を実行する。別端末からも doctor の信頼状態と MCP の participants、試験宛先への往復を確認してから業務を再開する。
+
+## English
+
+**Offline preview.** Profile conversion, backup and enrollment are automatic. The operator controls service lifecycle and client cutover. Updating the executable alone leaves v1 active.
+
+1. Pause intake everywhere. Reconcile unanswered work, unread replies, transfers, notifications and uncertain deliveries. Disable automatic restarts, stop v1 and MCP clients, then run plan on each machine.
+2. Choose one v1 administrator. Run create there and join from each listed member within five minutes. Replace the example IP with the administrator’s LAN address. Omit the address and member list for a standalone conversion. Members wait for the complete group.
+3. Require success everywhere and matching cluster_id_hex values. Start every node. From another terminal check trust with doctor, confirm remote participants via MCP, and exchange a test request and reply before resuming work.
+
+```text
+un-agent-link v2 migrate plan OLD
+un-agent-link v2 migrate create OLD OUT 192.0.2.10:28443 elm fir
+un-agent-link v2 migrate join OLD OUT 192.0.2.10:28443
+un-agent-link v2 start --dir OUT/profile
+un-agent-link v2 doctor --dir OUT/profile --json
+```
+
+<details>
+<summary>移行範囲・中断時の扱い / Scope and interruption</summary>
+
+OLD は v1 クラスタのディレクトリ。OUT は OLD の外にある新しいパス。自分だけがアクセスできる場所を選ぶ。v1 の CA で一時的な相互 TLS 接続を認証し、管理側の署名付き失効一覧と参加端末名を検査する。v2 の CA と各端末の鍵を新規作成する。管理権限は create 側だけに与える。端末名・説明・タグ・有効な固定宛先・TLS 接続先と待受・マルチキャスト設定を変換する。必要なら create と join の末尾に `--mcp-port PORT` を付ける。既定は 47890。
+
+OUT/v1-backup に直下の通常ファイルと存在する場合は SQLite の整合コピーを保存する。鍵を含むため共有禁止。元の OLD 全体も保管する。添付ディレクトリ、過去の相談、セッション、返信言語、通知・起床設定は元の環境に残る。分散処理中の切断では一部だけ完了し得る。1台でも失敗したら全員起動せず、pending を手動で昇格させない。すべての移行処理の終了を確認してから、元の v1 を再開するか、全端末で別の新しい OUT へやり直す。
+
+OLD is a v1 cluster directory. Use a new OUT outside OLD under an owner-only parent. The v1 CA authenticates a temporary mutual TLS exchange. The issuer checks its signed revocation list and the member names. Only create becomes a v2 administrator. Conversion generates a new CA and local keys, preserving node name, description, tags, active fixed mailboxes, TLS endpoints and multicast settings. Append `--mcp-port PORT` to create or join to override 47890.
+
+Keep OLD intact, including subdirectories. OUT/v1-backup holds top-level regular files including private keys and a consistent SQLite snapshot if present. Keep this private. History, attachments, sessions, language, notifications and wake hooks remain with v1. Partial completion across machines is possible. If any command fails, start none of the new profiles. Never promote pending manually. Wait for all commands to exit, then restart v1 or repeat the whole migration with fresh output directories.
+</details>
+
+<details>
+<summary>MCP・復帰 / Client cutover and rollback</summary>
+
+両デーモンとアプリを止めた状態で、明示したファイルの既存登録だけを変換する。元の実行パスと設定パスが一致する場合に限る。対応名は codex、claude-code、antigravity、cursor。Claude Desktop の stdio 専用構成は対象外。diff が示す環境変数にアプリ別トークンを安全に渡せる場合だけ apply する。token issue の出力は秘密。ログに残さない。既存トークンがある場合は再発行しない。
+
+With both daemons and the app stopped, convert only a matching v1 registration for the same executable and profile paths. Supported dialects are codex, claude-code, antigravity and cursor. Claude Desktop stdio is excluded. Only apply if the client supports the environment variable shown by diff. Supply the per-agent bearer securely. Token issuance prints a secret. Never log it or reissue an existing token.
+
+```text
+un-agent-link v2 migrate mcp OLD OUT diff codex FILE
+un-agent-link v2 token issue --dir OUT/profile --agent codex
+un-agent-link v2 migrate mcp OLD OUT apply codex FILE
+```
+
+v1 の期限切れ転送は旧版と同じく受付停止判定から除外する。成否不明の通知は引き続き移行を拒否する。v2 の終了済み相談に成否不明の配送や、返信・受領確認・添付を含む配送処理開始後の失敗（送信前に期限切れになったものを含む）があると、rollback は対象の ID を表示して停止する。双方の記録を照合した後に限り、末尾に `--reconciled ASKER/ID ...` で全件を指定する。添付は明示的な再送で試行回数がリセットされるため失敗をすべて対象にする。一覧には未終了の相談も含む。未処理や配送中には使えない。件数が多い場合は `un-agent-link v2 migrate unresolved OLD OUT` の一覧を照合し、同じ順で1行1件の UTF-8（BOMなし）ファイルを作成して `--reconciled-file FILE` で渡す。履歴は既定で7日後に削除される。移行から7日以上経つと過去の成否不明を列挙できない可能性がある。DBの消失や復元でも記録が欠ける。日数を問わず別途保全した記録を双方で照合し、確認できた場合だけ OUT の直後に `--history-reviewed` を付ける。
+
+復帰時は全端末の v2 未処理を照合し、アプリと v2 を停止。変更した登録ごとに restore を行い、全端末で rollback 成功後に全端末の v1_credentials_valid を確認する。false の場合は復元済みの v1 設定で有効期限と失効を診断し、管理者による証明書更新または再参加を済ませてから再開する。移行後に編集したファイルの自動復元は拒否する。v2 のデータは残り、自動再送はしない。
+
+Expired v1 transfers follow v1 drain rules. Uncertain notifications still block migration. Rollback checks ambiguous outcomes and all failed transfers claimed by the worker (even before actual transmission), including replies, receipts and artifacts. Only after reconciling both sides, append `--reconciled ASKER/ID ...` with the exact set of listed IDs. All failed attachments count because explicit retries reset the attempt counter. This cannot bypass open or in-flight work. For large lists use `un-agent-link v2 migrate unresolved OLD OUT`. After checking each entry supply the same ordered IDs with `--reconciled-file FILE` (one per line, UTF-8 without BOM). Records expire after the default seven-day retention period. At seven days from migration the list may no longer include all ambiguous deliveries. The list can also include open work, which still blocks rollback. DB loss or restoration can leave gaps even after trust recovery. Regardless of age, only after checking separately archived records on both sides, put `--history-reviewed` immediately after OUT.
+
+Before rollback reconcile work everywhere and stop all apps and v2 daemons. Restore each migrated registration. Changed client files require reconciliation. After all rollback commands succeed, check v1_credentials_valid everywhere. If false, diagnose expiry and revocation and obtain administrator renewal or re-enrollment before resuming v1. Rollback retires the v2 configuration in place and preserves data without replay.
+
+```text
+un-agent-link v2 migrate mcp OLD OUT restore codex FILE
+un-agent-link v2 migrate rollback OLD OUT --history-reviewed
+un-agent-link start --dir OLD
+```
+</details>

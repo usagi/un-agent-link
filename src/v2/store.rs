@@ -5972,6 +5972,16 @@ impl V2Store {
         expected_attempts: u64,
         now_unix: u64,
     ) -> Result<bool> {
+        self.finish_failed_outbox(id, expected_attempts, now_unix, false)
+    }
+
+    pub(crate) fn finish_failed_outbox(
+        &mut self,
+        id: i64,
+        expected_attempts: u64,
+        now_unix: u64,
+        ack_missing: bool,
+    ) -> Result<bool> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -5993,9 +6003,11 @@ impl V2Store {
         )?;
         if n > 0 && kind == "ask" {
             tx.execute(
-                "UPDATE consultations SET delivery_state = 'failed'
+                "UPDATE consultations SET delivery_state =
+                    CASE WHEN delivery_state IN ('uncertain','awaiting_ack') OR ?3
+                    THEN 'uncertain' ELSE 'failed' END
                  WHERE asker_node = ?1 AND request_id = ?2 AND delivery_state != 'delivered'",
-                params![asker_node, request_id],
+                params![asker_node, request_id, ack_missing || expected_attempts > 1],
             )?;
             tx.execute(
                 "UPDATE outbox SET state = 'failed', updated_at = ?3
@@ -6111,6 +6123,18 @@ impl V2Store {
                    )
                )",
             params![now_unix as i64, post_answer_cutoff, lifetime_cutoff],
+        )?;
+        // A never-attempted ask cannot have reached its recipient. Preserve uncertainty
+        // for attempted deliveries, including work recovered after a crash.
+        tx.execute(
+            "UPDATE consultations AS c SET delivery_state = 'failed'
+             WHERE c.state IN ('expired', 'cancelled') AND c.delivery_state = 'queued'
+               AND (c.asker_node, c.request_id) IN (
+                   SELECT asker_node, request_id FROM outbox WHERE kind='ask'
+                   GROUP BY asker_node, request_id
+                   HAVING max(attempts)=0 AND min(state='failed')=1
+               )",
+            [],
         )?;
         // Only prune closed consultations that have NO remaining pending or in_flight outbox rows.
         let closed_keys: Vec<(String, String)> = tx

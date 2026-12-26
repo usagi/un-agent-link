@@ -38,7 +38,7 @@ fn parse_object(raw: &str) -> Result<Fields> {
     Ok(result)
 }
 
-fn replace_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn replace_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("file parent")?;
     fs::create_dir_all(parent)?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;

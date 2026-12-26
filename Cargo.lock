@@ -3683,7 +3683,7 @@ dependencies = [
 
 [[package]]
 name = "un-agent-link"
-version = "2.0.0-alpha.1"
+version = "2.0.0-alpha.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3706,6 +3706,7 @@ dependencies = [
  "tempfile",
  "time",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "toml_edit",
  "un-agent-link-protocol",

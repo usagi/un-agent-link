@@ -291,6 +291,23 @@ where
     F: FnOnce(&NodeName) -> Fut,
     Fut: std::future::Future<Output = Result<(), String>>,
 {
+    issue_to_peer(stream, store, limiter, p, before_ack, None).await
+}
+
+/// Bind issuance to an independently authenticated peer before signing any leaf.
+pub async fn issue_to_peer<S, F, Fut>(
+    stream: &mut S,
+    store: Arc<Mutex<V2Store>>,
+    limiter: Arc<Mutex<InviteAttemptLimiter>>,
+    p: InviteIssuerParams<'_>,
+    before_ack: F,
+    expected: Option<&NodeName>,
+) -> Result<NodeName, OnboardingTransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    F: FnOnce(&NodeName) -> Fut,
+    Fut: Future<Output = Result<(), String>>,
+{
     let ca_pubkey_hash = pubkey_sha256(&p.ca_key.public_bytes());
     let req = read_frame(stream, OnboardingFrameStage::PreAuth, ONBOARDING_IO_TIMEOUT).await?;
     if !matches!(req, OnboardingFrame::InviteInfoReq { .. }) {
@@ -405,6 +422,11 @@ where
         .refund(refundable);
 
     let joiner_node = auth_invite.joiner_node().clone();
+    if expected.is_some_and(|node| node != &joiner_node) {
+        return Err(OnboardingTransportError::Rejected(
+            "migration identity mismatch",
+        ));
+    }
     let joiner_ed_pub = *auth_invite.joiner_ed25519_pub();
     let joiner_enc_pub = *auth_invite.joiner_enc_x25519_pub();
 

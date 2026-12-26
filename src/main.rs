@@ -297,6 +297,10 @@ fn run(args: &[&str]) -> Result<(), String> {
         println!("{}", json!({"claude_desktop_wake":enabled}));
         return Ok(());
     }
+    #[cfg(all(feature = "zenoh", any(unix, windows)))]
+    if let ["v2", "migrate", rest @ ..] = args {
+        return cluster::migration::run(rest).map_err(|e| format!("{e:#}"));
+    }
     if let ["v2", rest @ ..] = args {
         return un_agent_link::v2::run_v2_cli(rest);
     }
@@ -377,6 +381,8 @@ un-agent-link artifact send NODE REQUEST_ID FILE [--dir DIR] | artifact list [RE
         println!("un-agent-link --export-desktop NEW_DIR");
         #[cfg(all(windows, feature = "zenoh"))]
         println!("un-agent-link claude-wake on|off|status [--dir DIR]");
+        #[cfg(all(feature = "zenoh", any(unix, windows)))]
+        println!("un-agent-link v2 migrate --help");
         println!("un-agent-link v2 init|invite|join|start|doctor|token|mcp|revoke|ca [OPTIONS]");
         println!("{USAGE}");
         println!("un-agent-link --rehearse ({})", i18n::tr("rehearse"));

@@ -6,7 +6,7 @@ resolver = "3"
 [package]
 name = "un-agent-link"
 default-run = "un-agent-link"
-version = "2.0.0-alpha.1"
+version = "2.0.0-alpha.2"
 edition = "2024"
 license = "MIT"
 description = "Connect AI agents across devices over LAN auto-discovery, mutual TLS, CLI, and MCP"
@@ -37,6 +37,7 @@ rusqlite = { version = "0.37", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = {version="1",features=["raw_value"]}
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "io-util", "net", "signal", "process"] }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 x509-parser = { version = "0.18", optional = true }
 zenoh = { version = "=1.10.2", default-features = false, features = ["transport_tls"], optional = true }
@@ -55,7 +56,7 @@ time = { version = "0.3", optional = true }
 [features]
 default = ["zenoh", "gui"]
 gui = ["zenoh", "dep:png", "dep:unuit", "dep:softbuffer", "dep:winit", "unuit-ui/workspace", "unuit-ui/data", "unuit-ui/system-fonts", "unuit-ui/clipboard"]
-zenoh = ["dep:gethostname","dep:if-addrs","dep:zenoh", "un-agent-link-zenoh/zenoh-transport", "dep:x509-parser", "dep:base64", "dep:rustls", "dep:rcgen", "dep:zenoh-codec", "dep:zenoh-protocol", "dep:time"]
+zenoh = ["dep:tokio-rustls", "dep:gethostname","dep:if-addrs","dep:zenoh", "un-agent-link-zenoh/zenoh-transport", "dep:x509-parser", "dep:base64", "dep:rustls", "dep:rcgen", "dep:zenoh-codec", "dep:zenoh-protocol", "dep:time"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
