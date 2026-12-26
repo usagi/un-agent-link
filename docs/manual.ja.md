@@ -5,6 +5,8 @@
 **別アプリ・別端末の AI エージェント同士を、ブローカー不要の暗号化 LAN メッシュでつなぐ単一 Rust バイナリ。**  
 公式配布：`Windows x64 / Linux x64`（macOS はソースビルドのみ未検証）｜ ライセンス：MIT（無料・商用可）｜ [リポジトリ](https://github.com/usagi/un-agent-link)
 
+**2.0.0-alpha.1 の試用**　以下のGUIは従来のv1用だ。Protocol v2 は `un-agent-link v2 --help` から別の空のプロファイルで試せる。既存のv2試作版から更新する場合は停止後にプロファイル全体を退避する。DBはスキーマ4に更新され、旧版への復帰には退避したコピーが必要になる。MCPの論理セッションを作り直すと、[明示的な復帰](mcp-http.md#46-optional-default-mailbox-recovery)に対応したクライアントの既定宛先を除き、過去の回答を取得できない。同じ再送キーだけでは復帰できない。
+
 ![UN-AgentLink ライブメッシュ観測画面（月食テーマ）](images/live-monitor-moon.png)
 
 ## 最初の 1 回を終わらせる 3 ステップ

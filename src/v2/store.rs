@@ -33,7 +33,7 @@ use un_agent_link_protocol::{
 };
 
 pub const V2_APPLICATION_ID: i64 = 0x55414c32; // "UAL2"
-pub const V2_SCHEMA_VERSION: i64 = 3;
+pub const V2_SCHEMA_VERSION: i64 = 4;
 const V2_SCHEMA_SQL: &str = include_str!("v2_schema.sql");
 const PEER_SYNC_TABLE_NAME: &str = "peer_sync_state";
 const PEER_SYNC_TABLE_SQL: &str = "CREATE TABLE peer_sync_state (
@@ -398,7 +398,7 @@ fn migrate_v2_to_v3(
               FROM temp.daemon_meta_mig_backup;
              DROP TABLE temp.daemon_meta_mig_backup;",
         )?;
-        db.pragma_update(None, "user_version", V2_SCHEMA_VERSION)?;
+        db.pragma_update(None, "user_version", 3)?;
         Ok(())
     })();
     match res {
@@ -519,7 +519,7 @@ fn migrate_v1_to_v3(
             )?;
         }
         db.execute_batch(PEER_SYNC_TABLE_SQL)?;
-        db.pragma_update(None, "user_version", V2_SCHEMA_VERSION)?;
+        db.pragma_update(None, "user_version", 3)?;
         Ok(())
     })();
     match res {
@@ -534,7 +534,39 @@ fn migrate_v1_to_v3(
     }
 }
 
+// Keep the frozen v3 DDL for exact validation of older profiles. The caller
+// owns an IMMEDIATE transaction spanning both migration and identity checks.
+const LEASE_SCHEMA: &str = "CREATE TABLE mailbox_history (
+    mailbox TEXT PRIMARY KEY NOT NULL,
+    resume_digest BLOB UNIQUE CHECK(resume_digest IS NULL OR length(resume_digest) = 32)
+) WITHOUT ROWID;";
+
 fn inspect_or_init_schema(db: &Connection) -> Result<bool> {
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version == V2_SCHEMA_VERSION {
+        let app_id: i64 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
+        let reference = Connection::open_in_memory()?;
+        reference.execute_batch(V2_SCHEMA_SQL)?;
+        reference.execute_batch(LEASE_SCHEMA)?;
+        if app_id != V2_APPLICATION_ID || schema_objects(db)? != schema_objects(&reference)? {
+            return Err(V2StoreError::Incompatible("v2 schema structure mismatch"));
+        }
+        check_integrity(db)?;
+        return Ok(false);
+    }
+    let empty = inspect_or_migrate_to_v3(db)?;
+    db.execute_batch(LEASE_SCHEMA)?;
+    // Reserve historical addresses even if their old session is long gone.
+    db.execute_batch(
+        "INSERT INTO mailbox_history(mailbox)
+        SELECT from_mailbox_id FROM consultations WHERE from_mailbox_id LIKE '~%'
+        UNION SELECT to_mailbox_id FROM consultations WHERE to_mailbox_id LIKE '~%';",
+    )?;
+    db.pragma_update(None, "user_version", V2_SCHEMA_VERSION)?;
+    Ok(empty)
+}
+
+fn inspect_or_migrate_to_v3(db: &Connection) -> Result<bool> {
     let actual = schema_objects(db)?;
     let app_id: i64 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
     let user_ver: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -547,7 +579,7 @@ fn inspect_or_init_schema(db: &Connection) -> Result<bool> {
         }
         db.execute_batch(V2_SCHEMA_SQL)?;
         db.pragma_update(None, "application_id", V2_APPLICATION_ID)?;
-        db.pragma_update(None, "user_version", V2_SCHEMA_VERSION)?;
+        db.pragma_update(None, "user_version", 3)?;
         return Ok(true);
     }
 
@@ -585,7 +617,7 @@ fn inspect_or_init_schema(db: &Connection) -> Result<bool> {
         return Ok(false);
     }
 
-    if user_ver != V2_SCHEMA_VERSION {
+    if user_ver != 3 {
         return Err(V2StoreError::Incompatible(
             "database user_version does not match v2",
         ));
@@ -1068,6 +1100,29 @@ pub struct V2Store {
 }
 
 impl V2Store {
+    /// Never recycle an address. Only explicit possession of the original
+    /// resume credential can reattach the same default mailbox.
+    pub(crate) fn reserve_mailbox(
+        &self,
+        mailbox: &MailboxId,
+        digest: Option<&[u8; 32]>,
+    ) -> Result<bool> {
+        Ok(self.db.execute("INSERT INTO mailbox_history(mailbox,resume_digest) VALUES (?1,?2) ON CONFLICT(mailbox) DO NOTHING",params![mailbox.as_str(),digest])? == 1)
+    }
+
+    pub(crate) fn resume_mailbox(&self, digest: &[u8; 32]) -> Result<Option<MailboxId>> {
+        let id: Option<String> = self
+            .db
+            .query_row(
+                "SELECT mailbox FROM mailbox_history WHERE resume_digest=?1",
+                [digest],
+                |r| r.get(0),
+            )
+            .optional()?;
+        id.map(|s| MailboxId::parse(&s).map_err(|_| V2StoreError::Corrupt("invalid saved lease")))
+            .transpose()
+    }
+
     /// Open or initialize an isolated v2 SQLite database, re-verify all CA-signed rows,
     /// and reconcile against the external trust-floor marker.
     pub fn open(
@@ -3217,6 +3272,14 @@ impl V2Store {
         &mut self,
         req: AskRetryRequest<'_>,
     ) -> Result<RetryOutcome> {
+        self.create_checked_ask(req, true)
+    }
+
+    pub(crate) fn create_checked_ask(
+        &mut self,
+        req: AskRetryRequest<'_>,
+        accepted: bool,
+    ) -> Result<RetryOutcome> {
         if req.ttl_secs == 0 || req.ttl_secs > MAX_CONSULTATION_TTL_SECS {
             return Err(V2StoreError::InvalidInput("ttl_secs out of bounds"));
         }
@@ -3276,6 +3339,9 @@ impl V2Store {
             }
         }
 
+        if !accepted {
+            return Err(V2StoreError::InvalidInput("inactive local mailbox"));
+        }
         tx.execute(
             "INSERT INTO consultations (
                 asker_node, request_id, target_node, from_mailbox_id, to_mailbox_id,
@@ -3339,29 +3405,33 @@ impl V2Store {
                 ],
             )?;
         }
-        let outbox_payload = json!({
-            "from_mailbox_id": req.from_mailbox_id.as_str(),
-            "to_mailbox_id": req.to_mailbox_id.as_str(),
-            "body_utf8": req.body_utf8,
-            "from_banner": req.from_banner,
-            "expires_at": expires_at,
-        })
-        .to_string();
-        check_outbox_capacity_tx(&tx, outbox_payload.len() as u64)?;
-        tx.execute(
-            "INSERT INTO outbox (
+        if req.target_node == &local_node {
+            tx.execute("UPDATE consultations SET delivery_state='delivered' WHERE asker_node=?1 AND request_id=?2",params![local_node.as_str(),req.request_id.as_str()])?;
+        } else {
+            let outbox_payload = json!({
+                "from_mailbox_id": req.from_mailbox_id.as_str(),
+                "to_mailbox_id": req.to_mailbox_id.as_str(),
+                "body_utf8": req.body_utf8,
+                "from_banner": req.from_banner,
+                "expires_at": expires_at,
+            })
+            .to_string();
+            check_outbox_capacity_tx(&tx, outbox_payload.len() as u64)?;
+            tx.execute(
+                "INSERT INTO outbox (
                 kind, target_node, asker_node, request_id, transfer_id, safe_filename,
                 payload_json, state, attempts, next_attempt_at, created_at, updated_at
             ) VALUES ('ask', ?1, ?2, ?3, ?4, NULL, ?5, 'pending', 0, ?6, ?6, ?6)",
-            params![
-                req.target_node.as_str(),
-                local_node.as_str(),
-                req.request_id.as_str(),
-                req.transfer_id.as_slice(),
-                outbox_payload,
-                req.now_unix as i64,
-            ],
-        )?;
+                params![
+                    req.target_node.as_str(),
+                    local_node.as_str(),
+                    req.request_id.as_str(),
+                    req.transfer_id.as_slice(),
+                    outbox_payload,
+                    req.now_unix as i64,
+                ],
+            )?;
+        }
         tx.commit()?;
         Ok(RetryOutcome::Created {
             request_id: req.request_id.clone(),
@@ -5583,31 +5653,33 @@ impl V2Store {
                 now_unix.saturating_add(PROGRESS_TOMBSTONE_SECS) as i64,
             ],
         )?;
-        let reply_expires_at = u64::try_from(exp)
-            .unwrap_or(0)
-            .max(now_unix.saturating_add(60))
-            .min(now_unix.saturating_add(MAX_CONSULTATION_TTL_SECS));
-        let outbox_payload = json!({
-            "from_mailbox_id": responder_mailbox_id.as_str(),
-            "to_mailbox_id": from_mb,
-            "body_utf8": answer_utf8,
-            "consultation_expires_at": reply_expires_at,
-        })
-        .to_string();
-        check_outbox_capacity_tx(&tx, outbox_payload.len() as u64)?;
-        tx.execute(
-            "INSERT INTO outbox (
+        if asker_node != &local_node {
+            let reply_expires_at = u64::try_from(exp)
+                .unwrap_or(0)
+                .max(now_unix.saturating_add(60))
+                .min(now_unix.saturating_add(MAX_CONSULTATION_TTL_SECS));
+            let outbox_payload = json!({
+                "from_mailbox_id": responder_mailbox_id.as_str(),
+                "to_mailbox_id": from_mb,
+                "body_utf8": answer_utf8,
+                "consultation_expires_at": reply_expires_at,
+            })
+            .to_string();
+            check_outbox_capacity_tx(&tx, outbox_payload.len() as u64)?;
+            tx.execute(
+                "INSERT INTO outbox (
                 kind, target_node, asker_node, request_id, transfer_id, safe_filename,
                 payload_json, state, attempts, next_attempt_at, created_at, updated_at
             ) VALUES ('reply', ?1, ?1, ?2, ?3, NULL, ?4, 'pending', 0, ?5, ?5, ?5)",
-            params![
-                asker_node.as_str(),
-                request_id.as_str(),
-                answer_transfer_id.as_slice(),
-                outbox_payload,
-                now_unix as i64,
-            ],
-        )?;
+                params![
+                    asker_node.as_str(),
+                    request_id.as_str(),
+                    answer_transfer_id.as_slice(),
+                    outbox_payload,
+                    now_unix as i64,
+                ],
+            )?;
+        }
         tx.commit()?;
         self.get_consultation(asker_node, request_id)?
             .ok_or(V2StoreError::Corrupt(

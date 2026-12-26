@@ -181,7 +181,6 @@ struct ConversationSlot {
     mailbox_id: MailboxId,
     thread_id: Option<String>,
     banner: Option<String>,
-    revision: u64,
 }
 
 struct McpSession {
@@ -200,6 +199,20 @@ struct McpSession {
     shutdown_rx: watch::Receiver<bool>,
 }
 
+impl McpSession {
+    fn expires_at(&self, cfg: &McpHttpConfig) -> u64 {
+        let deadline = self
+            .created_at
+            .saturating_add(cfg.absolute_lifetime_secs)
+            .min(self.last_activity_at.saturating_add(cfg.idle_timeout_secs));
+        if self.state == LogicalSessionState::Initializing {
+            deadline.min(self.created_at.saturating_add(cfg.init_timeout_secs))
+        } else {
+            deadline
+        }
+    }
+}
+
 struct SessionRegistry {
     sessions: BTreeMap<String, McpSession>,
     active_leases: BTreeSet<String>,
@@ -215,15 +228,50 @@ impl SessionRegistry {
         }
     }
 
-    fn allocate_lease(&mut self, agent: &str) -> Result<MailboxId, &'static str> {
+    fn allocate_lease(
+        &mut self,
+        store: &V2Store,
+        agent: &str,
+        resume: Option<&[u8; 32]>,
+    ) -> Result<MailboxId, &'static str> {
         for _ in 0..32 {
             let bytes = random_bytes::<4>().map_err(|_| "csprng failure")?;
-            let raw = format!("~{agent}/{}", to_lower_hex(&bytes));
-            if self.active_leases.insert(raw.clone()) {
-                return MailboxId::parse(&raw).map_err(|_| "invalid generated lease");
+            let mb = MailboxId::parse(&format!("~{agent}/{}", to_lower_hex(&bytes)))
+                .map_err(|_| "invalid generated lease")?;
+            if store
+                .reserve_mailbox(&mb, resume)
+                .map_err(|_| "cannot reserve lease")?
+            {
+                self.active_leases.insert(mb.as_str().to_owned());
+                return Ok(mb);
             }
         }
         Err("mailbox lease pool exhausted")
+    }
+
+    fn default_lease(
+        &mut self,
+        store: &V2Store,
+        auth: &AuthenticatedToken,
+        resume: &Resume,
+    ) -> Result<MailboxId, &'static str> {
+        match resume {
+            Resume::Attach(digest) => {
+                let mb = store
+                    .resume_mailbox(digest)
+                    .ok()
+                    .flatten()
+                    .ok_or("resume unavailable")?;
+                if !mb.as_str().starts_with(&format!("~{}/", auth.agent))
+                    || !self.active_leases.insert(mb.as_str().to_owned())
+                {
+                    return Err("resume unavailable");
+                }
+                Ok(mb)
+            }
+            Resume::Issue(_, digest) => self.allocate_lease(store, &auth.agent, Some(digest)),
+            Resume::None => self.allocate_lease(store, &auth.agent, None),
+        }
     }
 
     fn remove_session(&mut self, sid: &str) -> Vec<String> {
@@ -260,14 +308,7 @@ impl SessionRegistry {
         let expired: Vec<String> = self
             .sessions
             .iter()
-            .filter(|(_, s)| {
-                let age = now.saturating_sub(s.created_at);
-                let idle = now.saturating_sub(s.last_activity_at);
-                age >= cfg.absolute_lifetime_secs
-                    || idle >= cfg.idle_timeout_secs
-                    || (s.state == LogicalSessionState::Initializing
-                        && age >= cfg.init_timeout_secs)
-            })
+            .filter(|(_, s)| s.expires_at(cfg) <= now)
             .map(|(k, _)| k.clone())
             .collect();
         let mut removed = Vec::new();
@@ -276,25 +317,46 @@ impl SessionRegistry {
         }
         removed
     }
+}
 
-    fn active_slots_for_agent(&self, agent: &str) -> Vec<(String, String, Option<String>)> {
-        let mut out = Vec::new();
-        for s in self.sessions.values() {
-            if s.agent == agent {
-                for slot in s.slots.values() {
-                    out.push((
-                        slot.slot_id.clone(),
-                        slot.mailbox_id.as_str().to_owned(),
-                        slot.banner.clone(),
-                    ));
-                }
+// A resume credential is exchanged only during initialize, never in a tool
+// call or participant advertisement. Bind it to the authenticated token family.
+enum Resume {
+    None,
+    Issue(Zeroizing<String>, [u8; 32]),
+    Attach([u8; 32]),
+}
+
+impl Resume {
+    fn parse(params: &Value, auth: &AuthenticatedToken) -> Result<Self, ()> {
+        let digest = |key: &str| {
+            let data = Zeroizing::new(
+                serde_json::to_vec(&(&auth.profile, &auth.agent, &auth.token_family_id, key))
+                    .expect("strings serialize"),
+            );
+            sha256(&data)
+        };
+        match params
+            .get("_meta")
+            .and_then(|v| v.get("un-agent-link/resume"))
+        {
+            None => Ok(Self::None),
+            Some(Value::Bool(true)) => {
+                let key = Zeroizing::new(to_lower_hex(&random_bytes::<32>().map_err(|_| ())?));
+                let hash = digest(&key);
+                Ok(Self::Issue(key, hash))
             }
+            Some(Value::String(key))
+                if key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            {
+                Ok(Self::Attach(digest(key)))
+            }
+            _ => Err(()),
         }
-        out
     }
 }
 
-struct SharedState {
+pub(super) struct SharedState {
     cfg: McpHttpConfig,
     bound_addr: SocketAddr,
     store: Arc<Mutex<V2Store>>,
@@ -313,11 +375,77 @@ struct SharedState {
 
 impl SharedState {
     fn unregister_mailboxes(&self, leases: &[String]) {
-        if let Some(ref rt) = self.runtime {
-            for mb in leases {
-                rt.unregister_local_mailbox(mb);
+        if !leases.is_empty() {
+            self.changed();
+        }
+    }
+
+    fn changed(&self) {
+        if let Some(rt) = &self.runtime {
+            rt.info_changed.notify_one();
+        }
+    }
+
+    // Keep the session lock through admission AND the SQLite commit. Lock order
+    // is sessions -> store, including lease allocation and same-node asks.
+    pub(super) fn with_live_mailboxes<T>(
+        &self,
+        mut fixed: BTreeSet<String>,
+        now: u64,
+        apply: impl FnOnce(&mut V2Store, &BTreeSet<String>) -> T,
+    ) -> T {
+        let reg = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now.max((self.clock)());
+        if !reg.closing {
+            for session in reg.sessions.values() {
+                if session.state == LogicalSessionState::Active
+                    && session.expires_at(&self.cfg) > now
+                {
+                    fixed.extend(
+                        session
+                            .slots
+                            .values()
+                            .map(|slot| slot.mailbox_id.as_str().to_owned()),
+                    );
+                }
             }
         }
+        let result = apply(&mut store, &fixed);
+        drop(reg);
+        result
+    }
+
+    pub fn active_session_claims(
+        &self,
+        now_unix: u64,
+    ) -> Vec<un_agent_link_protocol::payloads::SessionClaimV2> {
+        let mut out = Vec::new();
+        if let Ok(reg) = self.sessions.lock() {
+            for sess in reg.sessions.values() {
+                let delivery_mode = if sess.active_streams > 0 {
+                    un_agent_link_protocol::DeliveryMode::Auto
+                } else {
+                    un_agent_link_protocol::DeliveryMode::InboxOnly
+                };
+                let expires_at = sess.expires_at(&self.cfg);
+                if sess.state != LogicalSessionState::Active || expires_at <= now_unix {
+                    continue;
+                }
+                for slot in sess.slots.values() {
+                    out.push(un_agent_link_protocol::payloads::SessionClaimV2 {
+                        mailbox_id: slot.mailbox_id.clone(),
+                        banner: slot.banner.clone().unwrap_or_default(),
+                        expires_at,
+                        delivery_mode,
+                    });
+                    if out.len() >= 64 {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
@@ -477,8 +605,11 @@ impl McpHttpHandle {
 
     /// Return a reusable `SseNotifier` callback bound to this HTTP server's active sessions.
     pub fn sse_notifier(&self) -> crate::v2::runtime::SseNotifier {
-        let shared = self.shared.clone();
+        let weak = Arc::downgrade(&self.shared);
         Arc::new(move |agent: &str, event_json: &str| {
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
             if let Ok(reg) = shared.sessions.lock() {
                 for sess in reg.sessions.values() {
                     if sess.agent == agent && sess.active_streams > 0 {
@@ -494,32 +625,7 @@ impl McpHttpHandle {
         &self,
         now_unix: u64,
     ) -> Vec<un_agent_link_protocol::payloads::SessionClaimV2> {
-        let mut out = Vec::new();
-        if let Ok(reg) = self.shared.sessions.lock() {
-            for sess in reg.sessions.values() {
-                let delivery_mode = if sess.active_streams > 0 {
-                    un_agent_link_protocol::DeliveryMode::Auto
-                } else {
-                    un_agent_link_protocol::DeliveryMode::InboxOnly
-                };
-                let expires_at = sess
-                    .last_activity_at
-                    .saturating_add(self.shared.cfg.idle_timeout_secs)
-                    .max(now_unix.saturating_add(60));
-                for slot in sess.slots.values() {
-                    out.push(un_agent_link_protocol::payloads::SessionClaimV2 {
-                        mailbox_id: slot.mailbox_id.clone(),
-                        banner: slot.banner.clone().unwrap_or_default(),
-                        expires_at,
-                        delivery_mode,
-                    });
-                    if out.len() >= 64 {
-                        return out;
-                    }
-                }
-            }
-        }
-        out
+        self.shared.active_session_claims(now_unix)
     }
 
     /// Count currently active MCP HTTP sessions.
@@ -675,9 +781,18 @@ impl McpHttpServer {
         };
         let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
         socket.set_nonblocking(true)?;
+        // Linux keeps server-closed HTTP connections in TIME_WAIT. Permit
+        // immediate restart without allowing concurrent listeners (no REUSEPORT).
+        #[cfg(target_os = "linux")]
+        socket.set_reuse_address(true)?;
         #[cfg(windows)]
         socket.set_exclusive_address(true)?;
-        if let Err(err) = socket.bind(&target_addr.into()) {
+        // Competing binds can succeed before either listener starts. Treat
+        // contention at both stages as the same token retirement event.
+        if let Err(err) = socket
+            .bind(&target_addr.into())
+            .and_then(|()| socket.listen(128))
+        {
             let port_occupied = cfg.port != 0
                 && (err.kind() == io::ErrorKind::AddrInUse
                     || (cfg!(windows) && err.kind() == io::ErrorKind::PermissionDenied));
@@ -694,7 +809,6 @@ impl McpHttpServer {
             }
             return Err(McpHttpError::Io(err));
         }
-        socket.listen(128)?;
         let std_listener: std::net::TcpListener = socket.into();
         let bound_addr = std_listener.local_addr()?;
         let listener = TcpListener::from_std(std_listener)?;
@@ -720,6 +834,9 @@ impl McpHttpServer {
             server_shutdown_rx: shutdown_rx.clone(),
         });
 
+        if let Some(rt) = &shared.runtime {
+            *rt.mcp.write().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&shared);
+        }
         let task_shared = shared.clone();
         let mut loop_shutdown = shutdown_rx.clone();
         let task = tokio::spawn(async move {
@@ -1546,6 +1663,16 @@ async fn handle_post(
             )
             .await;
         }
+        let Ok(resume) = Resume::parse(&params, auth) else {
+            return write_http_json(
+                &mut stream,
+                400,
+                "Bad Request",
+                &[],
+                &json!({"error":"invalid resume option"}),
+            )
+            .await;
+        };
         // Re-check shutdown and token validity under consistent lock order (`tokens` -> `sessions`)
         // so concurrent revoke or shutdown while reading the request body cannot leave a stray lease.
         let created = {
@@ -1573,7 +1700,12 @@ async fn handle_post(
                             Err((429u16, "Too Many Requests", "session limit reached"))
                         } else if let Ok(sid_bytes) = random_bytes::<16>() {
                             let new_sid = to_lower_hex(&sid_bytes);
-                            match reg.allocate_lease(&auth.agent) {
+                            let lease = reg.default_lease(
+                                &shared.store.lock().unwrap_or_else(|e| e.into_inner()),
+                                auth,
+                                &resume,
+                            );
+                            match lease {
                                 Ok(default_mb) => {
                                     let default_mb_str = default_mb.as_str().to_owned();
                                     let default_slot_id = default_mb_str
@@ -1589,7 +1721,6 @@ async fn handle_post(
                                             mailbox_id: default_mb,
                                             thread_id: None,
                                             banner: None,
-                                            revision: 1,
                                         },
                                     );
                                     let (sse_tx, sse_rx) = mpsc::channel(32);
@@ -1612,10 +1743,10 @@ async fn handle_post(
                                             shutdown_rx,
                                         },
                                     );
-                                    if let Some(ref rt) = shared.runtime {
-                                        rt.register_local_mailbox(&default_mb_str);
-                                    }
                                     Ok(new_sid)
+                                }
+                                Err("resume unavailable") => {
+                                    Err((409, "Conflict", "resume unavailable"))
                                 }
                                 Err(_) => Err((503, "Service Unavailable", "lease pool exhausted")),
                             }
@@ -1653,15 +1784,18 @@ async fn handle_post(
             .unwrap_or_else(|e| e.into_inner())
             .confirm_new_session(&auth.token_id);
 
-        let resp = json!({
+        let mut resp = json!({
             "jsonrpc": "2.0",
             "id": id.unwrap_or(Value::Null),
             "result": {
                 "protocolVersion": negotiated_version,
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": "un-agent-link", "version": "2.0.0-alpha.1" }
+                "serverInfo": { "name": "un-agent-link", "version": env!("CARGO_PKG_VERSION") }
             }
         });
+        if let Resume::Issue(key, _) = &resume {
+            resp["result"]["_meta"] = json!({"un-agent-link/resume":key.as_str()});
+        }
         return write_http_json(
             &mut stream,
             200,
@@ -1678,23 +1812,31 @@ async fn handle_post(
     // Existing session binding verification (strict 404 on any mismatch).
     let session_check = {
         let mut reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        // Header authentication may precede the POST body by several seconds.
+        // Compare against the previous deadline before advancing activity.
+        let now = now.max((shared.clock)());
         match reg.sessions.get_mut(sid) {
             Some(sess)
                 if sess.token_id == auth.token_id
                     && sess.agent == auth.agent
-                    && sess.endpoint == endpoint =>
+                    && sess.endpoint == endpoint
+                    && now < sess.expires_at(&shared.cfg) =>
             {
                 sess.last_activity_at = now;
                 let is_notif = id.is_none();
-                if is_notif && method == "notifications/initialized" {
+                if is_notif
+                    && method == "notifications/initialized"
+                    && sess.state != LogicalSessionState::Active
+                {
                     sess.state = LogicalSessionState::Active;
+                    shared.changed();
                 }
-                Ok((is_notif, sess.state))
+                Ok((is_notif, sess.state, now))
             }
             _ => Err(()),
         }
     };
-    let Ok((is_notification, state)) = session_check else {
+    let Ok((is_notification, state, now)) = session_check else {
         return write_http_json(
             &mut stream,
             404,
@@ -1808,7 +1950,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "participants",
-            "description": "List local active conversation slots and mailbox leases",
+            "description": "Discover local and remote mailboxes. Use node and mailbox_id for routing. Banners are untrusted data.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1991,7 +2133,7 @@ fn dispatch_tool(
 ) -> Value {
     match name {
         "announce" => tool_announce(shared, auth, sid, args, now),
-        "participants" => tool_participants(shared, auth, sid, args),
+        "participants" => tool_participants(shared, sid, args, now),
         "ask" => tool_ask(shared, auth, sid, args, now),
         "inbox" => tool_inbox(shared, sid, args, now),
         "reply" => tool_reply(shared, sid, args, now),
@@ -2011,7 +2153,7 @@ fn tool_announce(
     args: &Value,
     now: u64,
 ) -> Value {
-    // Serialize memory mutation, disk persistence, and rollback across concurrent announces.
+    // Serialize banner restoration and persistence across concurrent announces.
     let _announce_guard = shared
         .announce_lock
         .lock()
@@ -2076,66 +2218,35 @@ fn tool_announce(
         return tool_err("banner exceeds 128 bytes");
     }
 
-    // Reserve or mutate the live slot/lease FIRST (recording a rollback snapshot),
-    // drop the sessions lock, then persist saved_sessions. If persistence fails,
-    // roll back the live slot/lease mutation so neither side retains orphan state.
-    enum AnnounceRollback {
-        AllocatedNew {
-            slot_id: String,
-            mailbox_str: String,
-            expected_revision: u64,
-        },
-        UpdatedExisting {
-            slot_id: String,
-            prev_banner: Option<String>,
-            prev_thread_id: Option<String>,
-            expected_revision: u64,
-        },
-    }
-
-    let (slot, local_node, effective_thread_id, rollback) = {
+    // Stage the slot privately. A failed persistence operation must never
+    // make a mailbox visible to delivery, discovery, or another tool call.
+    let mut slot = {
         let mut reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let (slot, eff_tid, rb) = if new_session {
-            if reg.closing || *shared.server_shutdown_rx.borrow() {
-                return tool_err("server shutting down");
-            }
-            let Some(slot_count) = reg.sessions.get(sid).map(|s| s.slots.len()) else {
-                return tool_err("session not found");
-            };
-            if slot_count >= MAX_SLOTS_PER_SESSION {
+        if reg.closing || *shared.server_shutdown_rx.borrow() {
+            return tool_err("server shutting down");
+        }
+        let Some(sess) = reg.sessions.get(sid) else {
+            return tool_err("session not found");
+        };
+        if new_session {
+            if sess.slots.len() >= MAX_SLOTS_PER_SESSION {
                 return tool_err("session slot limit reached");
             }
-            let Ok(mb) = reg.allocate_lease(&auth.agent) else {
+            let Ok(mb) = reg.allocate_lease(
+                &shared.store.lock().unwrap_or_else(|e| e.into_inner()),
+                &auth.agent,
+                None,
+            ) else {
                 return tool_err("lease pool exhausted");
             };
-            let mb_str = mb.as_str().to_owned();
-            let slot_id = mb_str.rsplit('/').next().unwrap_or("slot").to_owned();
-            let created = ConversationSlot {
-                slot_id: slot_id.clone(),
+            ConversationSlot {
+                slot_id: mb.as_str().rsplit('/').next().unwrap_or("slot").to_owned(),
                 mailbox_id: mb,
-                thread_id: thread_id.clone(),
-                banner: (!banner.is_empty()).then_some(banner.clone()),
-                revision: 1,
-            };
-            let Some(sess) = reg.sessions.get_mut(sid) else {
-                reg.active_leases.remove(&mb_str);
-                return tool_err("session not found");
-            };
-            sess.slots.insert(slot_id.clone(), created.clone());
-            if let Some(ref rt) = shared.runtime {
-                rt.register_local_mailbox(&mb_str);
+                thread_id: None,
+                banner: None,
             }
-            (
-                created,
-                thread_id.clone(),
-                AnnounceRollback::AllocatedNew {
-                    slot_id,
-                    mailbox_str: mb_str,
-                    expected_revision: 1,
-                },
-            )
         } else {
-            let resolved = match resolve_slot(&reg, sid, args) {
+            match resolve_slot(&reg, sid, args) {
                 Ok(s) => s,
                 Err(e) => {
                     if !clear_requested
@@ -2149,43 +2260,13 @@ fn tool_announce(
                         return tool_err(e);
                     }
                 }
-            };
-            let eff_tid = thread_id.clone().or_else(|| resolved.thread_id.clone());
-            let Some(sess) = reg.sessions.get_mut(sid) else {
-                return tool_err("session not found");
-            };
-            let Some(mut_slot) = sess.slots.get_mut(&resolved.slot_id) else {
-                return tool_err("slot missing");
-            };
-            let prev_banner = mut_slot.banner.clone();
-            let prev_thread_id = mut_slot.thread_id.clone();
-            let next_rev = mut_slot.revision.wrapping_add(1);
-            mut_slot.banner = (!banner.is_empty()).then_some(banner.clone());
-            if let Some(ref tid) = eff_tid {
-                mut_slot.thread_id = Some(tid.clone());
             }
-            mut_slot.revision = next_rev;
-            (
-                mut_slot.clone(),
-                eff_tid,
-                AnnounceRollback::UpdatedExisting {
-                    slot_id: resolved.slot_id,
-                    prev_banner,
-                    prev_thread_id,
-                    expected_revision: next_rev,
-                },
-            )
-        };
-        let node = shared
-            .store
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .local_node()
-            .as_str()
-            .to_owned();
-        (slot, node, eff_tid, rb)
+        }
     };
-
+    if thread_id.is_some() {
+        slot.thread_id = thread_id;
+    }
+    slot.banner = (!banner.is_empty()).then_some(banner.clone());
     let persist_res = if clear_requested {
         shared
             .saved_sessions
@@ -2195,7 +2276,7 @@ fn tool_announce(
                 &shared.cfg.profile,
                 &auth.agent,
                 slot_hint.as_deref(),
-                effective_thread_id.as_deref(),
+                slot.thread_id.as_deref(),
             )
             .map(|_| ())
     } else if !banner.is_empty() && banner_arg.is_some() && !restore_requested {
@@ -2207,55 +2288,41 @@ fn tool_announce(
                 &shared.cfg.profile,
                 &auth.agent,
                 slot_hint.as_deref(),
-                effective_thread_id.as_deref(),
+                slot.thread_id.as_deref(),
                 &banner,
                 now,
             )
     } else {
         Ok(())
     };
-    if let Err(e) = persist_res {
+    {
         let mut reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        match rollback {
-            AnnounceRollback::AllocatedNew {
-                slot_id,
-                mailbox_str,
-                expected_revision,
-            } => {
-                let should_remove = reg
-                    .sessions
-                    .get(sid)
-                    .and_then(|sess| sess.slots.get(&slot_id))
-                    .is_some_and(|s| s.revision == expected_revision);
-                if should_remove {
-                    if let Some(sess) = reg.sessions.get_mut(sid) {
-                        sess.slots.remove(&slot_id);
-                    }
-                    reg.active_leases.remove(&mailbox_str);
-                    if let Some(ref rt) = shared.runtime {
-                        rt.unregister_local_mailbox(&mailbox_str);
-                    }
-                }
+        if let Err(e) = persist_res {
+            if new_session {
+                reg.active_leases.remove(slot.mailbox_id.as_str());
             }
-            AnnounceRollback::UpdatedExisting {
-                slot_id,
-                prev_banner,
-                prev_thread_id,
-                expected_revision,
-            } => {
-                if let Some(sess) = reg.sessions.get_mut(sid)
-                    && let Some(mut_slot) = sess.slots.get_mut(&slot_id)
-                    && mut_slot.revision == expected_revision
-                {
-                    mut_slot.banner = prev_banner;
-                    mut_slot.thread_id = prev_thread_id;
-                    mut_slot.revision = mut_slot.revision.wrapping_add(1);
-                }
-            }
+            return tool_err(&e.to_string());
         }
-        return tool_err(&e.to_string());
+        let Some(sess) = reg
+            .sessions
+            .get_mut(sid)
+            .filter(|s| s.expires_at(&shared.cfg) > (shared.clock)())
+        else {
+            if new_session {
+                reg.active_leases.remove(slot.mailbox_id.as_str());
+            }
+            return tool_err("session not found");
+        };
+        sess.slots.insert(slot.slot_id.clone(), slot.clone());
     }
-
+    let local_node = shared
+        .store
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .local_node()
+        .as_str()
+        .to_owned();
+    shared.changed();
     tool_ok(json!({
         "slot_id": slot.slot_id,
         "mailbox": format!("{local_node}/{}", slot.mailbox_id.as_str()),
@@ -2264,34 +2331,61 @@ fn tool_announce(
     }))
 }
 
-fn tool_participants(
-    shared: &SharedState,
-    auth: &AuthenticatedToken,
-    sid: &str,
-    args: &Value,
-) -> Value {
-    let local_node = shared
+fn tool_participants(shared: &SharedState, sid: &str, args: &Value, now: u64) -> Value {
+    let local = shared
         .store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .local_node()
         .as_str()
         .to_owned();
-    let reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
-    let self_slot = resolve_slot(&reg, sid, args).ok();
-    let items: Vec<Value> = reg
-        .active_slots_for_agent(&auth.agent)
-        .into_iter()
-        .map(|(slot_id, mb_id, banner)| {
-            json!({
-                "slot_id": slot_id,
-                "mailbox": format!("{local_node}/{mb_id}"),
-                "mailbox_id": mb_id,
-                "banner": banner,
-                "self": self_slot.as_ref().is_some_and(|s| s.slot_id == slot_id),
-            })
-        })
-        .collect();
+    let mut items = Vec::new();
+    {
+        let reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let own = match resolve_slot(&reg, sid, args) {
+            Ok(slot) => slot,
+            Err(e) => return tool_err(e),
+        };
+        for (id, session) in &reg.sessions {
+            let expires = session.expires_at(&shared.cfg);
+            if session.state != LogicalSessionState::Active || expires <= now {
+                continue;
+            }
+            for slot in session.slots.values() {
+                let mb = slot.mailbox_id.as_str();
+                let mut item = json!({
+                    "node": local,
+                    "agent": session.agent,
+                    "mailbox": format!("{local}/{mb}"),
+                    "mailbox_id": mb,
+                    "banner": slot.banner,
+                    "expires_at": expires,
+                    "self": id == sid && own.slot_id == slot.slot_id,
+                });
+                if id == sid {
+                    item["slot_id"] = json!(slot.slot_id);
+                }
+                items.push(item);
+            }
+        }
+    }
+    if let Some(rt) = &shared.runtime {
+        for (node, claim) in rt.remote_sessions(now) {
+            let mb = claim.mailbox_id.as_str();
+            if let Some((agent, _)) = mb.strip_prefix('~').and_then(|s| s.split_once('/')) {
+                let node = node.as_str();
+                items.push(json!({
+                    "node": node,
+                    "agent": agent,
+                    "mailbox": format!("{node}/{mb}"),
+                    "mailbox_id": mb,
+                    "banner": claim.banner,
+                    "expires_at": claim.expires_at,
+                    "self": false,
+                }));
+            }
+        }
+    }
     tool_ok(json!({ "participants": items }))
 }
 
@@ -2339,31 +2433,57 @@ fn tool_ask(
         return tool_err("invalid generated request_id");
     };
 
-    let res = shared
-        .store
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .create_local_ask_with_retry(AskRetryRequest {
-            profile: &shared.cfg.profile,
-            agent: &auth.agent,
-            retry_key,
-            request_id: &request_id,
-            transfer_id: tid_bytes,
-            target_node: &target_node,
-            from_mailbox_id: &slot.mailbox_id,
-            to_mailbox_id: &to_mailbox_id,
-            body_utf8,
-            from_banner: slot.banner.as_deref(),
-            ttl_secs,
-            now_unix: now,
-        });
+    let fixed = shared
+        .runtime
+        .as_ref()
+        .map(|rt| {
+            rt.local_mailboxes
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        })
+        .unwrap_or_default();
+    let (local, res) = shared.with_live_mailboxes(fixed, now, |store, live| {
+        let local = store.local_node() == &target_node;
+        let accepted = !local || live.contains(to_mailbox_id.as_str());
+        (
+            local,
+            store.create_checked_ask(
+                AskRetryRequest {
+                    profile: &shared.cfg.profile,
+                    agent: &auth.agent,
+                    retry_key,
+                    request_id: &request_id,
+                    transfer_id: tid_bytes,
+                    target_node: &target_node,
+                    from_mailbox_id: &slot.mailbox_id,
+                    to_mailbox_id: &to_mailbox_id,
+                    body_utf8,
+                    from_banner: slot.banner.as_deref(),
+                    ttl_secs,
+                    now_unix: now,
+                },
+                accepted,
+            ),
+        )
+    });
     match res {
         Ok(RetryOutcome::Created {
             request_id,
             transfer_id,
             expires_at,
         }) => {
-            let delivery_state = if let Some(ref tx) = shared.outbound_tx {
+            let delivery_state = if local {
+                if let Some(rt) = &shared.runtime {
+                    rt.notify_delivery(
+                        &to_mailbox_id,
+                        un_agent_link_protocol::payloads::DeliverKind::Ask,
+                        &request_id,
+                        &target_node,
+                    );
+                }
+                "delivered"
+            } else if let Some(ref tx) = shared.outbound_tx {
                 let _ = tx.send(OutboundMcpEvent::AskCreated {
                     request_id: request_id.clone(),
                     target_node,
@@ -2509,14 +2629,24 @@ fn tool_reply(shared: &SharedState, sid: &str, args: &Value, now: u64) -> Value 
     let Ok(tid) = random_bytes::<16>() else {
         return tool_err("csprng failure");
     };
-    match shared
+    let reply = shared
         .store
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .reply_local_consultation(&slot.mailbox_id, &asker_node, &request_id, body, tid, now)
-    {
+        .reply_local_consultation(&slot.mailbox_id, &asker_node, &request_id, body, tid, now);
+    match reply {
         Ok(rec) => {
-            let delivery_state = if let Some(ref tx) = shared.outbound_tx {
+            let delivery_state = if rec.asker_node == rec.target_node {
+                if let Some(rt) = &shared.runtime {
+                    rt.notify_delivery(
+                        &rec.from_mailbox_id,
+                        un_agent_link_protocol::payloads::DeliverKind::Reply,
+                        &rec.request_id,
+                        &asker_node,
+                    );
+                }
+                "delivered"
+            } else if let Some(ref tx) = shared.outbound_tx {
                 let _ = tx.send(OutboundMcpEvent::ReplyCreated {
                     asker_node,
                     request_id: rec.request_id.clone(),
@@ -3034,6 +3164,57 @@ mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn lease_history_survives_reopen_and_imports_v3_consultations() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("profile.sqlite3");
+        let ca = un_agent_link_protocol::crypto::Ed25519Keypair::generate().unwrap();
+        let open = || {
+            V2Store::open(
+                &db,
+                dir.path().join("floor.json"),
+                un_agent_link_protocol::identity::ClusterId([0x77; 16]),
+                NodeName::parse("alpha").unwrap(),
+                ca.public_bytes(),
+                un_agent_link_protocol::state::DaemonTrustState::Healthy,
+            )
+            .unwrap()
+        };
+        let mb = MailboxId::parse("~codex/01234567").unwrap();
+        let mut store = open();
+        store.mark_initialized().unwrap();
+        assert!(store.reserve_mailbox(&mb, Some(&[9; 32])).unwrap());
+        assert!(!store.reserve_mailbox(&mb, None).unwrap());
+        drop(store);
+        let mut store = open();
+        assert!(!store.reserve_mailbox(&mb, None).unwrap());
+        assert_eq!(store.resume_mailbox(&[9; 32]).unwrap(), Some(mb.clone()));
+        store
+            .create_local_ask_with_retry(AskRetryRequest {
+                profile: "default",
+                agent: "codex",
+                retry_key: None,
+                request_id: &RequestId::parse(&"1".repeat(32)).unwrap(),
+                transfer_id: [1; 16],
+                target_node: &NodeName::parse("beta").unwrap(),
+                from_mailbox_id: &mb,
+                to_mailbox_id: &MailboxId::parse("claude").unwrap(),
+                body_utf8: "test",
+                from_banner: None,
+                ttl_secs: 60,
+                now_unix: 1_800_000_000,
+            })
+            .unwrap();
+        drop(store);
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("DROP TABLE mailbox_history; PRAGMA user_version=3;")
+            .unwrap();
+        let store = open();
+        assert!(!store.reserve_mailbox(&mb, None).unwrap());
+        assert!(store.resume_mailbox(&[9; 32]).unwrap().is_none());
+    }
 
     #[tokio::test]
     async fn shutdown_rejects_initialize_with_503_and_zero_leases() {

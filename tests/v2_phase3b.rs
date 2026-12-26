@@ -1251,7 +1251,9 @@ async fn server_enforces_profile_port_slot_isolation_input_schema_noclobber_and_
             ca_key: None,
             node_description: "alpha".to_owned(),
             tags: vec![],
-            fixed_mailboxes: vec![],
+            fixed_mailboxes: vec![
+                un_agent_link_protocol::identity::MailboxId::parse("codex").unwrap(),
+            ],
         },
         ArtifactJournalConfig::new(dir.path().join("artifacts")),
     ));
@@ -1321,6 +1323,8 @@ async fn server_enforces_profile_port_slot_isolation_input_schema_noclobber_and_
     assert_eq!(init_resp.status, 200);
     assert_eq!(init_resp.header("mcp-protocol-version"), Some("2025-11-25"));
     let sid = init_resp.header("mcp-session-id").unwrap().to_owned();
+    // Initializing sessions must not receive deliveries.
+    assert_eq!(rt.allowed_local_mailboxes().len(), 1);
     let _ = send_post(
         bound_port,
         "/mcp/claude",
@@ -1361,6 +1365,14 @@ async fn server_enforces_profile_port_slot_isolation_input_schema_noclobber_and_
         .unwrap()
         .to_owned();
     assert!(rt.allowed_local_mailboxes().contains(&slot1_mb));
+    // No yield to the sweeper between the simulated deadline and admission.
+    let deadline = handle.active_session_claims(NOW)[0].expires_at;
+    clock.store(deadline - 1, Ordering::Relaxed);
+    assert!(rt.allowed_local_mailboxes().contains(&slot1_mb));
+    clock.store(deadline, Ordering::Relaxed);
+    assert!(!rt.allowed_local_mailboxes().contains(&slot1_mb));
+    assert!(handle.active_session_claims(deadline).is_empty());
+    clock.store(NOW, Ordering::Relaxed);
 
     let (_, ann2) = call_tool(
         bound_port,
@@ -1376,6 +1388,25 @@ async fn server_enforces_profile_port_slot_isolation_input_schema_noclobber_and_
         .as_str()
         .unwrap()
         .to_owned();
+
+    // Missing fixed targets must not consume the retry key.
+    for (to, fails) in [("missing", true), ("codex", false)] {
+        let (_, v) = call_tool(
+            bound_port,
+            "/mcp/claude",
+            &tok_ok,
+            &sid,
+            "ask",
+            json!({
+                "target_node":"alpha","to_mailbox":to,"body":"local","retry_key":"fixed-local"
+            }),
+        )
+        .await;
+        assert_eq!(v["isError"], fails);
+        if !fails {
+            assert_eq!(v["structuredContent"]["delivery_state"], "delivered");
+        }
+    }
 
     // 5. Ask emits OutboundMcpEvent::AskCreated; cross-slot result/artifact_send/get denied!
     let (_, ask_res) = call_tool(
@@ -1841,4 +1872,222 @@ fn saved_sessions_slot_hint_clear_matches_restore_with_thread_id() {
         saved.restore_banner("default", "claude", None, Some("slot-1"), NOW + 2),
         None
     );
+}
+
+#[tokio::test]
+async fn explicit_resume_is_exclusive_and_restores_only_the_bound_default_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut handle, _, token, other) = setup_server(&dir, true);
+    let port = handle.local_addr().port();
+    let path = "/mcp/claude";
+    let init = |value: Value| json!({"jsonrpc":"2.0","method":"initialize","id":1,"params":{"_meta":{"un-agent-link/resume":value}}});
+    let opened = send_post(port, path, &token, None, &init(json!(true))).await;
+    let proof = opened.json()["result"]["_meta"]["un-agent-link/resume"].clone();
+    assert_eq!(proof.as_str().unwrap().len(), 64);
+    let sid = opened.header("mcp-session-id").unwrap();
+    let ready = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+    assert_eq!(
+        send_post(port, path, &token, Some(sid), &ready)
+            .await
+            .status,
+        202
+    );
+    let (_, own) = call_tool(port, path, &token, sid, "announce", json!({})).await;
+    let mailbox = &own["structuredContent"]["mailbox_id"];
+    let (_, bad) = call_tool(
+        port,
+        path,
+        &token,
+        sid,
+        "participants",
+        json!({"as_session":"unknown"}),
+    )
+    .await;
+    assert_eq!(bad["isError"], true);
+    let (_, ask) = call_tool(
+        port,
+        path,
+        &token,
+        sid,
+        "ask",
+        json!({"target_node":"beta","to_mailbox":"codex","body":"synthetic","retry_key":"resume"}),
+    )
+    .await;
+    let request = json!({"request_id":ask["structuredContent"]["request_id"]});
+    let resume = init(proof);
+    assert_eq!(
+        send_post(port, path, &token, None, &resume).await.status,
+        409
+    );
+    let del = format!(
+        "DELETE /mcp/claude HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nMcp-Session-Id: {sid}\r\nContent-Length: 0\r\n\r\n",
+        token.as_str()
+    );
+    assert_eq!(send_raw(port, del.as_bytes()).await.status, 200);
+    assert_eq!(
+        send_post(port, "/mcp/codex", &other, None, &resume)
+            .await
+            .status,
+        409
+    );
+    assert_eq!(
+        send_post(port, path, &token, None, &init(json!("0".repeat(64))))
+            .await
+            .status,
+        409
+    );
+    let stranger = init_session(port, path, &token).await;
+    let (_, denied) = call_tool(port, path, &token, &stranger, "result", request.clone()).await;
+    assert_eq!(denied["isError"], true);
+    let (_, stale) = call_tool(
+        port,
+        path,
+        &token,
+        &stranger,
+        "ask",
+        json!({"target_node":"alpha","to_mailbox":mailbox,"body":"closed"}),
+    )
+    .await;
+    assert_eq!(stale["isError"], true);
+    let reopened = send_post(port, path, &token, None, &resume).await;
+    assert_eq!(reopened.status, 200);
+    let next = reopened.header("mcp-session-id").unwrap();
+    assert_ne!(sid, next);
+    assert_eq!(
+        send_post(port, path, &token, Some(next), &ready)
+            .await
+            .status,
+        202
+    );
+    let (_, result) = call_tool(port, path, &token, next, "result", request).await;
+    assert_eq!(result["structuredContent"]["body"], "synthetic");
+    let (_, restored) = call_tool(port, path, &token, next, "announce", json!({})).await;
+    assert_eq!(restored["structuredContent"]["mailbox_id"], *mailbox);
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn post_body_crossing_initialization_or_idle_deadline_cannot_reactivate() {
+    for (active, timeout) in [(false, 30), (true, 1800)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut handle, clock, token, _) = setup_server(&dir, true);
+        let port = handle.local_addr().port();
+        let path = "/mcp/claude";
+        let sid = if active {
+            init_session(port, path, &token).await
+        } else {
+            send_post(
+                port,
+                path,
+                &token,
+                None,
+                &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+            )
+            .await
+            .header("mcp-session-id")
+            .unwrap()
+            .to_owned()
+        };
+        clock.store(NOW + timeout - 1, Ordering::Relaxed);
+        let body = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nMcp-Session-Id: {sid}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n",
+            token.as_str(),
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&body[..1]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        clock.store(NOW + timeout, Ordering::Relaxed);
+        stream.write_all(&body[1..]).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        assert!(raw.starts_with(b"HTTP/1.1 404"));
+        assert!(handle.active_session_claims(NOW + timeout).is_empty());
+        handle.shutdown();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn immediate_http_restart_preserves_tokens_and_resumable_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Ed25519Keypair::generate().unwrap();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let tokens = dir.path().join("tokens.json");
+    let (_, token) = TokenStore::open(&tokens)
+        .unwrap()
+        .issue_token("default", "claude", port, NOW)
+        .unwrap();
+    let bind = || {
+        let mut cfg = McpHttpConfig::loopback_default("default", dir.path().join("artifacts"));
+        cfg.port = port;
+        let mut store = V2Store::open(
+            dir.path().join("db"),
+            dir.path().join("floor"),
+            cluster_id(),
+            node("alpha"),
+            ca.public_bytes(),
+            DaemonTrustState::Healthy,
+        )
+        .unwrap();
+        store.mark_initialized().unwrap();
+        McpHttpServer::bind_owned(
+            cfg,
+            store,
+            TokenStore::open(&tokens).unwrap(),
+            SavedSessionsStore::open(dir.path().join("sessions")).unwrap(),
+            Arc::new(|| NOW),
+        )
+        .unwrap()
+    };
+    let path = "/mcp/claude";
+    let mut handle = bind();
+    let init = |value: Value| json!({"jsonrpc":"2.0","method":"initialize","id":1,"params":{"_meta":{"un-agent-link/resume":value}}});
+    let opened = send_post(port, path, &token, None, &init(json!(true))).await;
+    let proof = opened.json()["result"]["_meta"]["un-agent-link/resume"].clone();
+    let sid = opened.header("mcp-session-id").unwrap();
+    let ready = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+    assert_eq!(
+        send_post(port, path, &token, Some(sid), &ready)
+            .await
+            .status,
+        202
+    );
+    let responder = init_session(port, path, &token).await;
+    let (_, peer) = call_tool(port, path, &token, &responder, "announce", json!({})).await;
+    let (_,ask)=call_tool(port,path,&token,sid,"ask",json!({"target_node":"alpha","to_mailbox":peer["structuredContent"]["mailbox_id"],"body":"question"})).await;
+    let id = &ask["structuredContent"]["request_id"];
+    let (_, reply) = call_tool(
+        port,
+        path,
+        &token,
+        &responder,
+        "reply",
+        json!({"asker_node":"alpha","request_id":id,"body":"retained"}),
+    )
+    .await;
+    assert_eq!(reply["isError"], false);
+    handle.shutdown();
+    drop(handle);
+    tokio::task::yield_now().await;
+    let mut restarted = bind();
+    let next = send_post(port, path, &token, None, &init(proof)).await;
+    assert_eq!(next.status, 200);
+    let sid2 = next.header("mcp-session-id").unwrap();
+    assert_ne!(sid, sid2);
+    assert_eq!(
+        send_post(port, path, &token, Some(sid2), &ready)
+            .await
+            .status,
+        202
+    );
+    let (_, result) = call_tool(port, path, &token, sid2, "result", json!({"request_id":id})).await;
+    assert_eq!(result["structuredContent"]["answer"], "retained");
+    restarted.shutdown();
 }

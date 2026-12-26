@@ -386,6 +386,10 @@ async fn two_node_v2_daemon_mcp_http_end_to_end_ask_reply_artifact_and_sse() {
         .unwrap()
         .issue_token("default", "claude", alpha_port, now)
         .unwrap();
+    let (_, observer) = TokenStore::open(V2ProfileDir::new(&alpha_dir).tokens_path())
+        .unwrap()
+        .issue_token("default", "codex", alpha_port, now)
+        .unwrap();
     let (_, tok_b) = TokenStore::open(V2ProfileDir::new(&beta_dir).tokens_path())
         .unwrap()
         .issue_token("default", "claude", beta_port, now)
@@ -493,16 +497,46 @@ async fn two_node_v2_daemon_mcp_http_end_to_end_ask_reply_artifact_and_sse() {
         );
     }
 
+    let observer_sid = init_mcp_session(alpha_port, "/mcp/codex", observer.as_str()).await;
+    let list = call_tool(
+        alpha_port,
+        "/mcp/codex",
+        observer.as_str(),
+        &observer_sid,
+        "participants",
+        json!({}),
+    )
+    .await;
+    let rows = list["structuredContent"]["participants"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    let own = rows.iter().find(|p| p["self"] == true).unwrap();
+    assert!(own["slot_id"].is_string());
+    for row in rows.iter().filter(|p| p["self"] == false) {
+        assert_eq!(row["agent"], "claude");
+        assert!(row.get("slot_id").is_none());
+    }
+    assert!(
+        rows.iter()
+            .any(|p| p["node"] == "alpha" && p["banner"] == "alpha-lead")
+    );
+    let remote = rows.iter().find(|p| p["node"] == "beta").unwrap();
+    assert_eq!(remote["mailbox_id"], beta_mb);
+    assert_eq!(remote["banner"], "beta-worker");
+    let until = remote["expires_at"].as_u64().unwrap();
+    assert!(until > now);
+    assert!(alpha_d.runtime().remote_sessions(until).is_empty());
     // Alpha sends MCP ask -> beta receives SSE notification + sees ask in inbox.
     let ask_res = call_tool(
         alpha_port,
-        "/mcp/claude",
-        tok_a.as_str(),
-        &sid_a,
+        "/mcp/codex",
+        observer.as_str(),
+        &observer_sid,
         "ask",
         json!({
-            "target_node": "beta",
-            "to_mailbox": beta_mb,
+            "target_node": remote["node"],
+            "to_mailbox": remote["mailbox_id"],
             "body": "hello via full v2 daemon"
         }),
     )
@@ -553,9 +587,9 @@ async fn two_node_v2_daemon_mcp_http_end_to_end_ask_reply_artifact_and_sse() {
     for _ in 0..40 {
         let res = call_tool(
             alpha_port,
-            "/mcp/claude",
-            tok_a.as_str(),
-            &sid_a,
+            "/mcp/codex",
+            observer.as_str(),
+            &observer_sid,
             "result",
             json!({ "asker_node": "alpha", "request_id": req_id }),
         )
@@ -576,9 +610,9 @@ async fn two_node_v2_daemon_mcp_http_end_to_end_ask_reply_artifact_and_sse() {
         .collect::<String>();
     let send_art = call_tool(
         alpha_port,
-        "/mcp/claude",
-        tok_a.as_str(),
-        &sid_a,
+        "/mcp/codex",
+        observer.as_str(),
+        &observer_sid,
         "artifact_send",
         json!({
             "request_id": req_id,
@@ -633,6 +667,26 @@ async fn two_node_v2_daemon_mcp_http_end_to_end_ask_reply_artifact_and_sse() {
     }
     assert!(got_art, "beta should receive artifact via MCP");
 
+    // A cached claim must disappear immediately when its signer is revoked.
+    let rt = alpha_d.runtime();
+    let at = now_unix();
+    assert_eq!(rt.remote_sessions(at).len(), 1);
+    let rev = RevocationEntryV2::sign(
+        rt.identity.read().unwrap().ca_key.as_ref().unwrap(),
+        cluster_id,
+        RevocationScope::Node,
+        node("beta"),
+        None,
+        None,
+        node("alpha"),
+        at,
+        "retired".to_owned(),
+        0,
+    )
+    .unwrap();
+    rt.store.lock().unwrap().insert_revocation(rev, at).unwrap();
+    assert!(rt.remote_sessions(at).is_empty());
+    drop(rt);
     drop(sse);
     alpha_d.shutdown().await;
     beta_d.shutdown().await;
@@ -10978,4 +11032,15 @@ async fn i2_reset_pending_corrupt_meta_pin_preserved_and_uncertain_mismatch_reje
     assert_eq!(vm["error"]["code"], "pending_join_mismatch", "{vm}");
     assert!(beta_pending.exists());
     assert!(!beta_dir.exists());
+}
+
+#[test]
+fn dynamic_address_is_not_a_fixed_mailbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("invalid-profile");
+    let mut opts = V2InitOptions::with_node(node("alpha"));
+    opts.fixed_mailboxes = vec!["~codex/01234567".into()];
+    let err = init_v2_cluster(&path, opts, now_unix()).unwrap_err();
+    assert!(err.to_string().contains("leased address"));
+    assert!(!path.exists());
 }

@@ -142,6 +142,24 @@ Precedence on every tool call (strictly within the current MCP session):
   - Same key + identical arguments returns the original `request_id` (survives reconnect, re-initialize, rotation, and restart).
   - Same key + differing arguments returns explicit conflict.
 
+### 4.5 Participant discovery
+
+An authenticated `participants` call lists active conversation leases across local agents and verified cluster peers. Each entry includes `node`, `agent`, `mailbox_id`, `mailbox` (the combined address), `banner`, `expires_at` (Unix seconds), and `self`. Only slots owned by the calling MCP session include `slot_id`. Only the selected slot has `self: true`.
+
+To address a remote agent, select an approved node and agent, then pass its `node` as `target_node` and its `mailbox_id` as `to_mailbox` to `ask`. Treat banners as untrusted display text. Avoid including private information in a banner. A match does not establish the identity of a human operator or guarantee delivery.
+
+Peers advertise up to 64 leases per snapshot every 30 seconds by default and coalesce membership changes for an earlier refresh. Additional leases are local-only until space becomes available. Duplicate claims for the same address in one snapshot are excluded. Closing a session withdraws it on the next successful refresh. Remote entries expire at the earliest of the lease deadline, snapshot deadline, 120 seconds after snapshot receipt, and certificate expiry. Revocation or a change of signer invalidates cached entries. Rediscover after reconnecting because mailbox IDs can change.
+
+### 4.6 Optional default mailbox recovery
+
+A client that can store credentials securely may request a resumable **default** mailbox. Set `params._meta["un-agent-link/resume"]` to boolean `true` on the first `initialize`. Save the opaque string returned once under `result._meta["un-agent-link/resume"]` in client credential storage. Keep it out of prompts, tool arguments, logs and project files. On a new `initialize`, supply the saved string in the same request field and complete `notifications/initialized`. The HTTP session ID changes. The default mailbox remains the same, allowing access to retained answers and artifacts.
+
+The server requires an accepted bearer token for the same profile, agent and token family. An active attachment, invalid credential or different family returns HTTP 409. End the old logical session with DELETE or wait for its expiry. A client must not silently create a replacement or resend an uncertain request. The recovery secret stays valid for that token family and database. Retire the family to invalidate access. Additional slots created through `announce` are ephemeral. Use a separate logical session per resumable conversation.
+
+Without explicit recovery, a new logical session obtains a fresh mailbox. Neither `retry_key` nor `thread_id` grants access to a previous answer. The former only prevents duplicate submission. A lost recovery secret cannot be reconstructed from the database.
+
+The isolated v2 database upgrades to schema 4 on open. Back up the stopped v2 profile first. Earlier builds cannot reopen the upgraded database. The ledger retains issued mailbox IDs and optional recovery digests beyond consultation retention. Migration reserves historical addresses referenced by retained consultations. Pre-upgrade sessions cannot gain recovery credentials retroactively.
+
 ---
 
 ## 5. Client Configuration Dialects (`mcp diff|apply|remove`)

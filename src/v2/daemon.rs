@@ -488,6 +488,11 @@ impl V2NodeConfig {
         self.fixed_mailboxes
             .iter()
             .map(|m| {
+                if m.starts_with('~') {
+                    return Err(V2DaemonError::InvalidConfig(
+                        "leased address cannot be a fixed mailbox".into(),
+                    ));
+                }
                 MailboxId::parse(m).map_err(|e| {
                     V2DaemonError::InvalidConfig(format!("invalid fixed mailbox '{m}': {e}"))
                 })
@@ -526,6 +531,7 @@ impl V2NodeConfig {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), V2DaemonError> {
+        self.parsed_fixed_mailboxes()?;
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|e| V2DaemonError::InvalidConfig(format!("serialize v2-config.json: {e}")))?;
         write_private_atomic(path, &bytes)
@@ -594,6 +600,9 @@ fn merge_known_peers_checked(
     if discovered.is_empty() {
         return Ok(());
     }
+    // Publication and state sync may discover different peers concurrently.
+    static MERGE: Mutex<()> = Mutex::new(());
+    let _guard = MERGE.lock().unwrap_or_else(|e| e.into_inner());
     let existing = load_known_peers(path);
     let mut set: BTreeSet<NodeName> = existing.into_iter().collect();
     let before = set.len();
@@ -2473,6 +2482,7 @@ pub struct V2DaemonHandle {
     outbox_worker: OutboxWorkerHandle,
     coordinator_shutdown: watch::Sender<bool>,
     coordinator_task: Option<JoinHandle<()>>,
+    info_task: Option<JoinHandle<()>>,
     info_notify: Arc<Notify>,
     latest_maintenance: Arc<Mutex<Option<MaintenanceReport>>>,
     rpc_timeout: Duration,
@@ -2630,15 +2640,6 @@ impl V2DaemonHandle {
     /// and run wildcard peer discovery to populate `PeerDirectory`.
     pub async fn publish_info_and_discover_once(&self) {
         let now = (self.clock)();
-        let claims = self
-            .mcp_handle
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|mcp| mcp.active_session_claims(now));
-        if let Some(c) = claims {
-            self.runtime.set_active_sessions(c);
-        }
         publish_and_discover_once(
             &self.runtime,
             self.transport.as_ref(),
@@ -2776,12 +2777,16 @@ impl V2DaemonHandle {
             mcp.shutdown();
         }
         let _ = self.coordinator_shutdown.send(true);
-        if let Some(mut task) = self.coordinator_task.take()
-            && tokio::time::timeout(Duration::from_secs(2), &mut task)
+        for mut task in [self.info_task.take(), self.coordinator_task.take()]
+            .into_iter()
+            .flatten()
+        {
+            if tokio::time::timeout(Duration::from_secs(2), &mut task)
                 .await
                 .is_err()
-        {
-            task.abort();
+            {
+                task.abort();
+            }
         }
         self.outbox_worker.shutdown(Duration::from_secs(2)).await;
         #[cfg(feature = "zenoh")]
@@ -3124,6 +3129,7 @@ async fn sync_with_known_peers_once(
                     }
                     synced_peers.push(peer.clone());
                     let mut s = runtime.store.lock().unwrap_or_else(|e| e.into_inner());
+                    let previous = s.trust_state();
                     match s.trust_state() {
                         DaemonTrustState::BootstrapSyncRequired => {
                             if let Err(e) = s.complete_bootstrap_sync_verified(ev) {
@@ -3147,6 +3153,9 @@ async fn sync_with_known_peers_once(
                             }
                         }
                         _ => {}
+                    }
+                    if previous != s.trust_state() {
+                        runtime.info_changed.notify_one();
                     }
                 }
                 break;
@@ -6542,7 +6551,35 @@ async fn start_v2_daemon_core(
     );
 
     let (coordinator_shutdown, mut shutdown_rx) = watch::channel(false);
-    let info_notify = Arc::new(Notify::new());
+    let info_notify = runtime.info_changed.clone();
+    // Peer synchronization can outlast an advertisement. Keep publication
+    // independent and coalesce bursts of session changes.
+    let info_task = {
+        let mut stop = shutdown_rx.clone();
+        let r = runtime.clone();
+        let t = transport.clone();
+        let clk = opts.clock.clone();
+        let path = known_peers_path.clone();
+        let timeout = opts.outbox_cfg.rpc_timeout;
+        let interval = opts.info_publish_interval.max(Duration::from_millis(50));
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(interval);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            tick.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _=stop.changed()=>break,
+                    _=tick.tick()=>{},
+                    _=r.info_changed.notified()=>tokio::time::sleep(Duration::from_millis(150)).await,
+                }
+                if *stop.borrow() {
+                    break;
+                }
+                publish_and_discover_once(&r, t.as_ref(), timeout, clk(), &path).await;
+            }
+        })
+    };
     let pending_x25519_flush = Arc::new(AtomicBool::new(initial_x25519_flush_needed));
     let in_flight_lease_secs = opts.outbox_cfg.in_flight_lease_secs;
     let coord_task = {
@@ -6550,58 +6587,33 @@ async fn start_v2_daemon_core(
         let t = transport.clone();
         let clk = opts.clock.clone();
         let maint_slot = latest_maintenance.clone();
-        let n_info = info_notify.clone();
+
         let rpc_timeout = opts.outbox_cfg.rpc_timeout;
         let pdir_c = pdir.clone();
         let kp_path = known_peers_path.clone();
         let bp = bootstrap_peers.clone();
-        let mcp_c = mcp_handle.clone();
+
         let flush_x = pending_x25519_flush.clone();
         let readiness_c = readiness.clone();
         let diag_c = diagnostic_warnings.clone();
         #[cfg(feature = "zenoh")]
         let mgr_c = zenoh_mgr.clone();
-        let info_iv = opts.info_publish_interval.max(Duration::from_millis(50));
+
         let sync_iv = opts.sync_interval.max(Duration::from_millis(50));
         let maint_iv = opts.maintenance_interval.max(Duration::from_millis(50));
         tokio::spawn(async move {
-            let mut info_tick = tokio::time::interval(info_iv);
             let mut sync_tick = tokio::time::interval(sync_iv);
             let mut maint_tick = tokio::time::interval(maint_iv);
-            info_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
             sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             maint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // Skip immediate t=0 ticks so peer sockets finish initializing before first backoff.
-            let _ = info_tick.tick().await;
+
             let _ = sync_tick.tick().await;
             let _ = maint_tick.tick().await;
             loop {
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
-                    _ = n_info.notified() => {
-                        let now_i = clk();
-                        let claims = mcp_c
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .as_ref()
-                            .map(|h| h.active_session_claims(now_i));
-                        if let Some(c) = claims {
-                            r.set_active_sessions(c);
-                        }
-                        publish_and_discover_once(&r, t.as_ref(), rpc_timeout, now_i, &kp_path).await;
-                    }
-                    _ = info_tick.tick() => {
-                        let now_i = clk();
-                        let claims = mcp_c
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .as_ref()
-                            .map(|h| h.active_session_claims(now_i));
-                        if let Some(c) = claims {
-                            r.set_active_sessions(c);
-                        }
-                        publish_and_discover_once(&r, t.as_ref(), rpc_timeout, now_i, &kp_path).await;
-                    }
                     _ = sync_tick.tick() => {
                         let outcome = sync_with_known_peers_once(&r, t.as_ref(), rpc_timeout, &clk, &kp_path, &bp, true).await;
                         apply_sync_pass_outcome(
@@ -6694,6 +6706,7 @@ async fn start_v2_daemon_core(
         outbox_worker,
         coordinator_shutdown,
         coordinator_task: Some(coord_task),
+        info_task: Some(info_task),
         info_notify,
         latest_maintenance,
         rpc_timeout: opts.outbox_cfg.rpc_timeout,

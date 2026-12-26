@@ -109,6 +109,8 @@ pub struct PeerSnapshotRecord {
     pub snapshot_seq: u64,
     pub last_seen: u64,
     pub snapshot: Option<InfoSnapshotV2>,
+    // Certificate and receipt time of the accepted snapshot, independent of later traffic.
+    snapshot_source: Option<([u8; 32], u64)>,
 }
 
 /// Verified peer directory enforcing monotonic `(snapshot_generation, snapshot_seq)`.
@@ -163,6 +165,7 @@ impl PeerDirectory {
                         snapshot_seq: 0,
                         last_seen: now_unix,
                         snapshot: None,
+                        snapshot_source: None,
                     },
                 );
             }
@@ -203,6 +206,7 @@ impl PeerDirectory {
                         snapshot_seq: 0,
                         last_seen: now_unix,
                         snapshot: None,
+                        snapshot_source: None,
                     },
                 );
             }
@@ -219,6 +223,7 @@ impl PeerDirectory {
         snapshot: InfoSnapshotV2,
         now_unix: u64,
     ) -> bool {
+        let snapshot_source = Some((sha256(&leaf_cert_der), now_unix));
         let incoming_ord = (snapshot.snapshot_generation, snapshot.snapshot_seq);
         if let Some(existing) = self.peers.get_mut(&node) {
             let keep_new_cert = leaf_cert.ext.cert_seq >= existing.leaf_cert.ext.cert_seq;
@@ -239,6 +244,7 @@ impl PeerDirectory {
             existing.snapshot_generation = incoming_ord.0;
             existing.snapshot_seq = incoming_ord.1;
             existing.last_seen = now_unix;
+            existing.snapshot_source = snapshot_source;
             existing.snapshot = Some(snapshot);
             return true;
         }
@@ -251,6 +257,7 @@ impl PeerDirectory {
                 snapshot_seq: incoming_ord.1,
                 last_seen: now_unix,
                 snapshot: Some(snapshot),
+                snapshot_source,
             },
         );
         true
@@ -274,6 +281,7 @@ impl PeerDirectory {
             revocations,
             now_unix,
         );
+        let snapshot_source = Some((sha256(&leaf_cert_der), now_unix));
         let incoming_ord = (snapshot.snapshot_generation, snapshot.snapshot_seq);
         if let Some(existing) = self.peers.get_mut(&node) {
             if existing.snapshot.is_some()
@@ -284,6 +292,7 @@ impl PeerDirectory {
             existing.snapshot_generation = incoming_ord.0;
             existing.snapshot_seq = incoming_ord.1;
             existing.last_seen = now_unix;
+            existing.snapshot_source = snapshot_source;
             existing.snapshot = Some(snapshot);
             return true;
         }
@@ -401,7 +410,8 @@ pub struct V2DaemonRuntime {
     pub byte_budget: Arc<InFlightByteBudget>,
     pub peers: Arc<RwLock<PeerDirectory>>,
     pub local_mailboxes: Arc<RwLock<BTreeSet<String>>>,
-    local_active_sessions: RwLock<Vec<SessionClaimV2>>,
+    pub(super) mcp: RwLock<std::sync::Weak<super::mcp_http::SharedState>>,
+    pub(super) info_changed: Arc<tokio::sync::Notify>,
     sync_cycles: Mutex<BTreeMap<NodeName, SyncCycleProgress>>,
     next_sync_cycle_id: AtomicU64,
     snapshot_seq: AtomicU64,
@@ -441,7 +451,8 @@ impl V2DaemonRuntime {
             byte_budget: Arc::new(byte_budget),
             peers: Arc::new(RwLock::new(PeerDirectory::new())),
             local_mailboxes: Arc::new(RwLock::new(mailboxes)),
-            local_active_sessions: RwLock::new(Vec::new()),
+            mcp: RwLock::default(),
+            info_changed: Arc::new(tokio::sync::Notify::new()),
             sync_cycles: Mutex::new(BTreeMap::new()),
             next_sync_cycle_id: AtomicU64::new(0),
             snapshot_seq: AtomicU64::new(0),
@@ -457,19 +468,8 @@ impl V2DaemonRuntime {
             .unwrap_or_else(|e| e.into_inner()) = Some(check);
     }
 
-    pub fn set_active_sessions(&self, mut sessions: Vec<SessionClaimV2>) {
-        sessions.truncate(64);
-        *self
-            .local_active_sessions
-            .write()
-            .unwrap_or_else(|e| e.into_inner()) = sessions;
-    }
-
-    pub fn local_active_sessions(&self) -> Vec<SessionClaimV2> {
-        self.local_active_sessions
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+    fn live_mcp(&self) -> Option<Arc<super::mcp_http::SharedState>> {
+        self.mcp.read().unwrap_or_else(|e| e.into_inner()).upgrade()
     }
 
     /// Run crash-recovery and startup hygiene tasks independently (artifact reconcile,
@@ -583,25 +583,144 @@ impl V2DaemonRuntime {
         *self.sse_notifier.write().unwrap_or_else(|e| e.into_inner()) = Some(notifier);
     }
 
-    pub fn register_local_mailbox(&self, mailbox: &str) {
-        self.local_mailboxes
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(mailbox.to_owned());
-    }
-
-    pub fn unregister_local_mailbox(&self, mailbox: &str) {
-        self.local_mailboxes
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(mailbox);
-    }
-
-    pub fn allowed_local_mailboxes(&self) -> BTreeSet<String> {
-        self.local_mailboxes
+    pub(super) fn notify_delivery(
+        &self,
+        to: &MailboxId,
+        kind: DeliverKind,
+        request: &un_agent_link_protocol::identity::RequestId,
+        sender: &NodeName,
+    ) {
+        let Some(notify) = self
+            .sse_notifier
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+        else {
+            return;
+        };
+        let agent = to
+            .as_str()
+            .strip_prefix('~')
+            .and_then(|r| r.split('/').next())
+            .unwrap_or(to.as_str());
+        let kind = match kind {
+            DeliverKind::Ask => "ask",
+            DeliverKind::Reply => "reply",
+            DeliverKind::Receipt => "receipt",
+        };
+        let msg = serde_json::json!({
+            "event": kind,
+            "request_id":request.as_str(),
+            "sender_node":sender.as_str(),
+            "trust":"untrusted_peer",
+        })
+        .to_string();
+        notify(agent, &msg);
+    }
+
+    fn with_mailboxes<T>(
+        &self,
+        now: u64,
+        apply: impl FnOnce(&mut V2Store, &BTreeSet<String>) -> T,
+    ) -> T {
+        let fixed = self
+            .local_mailboxes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(mcp) = self.live_mcp() {
+            mcp.with_live_mailboxes(fixed, now, apply)
+        } else {
+            apply(
+                &mut self.store.lock().unwrap_or_else(|e| e.into_inner()),
+                &fixed,
+            )
+        }
+    }
+
+    pub fn allowed_local_mailboxes(&self) -> BTreeSet<String> {
+        self.with_mailboxes(0, |_, set| set.clone())
+    }
+
+    /// List leases without holding the directory lock during certificate validation.
+    pub fn remote_sessions(&self, now: u64) -> Vec<(NodeName, SessionClaimV2)> {
+        let candidates: Vec<_> = {
+            let peers = self.peers.read().unwrap_or_else(|e| e.into_inner());
+            peers
+                .peers
+                .iter()
+                .filter_map(|(node, p)| {
+                    let snap = p.snapshot.as_ref()?;
+                    let (signer, received) = p.snapshot_source?;
+                    let deadline = snap
+                        .snapshot_expires_at
+                        .min(received.saturating_add(DEFAULT_INFO_SNAPSHOT_TTL_SECS));
+                    if deadline <= now
+                        || snap.active_sessions.is_empty()
+                        || signer != sha256(&p.leaf_cert_der)
+                    {
+                        return None;
+                    }
+                    Some((
+                        node.clone(),
+                        p.leaf_cert_der.clone(),
+                        deadline,
+                        snap.active_sessions.clone(),
+                    ))
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            return vec![];
+        }
+        let ca = self
+            .identity
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .ca_cert_der
+            .clone();
+        let (local, revocations, issuances) = {
+            let store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+            if !store.trust_state().allows_outbound(Purpose::Deliver) {
+                return vec![];
+            }
+            (
+                store.local_node().clone(),
+                store.revocations().clone(),
+                store.issuances().clone(),
+            )
+        };
+        let mut out = Vec::new();
+        for (node, der, deadline, claims) in candidates {
+            if node == local {
+                continue;
+            }
+            let Ok(recipient) =
+                VerifiedRecipient::select(&ca, &der, &node, &revocations, &issuances, now)
+            else {
+                continue;
+            };
+            let mut seen = BTreeSet::new();
+            let mut duplicates = BTreeSet::new();
+            for c in &claims {
+                if !seen.insert(c.mailbox_id.clone()) {
+                    duplicates.insert(c.mailbox_id.clone());
+                }
+            }
+            for mut claim in claims {
+                claim.expires_at = claim
+                    .expires_at
+                    .min(deadline)
+                    .min(recipient.cert().not_after);
+                if claim.expires_at > now
+                    && claim.mailbox_id.is_leased()
+                    && !duplicates.contains(&claim.mailbox_id)
+                {
+                    out.push((node.clone(), claim));
+                }
+            }
+        }
+        out
     }
 
     /// Select a verified recipient certificate from `PeerDirectory` eligible for HPKE encryption.
@@ -681,7 +800,13 @@ impl V2DaemonRuntime {
             node_description,
             tags,
             fixed_mailboxes,
-            active_sessions: self.local_active_sessions(),
+            active_sessions: if self.allows_outbound(Purpose::Deliver) {
+                self.live_mcp()
+                    .map(|mcp| mcp.active_session_claims(now_unix))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            },
             revocation_entry_count: rev_count,
             revocation_set_hash: rev_hash,
             issuance_event_count: iss_count,
@@ -1595,44 +1720,24 @@ impl V2DaemonRuntime {
                     .unwrap_or_else(|e| e.into_inner())
                     .local_node
                     .clone();
-                let allowed_mailboxes = self.allowed_local_mailboxes();
-                let res = self
-                    .store
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .apply_inbound_deliver(
+                let res = self.with_mailboxes(now_unix, |store, allowed_mailboxes| {
+                    store.apply_inbound_deliver(
                         &sender,
                         &local,
                         &deliver,
-                        &allowed_mailboxes,
+                        allowed_mailboxes,
                         opened.envelope.issued_at,
                         now_unix,
-                    );
+                    )
+                });
                 let (status, subcode) = match res {
                     Ok(DeliverApplyOutcome::Applied) => {
-                        if let Some(ref notify) =
-                            *self.sse_notifier.read().unwrap_or_else(|e| e.into_inner())
-                        {
-                            let agent = deliver
-                                .to_mailbox_id
-                                .as_str()
-                                .strip_prefix('~')
-                                .and_then(|r| r.split('/').next())
-                                .unwrap_or(deliver.to_mailbox_id.as_str());
-                            let kind = match deliver.kind {
-                                DeliverKind::Ask => "ask",
-                                DeliverKind::Reply => "reply",
-                                DeliverKind::Receipt => "receipt",
-                            };
-                            let msg = serde_json::json!({
-                                "event": kind,
-                                "request_id": deliver.request_id.as_str(),
-                                "sender_node": sender.as_str(),
-                                "trust": "untrusted_peer",
-                            })
-                            .to_string();
-                            notify(agent, &msg);
-                        }
+                        self.notify_delivery(
+                            &deliver.to_mailbox_id,
+                            deliver.kind,
+                            &deliver.request_id,
+                            &sender,
+                        );
                         (AckStatus::Ok, AckSubcode::None)
                     }
                     Ok(DeliverApplyOutcome::Duplicate) => (AckStatus::Duplicate, AckSubcode::None),
