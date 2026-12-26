@@ -1451,7 +1451,32 @@ pub fn import_v2_ca_backup(
     now_unix: u64,
 ) -> Result<Value, V2DaemonError> {
     let pdir = V2ProfileDir::new(dir);
-    pdir.ensure_isolated_from_v1()?;
+    if pdir.has_v1_files() {
+        // Only an already enrolled v2 member may have the migration journal.
+        let cfg = V2NodeConfig::load(&pdir.config_path())?;
+        let journal = dir.join("un-agent-link-node.sqlite3");
+        if dir.join("node.pem").try_exists()?
+            || !journal.symlink_metadata().is_ok_and(|m| m.is_file())
+            || fs::read(dir.join("v1-mutes-imported")).ok().as_deref()
+                != Some(cfg.node_name.as_bytes())
+            || crate::sqlite::schema::check(&journal).ok() != Some(crate::sqlite::schema::VERSION)
+            || rusqlite::Connection::open_with_flags(
+                &journal,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .and_then(|db| {
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM binding WHERE local=? AND peer='')",
+                    [&cfg.node_name],
+                    |r| r.get::<_, bool>(0),
+                )
+            })
+            .ok()
+                != Some(true)
+        {
+            return Err(V2DaemonError::ConflictWithV1);
+        }
+    }
     if !pdir.is_v2_dir() || !pdir.node_cert_path().exists() || !pdir.node_key_path().exists() {
         return Err(V2DaemonError::InvalidConfig(
             "CA backup restore requires an existing enrolled member profile in the same cluster; join the node before importing CA backup".to_owned(),
@@ -6447,8 +6472,22 @@ fn build_admin_ipc_handler(
     })
 }
 
+pub struct LocalMcpStores(TokenStore, SavedSessionsStore);
+
+impl LocalMcpStores {
+    pub fn load(pdir: &V2ProfileDir, cfg: &V2NodeConfig) -> Result<Option<Self>, V2DaemonError> {
+        let saved = SavedSessionsStore::open(pdir.saved_sessions_path())?;
+        if !cfg.mcp_http_enabled {
+            return Ok(None);
+        }
+        cfg.mcp_bind_ip()?;
+        Ok(Some(Self(TokenStore::open(pdir.tokens_path())?, saved)))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn start_v2_daemon_core(
+    mcp_stores: Option<LocalMcpStores>,
     pdir: V2ProfileDir,
     cfg: V2NodeConfig,
     runtime: Arc<V2DaemonRuntime>,
@@ -6466,11 +6505,9 @@ async fn start_v2_daemon_core(
     }
     let latest_maintenance = Arc::new(Mutex::new(Some(startup_maint)));
 
-    let (mcp_handle_raw, outbound_rx) = if cfg.mcp_http_enabled {
-        let tokens = Arc::new(Mutex::new(TokenStore::open(pdir.tokens_path())?));
-        let saved = Arc::new(Mutex::new(SavedSessionsStore::open(
-            pdir.saved_sessions_path(),
-        )?));
+    let (mcp_handle_raw, outbound_rx) = if let Some(LocalMcpStores(tokens, saved)) = mcp_stores {
+        let tokens = Arc::new(Mutex::new(tokens));
+        let saved = Arc::new(Mutex::new(saved));
         let mut mcp_cfg = McpHttpConfig::loopback_default(&cfg.profile, pdir.artifacts_dir());
         mcp_cfg.bind = cfg.mcp_bind_ip()?;
         mcp_cfg.port = cfg.mcp_http_port;
@@ -6800,11 +6837,13 @@ pub async fn start_v2_daemon_with_in_memory(
     let profile_lock = try_acquire_profile_lock(&pdir)?;
     let now = (opts.clock)();
     let (cfg, identity, store, x25519_flush_needed) = load_v2_identity_and_store_checked(dir, now)?;
+    let mcp_stores = LocalMcpStores::load(&pdir, &cfg)?;
     let art_cfg = ArtifactJournalConfig::new(pdir.artifacts_dir());
     let runtime = Arc::new(V2DaemonRuntime::new(store, identity, art_cfg));
     let workers = spawn_in_memory_workers(node.clone(), runtime.clone(), opts.clock.clone());
     let swappable = Arc::new(SwappableOutboundTransport::new(node));
     start_v2_daemon_core(
+        mcp_stores,
         pdir,
         cfg,
         runtime,
@@ -6825,6 +6864,48 @@ pub async fn start_v2_daemon(
     dir: &Path,
     opts: V2DaemonOptions,
 ) -> Result<V2DaemonHandle, V2DaemonError> {
+    start_v2_with_ipc(dir, opts, Vec::new()).await
+}
+
+/// Reserve saved identities atomically before exposing either transport.
+#[cfg(feature = "zenoh")]
+pub fn reserve_saved_ipc(
+    db: &rusqlite::Connection,
+    node: &str,
+    saved: Vec<(String, String, String)>,
+) -> Result<(), V2DaemonError> {
+    if saved.is_empty() {
+        return Ok(());
+    }
+    let tx = db.unchecked_transaction().map_err(V2StoreError::from)?;
+    let prefix = format!("{}-", node);
+    for (base, id, scope) in saved {
+        let app = base
+            .strip_prefix(&prefix)
+            .ok_or_else(|| V2DaemonError::InvalidConfig("foreign IPC reservation".into()))?;
+        let mb = MailboxId::parse(&format!("~{app}/{id}"))
+            .map_err(|_| V2DaemonError::InvalidConfig("invalid IPC reservation".into()))?;
+        let addr = format!("~{}/{app}/{id}", node);
+        let legacy = sha256(format!("un-agent-link:ipc:v1:{addr}").as_bytes());
+        let current = sha256(format!("un-agent-link:ipc:v2:{addr}:{scope}").as_bytes());
+        tx.execute("INSERT INTO mailbox_history(mailbox,resume_digest) VALUES(?1,?2) ON CONFLICT(mailbox) DO NOTHING",rusqlite::params![mb.as_str(),legacy]).map_err(V2StoreError::from)?;
+        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM mailbox_history WHERE mailbox=? AND resume_digest IN (?,?))",rusqlite::params![mb.as_str(),legacy,current],|r|r.get::<_,bool>(0)).map_err(V2StoreError::from)?{
+            return Err(V2DaemonError::InvalidConfig(
+                "conflicting IPC reservation".into(),
+            ));
+        }
+    }
+    tx.commit().map_err(V2StoreError::from)?;
+    Ok(())
+}
+
+/// Reserve migrated IPC addresses under the profile lock before HTTP can allocate leases.
+#[cfg(feature = "zenoh")]
+pub async fn start_v2_with_ipc(
+    dir: &Path,
+    opts: V2DaemonOptions,
+    saved: Vec<(String, String, String)>,
+) -> Result<V2DaemonHandle, V2DaemonError> {
     use un_agent_link_zenoh::{
         ConnectionMode, InboundQueuesConfig, OutboundSchedulerConfig, PreAuthRateLimitConfig,
         ReloadBackoffState, TlsCredentials, TransportConfig, TransportController,
@@ -6834,6 +6915,8 @@ pub async fn start_v2_daemon(
     let profile_lock = try_acquire_profile_lock(&pdir)?;
     let now = (opts.clock)();
     let (cfg, identity, store, x25519_flush_needed) = load_v2_identity_and_store_checked(dir, now)?;
+    let mcp_stores = LocalMcpStores::load(&pdir, &cfg)?;
+    reserve_saved_ipc(&store.db, &cfg.node_name, saved)?;
     let cluster_id = identity.cluster_id;
     let local_node = identity.local_node.clone();
     let can_issue = store.can_issue();
@@ -6947,6 +7030,7 @@ pub async fn start_v2_daemon(
         last_backoff_save_error: None,
     }));
     start_v2_daemon_core(
+        mcp_stores,
         pdir,
         cfg,
         runtime,

@@ -1651,6 +1651,59 @@ fn cluster_shared_mcp_multiplexes_conversations_without_collision() {
 
     let mut mcp = McpClient::spawn(&codex_cfg);
 
+    // Shared host startup and heartbeats alone must not advertise phantom inboxes.
+    let mut idle = McpClient::spawn(&ag_cfg);
+    for client in [&mut mcp, &mut idle] {
+        client.send(serde_json::json!({"jsonrpc":"2.0","id":90,"method":"tools/list","params":{}}));
+        assert!(
+            client.recv_id(90)["result"]["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty())
+        );
+    }
+    std::thread::sleep(Duration::from_millis(1300));
+    let listed = run_json(&["--config", ag_cfg.to_str().unwrap(), "list"]);
+    assert!(
+        listed["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| !s["address"].as_str().unwrap().starts_with("~muxnode/"))
+    );
+    let first = idle.call_tool(1, "participants", serde_json::json!({"as_session": tid_b}));
+    assert!(
+        first["self"]
+            .as_str()
+            .unwrap()
+            .starts_with("~muxnode/antigravity/")
+    );
+    assert_eq!(first["delivery"], "inbox_only"); // no adapter configured
+    idle.close();
+
+    // A first-call UUID must override a different saved UUID in the same directory.
+    let mut prior = McpClient::spawn(&ag_cfg);
+    let old = prior.call_tool(
+        1,
+        "announce",
+        serde_json::json!({"banner":"prior","thread_id":tid_a}),
+    );
+    prior.close();
+    let mut next = McpClient::spawn(&ag_cfg);
+    let new = next.call_tool(
+        1,
+        "announce",
+        serde_json::json!({"banner":"next","thread_id":tid_b}),
+    );
+    assert_ne!(old["self"], new["self"]);
+    next.send(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"announce","arguments":{"as_session":new["self"],"banner":"wrong","thread_id":tid_a}}}));
+    let rejected = next.recv_id(2);
+    assert!(rejected.get("error").is_some() || rejected["result"]["isError"] == true);
+    assert_eq!(
+        next.call_tool(3, "participants", serde_json::json!({"as_session":tid_b}))["self"],
+        new["self"]
+    );
+    next.close();
+
     // 1. Conv A announces with tid_a.
     let ann_a = mcp.call_tool(
         1,
@@ -1907,7 +1960,30 @@ fn cluster_mcp_first_selector_releases_unused_default_without_nested_runtime() {
     let codex = node.join("codex.json");
     wait_for_participants(&codex, &["maple-claude"], Duration::from_secs(10));
     let mut peer = McpClient::spawn(&codex);
-    let to = peer.call_tool(1, "participants", serde_json::json!({}))["self"].clone();
+    // A failed first announcement must not leak a slot or a heartbeat target.
+    let saved = node.join("saved-sessions.json");
+    std::fs::create_dir(&saved).unwrap();
+    let selector = uuid::Uuid::new_v4().to_string();
+    let announce = serde_json::json!({"as_session":selector,"banner":"probe"});
+    peer.send(serde_json::json!({"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"name":"announce","arguments":announce}}));
+    assert_eq!(peer.recv_id(90)["result"]["isError"], true);
+    assert!(
+        run_json(&["--config", codex.to_str().unwrap(), "list"])["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| !s["address"].as_str().unwrap().starts_with("~maple/codex/"))
+    );
+    std::fs::remove_dir(&saved).unwrap();
+    let to = peer.call_tool(1, "announce", announce)["self"].clone();
+    assert_eq!(
+        peer.call_tool(
+            2,
+            "participants",
+            serde_json::json!({"as_session":selector})
+        )["self"],
+        to
+    );
     for first_ask in [false, true] {
         let mut mcp = McpClient::spawn(&node.join("claude.json"));
         let old = mcp.call_tool(1, "participants", serde_json::json!({}))["self"].clone();
@@ -1928,6 +2004,29 @@ fn cluster_mcp_first_selector_releases_unused_default_without_nested_runtime() {
         assert_eq!(matching[0]["sender"], new["self"]);
         mcp.close();
     }
+    // A second conversation must not evict an unannounced sender with work.
+    let mut sender = McpClient::spawn(&codex);
+    let prior = sender.call_tool(1, "ask", serde_json::json!({"to":to,"question":"keep me"}));
+    let mid = prior["id"].as_str().unwrap();
+    let before = sender.call_tool(2, "participants", serde_json::json!({}))["self"].clone();
+    let other = sender.call_tool(
+        3,
+        "participants",
+        serde_json::json!({"as_session":uuid::Uuid::new_v4().to_string()}),
+    );
+    assert_ne!(other["self"], before);
+    peer.call_tool(
+        10,
+        "reply",
+        serde_json::json!({"request_id":mid,"answer":"still here"}),
+    );
+    let result = sender.call_tool(
+        4,
+        "result",
+        serde_json::json!({"request_id":mid,"as_session":before}),
+    );
+    assert_eq!(result["answer"], "still here");
+    sender.close();
     peer.close();
 }
 

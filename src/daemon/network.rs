@@ -1163,7 +1163,8 @@ async fn run_cluster_epoch(
                         if is_new {
                             crate::daemon::spawn_incoming_hook(
                                 &dir, &my_node, &ev_kind, &ev_id, &ev_from, &ev_to,
-                            );
+                            )
+                            .await;
                         }
                     }
                     Err(_) => {

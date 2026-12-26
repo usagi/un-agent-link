@@ -5,13 +5,19 @@
 **別アプリ・別端末の AI エージェント同士を、ブローカー不要の暗号化 LAN メッシュでつなぐ単一 Rust バイナリ。**  
 公式配布：`Windows x64 / Linux x64`（macOS はソースビルドのみ未検証）｜ ライセンス：MIT（無料・商用可）｜ [リポジトリ](https://github.com/usagi/un-agent-link)
 
-**2.0.0-alpha.3 の試用**　以下のGUIは従来のv1用だ。Protocol v2 は `un-agent-link v2 --help` から別の空のプロファイルで試せる。既存のv2試作版から更新する場合は停止後にプロファイル全体を退避する。DBはスキーマ4に更新され、旧版への復帰には退避したコピーが必要になる。MCPの論理セッションを作り直すと、[明示的な復帰](mcp-http.md#46-optional-default-mailbox-recovery)に対応したクライアントの既定宛先を除き、過去の回答を取得できない。同じ再送キーだけでは復帰できない。
+**通信方式を選ぶ**　GUI と通常の `init` は v1 用。新規に Protocol v2 を使う場合は以下の手順を選び、v1 の作成手順は省略する。既存の端末は更新だけでは通信方式が変わらない。
+
+1. 管理端末で `un-agent-link v2 init --dir DIR --name oak`、次に `un-agent-link v2 start --dir DIR` を実行する。DIR は各端末で専用の非公開ディレクトリに置き換える。
+2. 別の端末ウィンドウで `un-agent-link v2 invite --dir DIR --bind IP:PORT` を実行する。管理端末の LAN アドレスと空きポートを使う。コードを安全に渡し、参加端末で `un-agent-link v2 join CODE --host IP:PORT --dir DIR --name elm`、続いて `un-agent-link v2 start --dir DIR` を実行する。
+3. 両端で `un-agent-link v2 doctor --dir DIR --json` の信頼状態を確認。[HTTP MCP](mcp-http.md) の手順でアプリ別にトークンを発行・登録し、`participants` と試験依頼の往復を確認する。
+
+既存のv2試作版から更新する場合は停止後にプロファイル全体を退避する。DBはスキーマ4に更新され、旧版への復帰には退避したコピーが必要になる。MCPの論理セッションを作り直すと、[明示的な復帰](mcp-http.md#46-optional-default-mailbox-recovery)に対応したクライアントの既定宛先を除き、過去の回答を取得できない。同じ再送キーだけでは復帰できない。
 
 [v1からの自動移行と復帰](migration.md)は停止中に実行する。既存のMCP登録と起床フックを維持する場合は `enable-ipc` を選ぶ。
 
 ![UN-AgentLink ライブメッシュ観測画面（月食テーマ）](images/live-monitor-moon.png)
 
-## 最初の 1 回を終わらせる 3 ステップ
+## v1 の初回設定
 
 | ステップ | やること（実行コマンド / 操作） | こうなれば成功 |
 |---:|---|---|
@@ -79,6 +85,14 @@
 `reload_recommended=true` なら実行中の操作を終えてから対象の MCP を再読み込みし、`mcp_version` と `daemon_version` を照合する。
 古い版では判定できないことがある。会話 ID が同じならバナーを復元できる。同時接続中の宛先は奪わない。
 共有プロセスでは引き続き毎回同じ `as_session` を使う。
+
+**Codex と Antigravity の会話別通知**
+
+会話 ID が渡されない通常の MCP 接続では、起動とツール一覧の取得だけでは宛先を作らない。
+最初の呼び出しから自分の会話 UUID を `as_session` に指定する。すでに受信箱を使っている場合は、
+その宛先を `as_session`、自分の UUID を `thread_id` として `announce` で関連付ける。
+UUID が分からない場合は推測せず、`inbox` を使う。`auto` は通知経路が有効なことを示す。
+実際に起床したかは試験依頼に対する受領と返信で確認する。
 
 **Windows の Claude Desktop（Code タブ）**
 

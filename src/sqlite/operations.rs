@@ -88,17 +88,14 @@ impl<F: Fn() -> i64> Store<F> {
     }
 
     pub fn purge_older_than(&mut self, cutoff: i64) -> Result<usize> {
+        // Both child tables use ON DELETE CASCADE. Keep the entire record
+        // while the outcome of even one notification is unknown.
         self.write(|db, _| {
-            db.execute(
-                "DELETE FROM outbox WHERE request_id IN (SELECT id FROM consultations WHERE expires < ?)",
+            Ok(db.execute(
+                "DELETE FROM consultations WHERE expires < ? AND NOT EXISTS
+                 (SELECT 1 FROM outbox WHERE request_id=consultations.id AND state='uncertain')",
                 [cutoff],
-            )?;
-            db.execute(
-                "DELETE FROM transfers WHERE request_id IN (SELECT id FROM consultations WHERE expires < ?)",
-                [cutoff],
-            )?;
-            let deleted = db.execute("DELETE FROM consultations WHERE expires < ?", [cutoff])?;
-            Ok(deleted)
+            )?)
         })
     }
 

@@ -22,7 +22,7 @@ fn valid_delivery(mode: &str) -> bool {
     matches!(mode, "auto" | "inbox_only")
 }
 
-fn valid_role(role: &str) -> bool {
+pub fn valid_role(role: &str) -> bool {
     !role.trim().is_empty()
         && role.chars().count() <= MAX_ROLE_CHARS
         && !role.chars().any(char::is_control)
@@ -185,6 +185,10 @@ impl<F: Fn() -> i64> Store<F> {
     }
 
     pub fn register(&mut self, address: &str) -> Result<i64> {
+        self.register_scoped(address, "", false)
+    }
+
+    pub fn register_scoped(&mut self, address: &str, scope: &str, saved: bool) -> Result<i64> {
         self.expire();
         if owner(address) != Some(self.node_name())
             || self.sessions.contains(address)
@@ -198,7 +202,7 @@ impl<F: Fn() -> i64> Store<F> {
         {
             return Err(StoreError::Conflict);
         }
-        self.reserve_ipc(address)?;
+        self.reserve_ipc(address, scope, saved)?;
         let expires = (self.clock)().saturating_add(LEASE_SECONDS);
         self.directory.leases.insert(address.into(), expires);
         self.local.insert(address.into());
@@ -281,6 +285,30 @@ impl<F: Fn() -> i64> Store<F> {
             }
         }
         Ok(self.delivery_label(actor))
+    }
+
+    /// Undo an in-memory metadata change if the IPC registry cannot commit it.
+    pub fn checkpoint_session(&self, actor: &str) -> impl FnOnce(&mut Self) + use<F> {
+        let actor = actor.to_owned();
+        let d = &self.directory;
+        let role = d.roles.get(&actor).cloned();
+        let lease = d.leases.get(&actor).copied();
+        let target = d.local_targets.get(&actor).cloned();
+        let monitor = d.monitor_until.get(&actor).copied();
+        move |store| {
+            fn restore<T>(map: &mut BTreeMap<String, T>, key: &str, old: Option<T>) {
+                if let Some(v) = old {
+                    map.insert(key.into(), v);
+                } else {
+                    map.remove(key);
+                }
+            }
+            let d = &mut store.directory;
+            restore(&mut d.roles, &actor, role);
+            restore(&mut d.leases, &actor, lease);
+            restore(&mut d.local_targets, &actor, target);
+            restore(&mut d.monitor_until, &actor, monitor);
+        }
     }
 
     /// Return the local-only native thread/conversation UUID bound to `actor`, if any.

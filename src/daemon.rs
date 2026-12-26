@@ -70,10 +70,12 @@ pub fn request(
 }
 
 #[cfg(feature = "zenoh")]
+static HOOK_QUEUE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(64);
+#[cfg(feature = "zenoh")]
 static HOOK_SEMAPHORE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 #[cfg(feature = "zenoh")]
-pub(crate) fn spawn_incoming_hook(
+pub(crate) async fn spawn_incoming_hook(
     dir: &Path,
     node: &str,
     event: &str,
@@ -95,10 +97,15 @@ pub(crate) fn spawn_incoming_hook(
         let f = from.to_owned();
         let t = to.to_owned();
         let n = node.to_owned();
+        // Backpressure outside the storage lock. Never drop a fifth arrival.
+        let Ok(permit) = HOOK_QUEUE.acquire().await else {
+            return;
+        };
         tokio::spawn(async move {
-            let Ok(_permit) = HOOK_SEMAPHORE.try_acquire() else {
+            let Ok(_running) = HOOK_SEMAPHORE.acquire().await else {
                 return;
             };
+            drop(permit);
             let mut cmd = tokio::process::Command::new(prog);
             cmd.args(args).env_clear();
             for key in [
@@ -197,26 +204,35 @@ async fn handle(
                         } => store.has_retry_key(&who, key),
                         _ => false,
                     };
+                    let change = match &call {
+                        crate::Call::Announce { banner, .. }
+                        | crate::Call::Participants {
+                            role: Some(banner), ..
+                        } => Some((banner, store.checkpoint_session(&who))),
+                        _ => None,
+                    };
                     let res = match start {
                         Ok(s) => call
                             .poll(&mut store, &who, s)
                             .map_err(|e| message(e).to_string()),
                         Err(e) => Err(e),
                     };
+                    if let Some((banner, undo)) = change {
+                        if res.is_err() {
+                            undo(&mut store);
+                        } else if let Err(e) =
+                            registry.record_announce(&who, banner, store.local_target(&who))
+                        {
+                            undo(&mut store);
+                            return (Err(e), None);
+                        }
+                    }
                     let hook = if let Ok((ref val, _)) = res {
                         match &call {
-                            crate::Call::Announce { banner, .. } => {
-                                registry.record_announce(&who, banner, store.local_target(&who));
-                                None
-                            }
-                            crate::Call::Participants {
-                                role: Some(banner), ..
-                            } => {
-                                registry.record_announce(&who, banner, store.local_target(&who));
-                                None
-                            }
                             crate::Call::Ask { to, .. }
-                                if !prior_retry && store.local_sessions().contains(to) =>
+                                if !store.uses_v2()
+                                    && !prior_retry
+                                    && store.local_sessions().contains(to) =>
                             {
                                 val["id"].as_str().map(|id| HookEvent {
                                     node: store.node_name().to_owned(),
@@ -226,7 +242,7 @@ async fn handle(
                                     to: to.clone(),
                                 })
                             }
-                            crate::Call::Reply { request_id, .. } => store
+                            crate::Call::Reply { request_id, .. } if !store.uses_v2() => store
                                 .recent_activity()
                                 .into_iter()
                                 .rev()
@@ -260,7 +276,7 @@ async fn handle(
         .unwrap_or_else(|_| (Err("worker failed".to_owned()), None));
     #[cfg(feature = "zenoh")]
     if let (Some(dir), Some(ev)) = (profile_dir.as_deref(), hook_event) {
-        spawn_incoming_hook(dir, &ev.node, &ev.event, &ev.id, &ev.from, &ev.to);
+        spawn_incoming_hook(dir, &ev.node, &ev.event, &ev.id, &ev.from, &ev.to).await;
     }
     #[cfg(not(feature = "zenoh"))]
     let _ = (profile_dir, hook_event);
@@ -332,29 +348,28 @@ pub async fn serve(
     #[cfg(not(feature = "zenoh"))]
     let profile: Option<PathBuf> = None;
     let ipc_path = profile.as_ref().map(|d| d.join("ipc.pem"));
-    let db = Arc::new(Mutex::new(database(
-        ipc_path.as_deref().unwrap_or(path),
-        &config,
-    )?));
+    let db = Arc::new(Mutex::new(if let Some(ipc) = ipc_path {
+        un_agent_link::sqlite::Store::open_journal(
+            &crate::db_path(&ipc, &config),
+            config.sessions.iter().map(String::as_str),
+            crate::now as fn() -> i64,
+        )
+        .map_err(message)?
+    } else {
+        database(path, &config)?
+    }));
     #[cfg(feature = "zenoh")]
-    let v2 = if let Some(dir) = profile.as_deref() {
+    if profile.is_some() {
         let Some(network::Endpoint::Cluster(c)) = &config.zenoh else {
             return Err("v2 requires cluster IPC".into());
         };
-        let handle = un_agent_link::v2::start_v2_daemon(dir, Default::default())
-            .await
-            .map_err(|e| e.to_string())?;
-        let mut store = db.lock().unwrap();
-        store
+        db.lock()
+            .unwrap()
             .bind_profile(&c.node, &c.owners, &Default::default())
             .map_err(message)?;
-        store.attach_v2(handle.runtime()).map_err(message)?;
-        Some(handle)
-    } else {
-        None
-    };
+    }
     #[cfg(feature = "zenoh")]
-    let pair = if v2.is_some() {
+    let pair = if profile.is_some() {
         None
     } else {
         network::prepare(path, &config, &mut db.lock().unwrap())?
@@ -394,7 +409,7 @@ pub async fn serve(
         if crate::mcp_register::read_channel_enabled(dir) {
             registry.enable_cluster_claude_channel(&node);
         }
-        registry.enable_saved_sessions(dir, &mut store);
+        registry.enable_saved_sessions(dir, &mut store)?;
     }
     let has_saved = cluster_dir.is_some();
     let dynamic_adapters = match cluster_dir {
@@ -404,6 +419,25 @@ pub async fn serve(
             &mut db.lock().unwrap(),
         ),
         None => Vec::new(),
+    };
+    // Finish local validation before opening v2 network workers.
+    #[cfg(feature = "zenoh")]
+    let v2 = if let Some(dir) = profile.as_deref() {
+        let handle = un_agent_link::v2::daemon::start_v2_with_ipc(
+            dir,
+            Default::default(),
+            registry.saved_reservations(),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let attached = db.lock().unwrap().attach_v2(handle.runtime());
+        if let Err(error) = attached {
+            handle.shutdown().await;
+            return Err(message(error).into());
+        }
+        Some(handle)
+    } else {
+        None
     };
     #[cfg(windows)]
     let (_tray, tray_shutdown_rx) = {
@@ -441,16 +475,34 @@ pub async fn serve(
             if !using_v2 {
                 return network::run(path, config, open, shared).await;
             }
+            let mut next_purge = std::time::Instant::now();
             loop {
                 let db = shared.clone();
-                tokio::task::spawn_blocking(move || {
-                    db.lock()
-                        .map_err(|_| "IPC storage unavailable")?
-                        .refresh_ipc()
-                        .map_err(message)
+                let prefs_dir = (std::time::Instant::now() >= next_purge).then(|| {
+                    next_purge = std::time::Instant::now() + Duration::from_secs(6 * 3600);
+                    path.parent().unwrap_or(Path::new(".")).to_owned()
+                });
+                let (node,hooks)=tokio::task::spawn_blocking(move || {
+                    let mut store = db.lock().map_err(|_| "IPC storage unavailable")?;
+                    if let Some(dir) = prefs_dir {
+                        match crate::cluster::try_read_storage_prefs(&dir) {
+                            Ok(prefs) if prefs.retention_days > 0 => {
+                                let cutoff = crate::now().saturating_sub(prefs.retention_days.saturating_mul(86400) as i64);
+                                store.purge_older_than(cutoff).map_err(message)?;
+                            }
+                            Err(_) => eprintln!("un-agent-link: skipping IPC purge due to invalid retention settings"),
+                            _ => {}
+                        }
+                    }
+                    store.refresh_ipc().map_err(message)?; Ok::<_, &'static str>((store.node_name().to_owned(),store.take_projected_hooks(HOOK_QUEUE.available_permits())))
                 })
                 .await
                 .map_err(|_| "IPC refresh failed")??;
+                if let Some(dir) = cluster_dir {
+                    for (event, id, from, to) in hooks {
+                        spawn_incoming_hook(dir, &node, event, &id, &from, &to).await;
+                    }
+                }
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
         }

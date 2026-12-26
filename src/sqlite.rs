@@ -16,6 +16,7 @@ pub enum StoreError {
     Rule(Error),
     Conflict,
     IntakePaused,
+    FreezeUnsupported,
     Incompatible,
     Corrupt,
     Database(rusqlite::Error),
@@ -65,6 +66,7 @@ pub struct Notice {
 }
 
 pub struct Store<F> {
+    projected_hooks: std::collections::VecDeque<v2_ipc::ProjectedHook>,
     bridge: Option<std::sync::Arc<crate::v2::runtime::V2DaemonRuntime>>,
     db: Connection,
     sessions: BTreeSet<String>,
@@ -89,14 +91,37 @@ impl<F: Fn() -> i64> Store<F> {
         sessions: impl IntoIterator<Item = &'a str>,
         clock: F,
     ) -> Result<Self> {
-        let mut db = Connection::open(path)?;
+        Self::from_database(Connection::open(path)?, sessions, clock, false)
+    }
+
+    /// Never create or initialize an active notification journal on restart.
+    pub fn open_journal<'a>(
+        path: &Path,
+        sessions: impl IntoIterator<Item = &'a str>,
+        clock: F,
+    ) -> Result<Self> {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        Self::from_database(db, sessions, clock, true)
+    }
+
+    fn from_database<'a>(
+        mut db: Connection,
+        sessions: impl IntoIterator<Item = &'a str>,
+        clock: F,
+        existing: bool,
+    ) -> Result<Self> {
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "foreign_keys", true)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        schema::initialize(&tx)?;
+        if existing {
+            schema::check_journal(&tx)?;
+        } else {
+            schema::initialize(&tx)?;
+        }
         tx.commit()?;
         let sessions: BTreeSet<_> = sessions.into_iter().map(String::from).collect();
         Ok(Self {
+            projected_hooks: Default::default(),
             bridge: None,
             db,
             local: sessions.clone(),
@@ -292,6 +317,7 @@ impl<F: Fn() -> i64> Store<F> {
     pub fn result(&mut self, actor: &str, id: &str) -> Result<Record> {
         self.participants(actor)?;
         let progress = self.progress_of(id);
+        let projected = self.bridge.is_some();
         self.write(|db, now| {
             let mut record = db
                 .query_row(
@@ -312,11 +338,12 @@ impl<F: Fn() -> i64> Store<F> {
                 .optional()?
                 .ok_or(Error::Unavailable)?;
             if record.answer.is_some() {
-                db.execute(
-                    "UPDATE outbox SET state='fetched'
-                    WHERE request_id=? AND kind='reply' AND state!='fetched'",
-                    [id],
-                )?;
+                if projected {
+                    db.execute("INSERT INTO outbox(request_id,kind,state) VALUES(?,'reply','fetched')
+                         ON CONFLICT(request_id,kind) DO UPDATE SET state='fetched'",[id])?;
+                }else{
+                    db.execute("UPDATE outbox SET state='fetched' WHERE request_id=? AND kind='reply' AND state!='fetched'",[id])?;
+                }
             }
             record.notifications = db
                 .prepare("SELECT kind,state FROM outbox WHERE request_id=?")?

@@ -191,10 +191,10 @@ certAuto	Automatic renewal	自動更新
 certChange	1 Edit · 2 Default · 3 Unlimited · 0 Back	1 変更　2 標準に戻す　3 無期限　0 戻る
 clusterTitle	UN-AgentLink	UN-AgentLink
 clusterSub	Connect AI agents across your LAN with Zenoh	LAN 内の AI エージェントを Zenoh で自動接続
-clusterCreate	Create new network	新しいネットワークを作成
+clusterCreate	[v1] Create new network	[v1] 新しいネットワークを作成
 clusterJoinCode	6-digit invite code (e.g. 482-917)	6桁の招待コード（例: 482-917）
-clusterJoin	Join with invite code	招待コードで参加
-clusterWait	Wait for one-click approval	コードなしで参加待ち
+clusterJoin	[v1] Join with invite code	[v1] 招待コードで参加
+clusterWait	[v1] Wait for one-click approval	[v1] コードなしで参加待ち
 clusterInvite	Invite devices (6-digit code)	端末を招待（6桁コード発行）
 clusterScan	Find waiting devices on LAN	近くの参加待ち端末を探す
 clusterApprove	Approve	承認

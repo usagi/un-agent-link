@@ -77,6 +77,46 @@ pub struct SavedSessionsStore {
     file: SavedSessionsFile,
 }
 
+fn validate_entries(entries: &[SavedSessionEntry]) -> Result<(), SavedSessionsError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for e in entries {
+        validate_fields(&e.banner, e.thread_id.as_deref(), e.slot_hint.as_deref())?;
+        let hint = if e.thread_id.is_some() {
+            None
+        } else {
+            e.slot_hint.as_ref()
+        };
+        if e.profile.trim().is_empty()
+            || !super::tokens::valid_agent_name(&e.agent)
+            || !seen.insert((&e.profile, &e.agent, &e.thread_id, hint))
+        {
+            return Err(SavedSessionsError::Invalid(
+                "invalid or duplicate saved identity",
+            ));
+        }
+    }
+    Ok(())
+}
+fn validate_fields(
+    banner: &str,
+    thread_id: Option<&str>,
+    slot_hint: Option<&str>,
+) -> Result<(), SavedSessionsError> {
+    if banner.len() > 128 {
+        return Err(SavedSessionsError::Invalid("banner exceeds 128 bytes"));
+    }
+    if let Some(tid) = thread_id
+        && tid.len() > MAX_THREAD_ID_LEN
+    {
+        return Err(SavedSessionsError::Invalid("thread_id exceeds 128 bytes"));
+    }
+    if let Some(hint) = slot_hint
+        && hint.len() > MAX_SLOT_HINT_LEN
+    {
+        return Err(SavedSessionsError::Invalid("slot_hint exceeds 128 bytes"));
+    }
+    Ok(())
+}
 impl SavedSessionsStore {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, SavedSessionsError> {
         let path = path.into();
@@ -99,6 +139,7 @@ impl SavedSessionsStore {
                 if parsed.entries.len() > MAX_SAVED_SESSIONS {
                     return Err(SavedSessionsError::Invalid("too many entries"));
                 }
+                validate_entries(&parsed.entries)?;
                 parsed
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => SavedSessionsFile::default(),
@@ -131,14 +172,11 @@ impl SavedSessionsStore {
         slot_hint: Option<&str>,
         now_unix: u64,
     ) -> Option<String> {
-        self.file
-            .entries
-            .iter()
-            .find(|e| {
-                e.expires_at > now_unix
-                    && entry_matches_lookup(e, profile, agent, thread_id, slot_hint)
-            })
-            .map(|e| e.banner.clone())
+        let mut found = self.file.entries.iter().filter(|e| {
+            e.expires_at > now_unix && entry_matches_lookup(e, profile, agent, thread_id, slot_hint)
+        });
+        let first = found.next()?;
+        found.next().is_none().then(|| first.banner.clone())
     }
 
     /// Remove saved banner entries matching the same lookup precedence as `restore_banner`.
@@ -164,6 +202,9 @@ impl SavedSessionsStore {
         candidate
             .entries
             .retain(|e| !entry_matches_lookup(e, profile, agent, thread_id, slot_hint));
+        if before - candidate.entries.len() > 1 {
+            return Err(SavedSessionsError::Invalid("ambiguous identity"));
+        }
         let removed = candidate.entries.len() < before;
         if removed {
             Self::persist_file(&self.path, &candidate)?;
@@ -197,6 +238,9 @@ impl SavedSessionsStore {
                 && e.slot_hint.as_deref() == slot_hint
                 && e.thread_id.as_deref() == thread_id)
         });
+        if before - candidate.entries.len() > 1 {
+            return Err(SavedSessionsError::Invalid("ambiguous identity"));
+        }
         let removed = candidate.entries.len() < before;
         if removed {
             Self::persist_file(&self.path, &candidate)?;
@@ -214,21 +258,18 @@ impl SavedSessionsStore {
         banner: &str,
         now_unix: u64,
     ) -> Result<(), SavedSessionsError> {
-        if banner.len() > 128 {
-            return Err(SavedSessionsError::Invalid("banner exceeds 128 bytes"));
-        }
-        if let Some(tid) = thread_id
-            && tid.len() > MAX_THREAD_ID_LEN
-        {
-            return Err(SavedSessionsError::Invalid("thread_id exceeds 128 bytes"));
-        }
-        if let Some(hint) = slot_hint
-            && hint.len() > MAX_SLOT_HINT_LEN
-        {
-            return Err(SavedSessionsError::Invalid("slot_hint exceeds 128 bytes"));
-        }
+        validate_fields(banner, thread_id, slot_hint)?;
         let mut candidate = self.file.clone();
         candidate.entries.retain(|e| e.expires_at > now_unix);
+        if candidate
+            .entries
+            .iter()
+            .filter(|e| entry_matches_lookup(e, profile, agent, thread_id, slot_hint))
+            .nth(1)
+            .is_some()
+        {
+            return Err(SavedSessionsError::Invalid("ambiguous identity"));
+        }
         if let Some(existing) = candidate
             .entries
             .iter_mut()
@@ -267,6 +308,7 @@ impl SavedSessionsStore {
     }
 
     fn persist_file(path: &Path, file: &SavedSessionsFile) -> Result<(), SavedSessionsError> {
+        validate_entries(&file.entries)?;
         match fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
                 return Err(SavedSessionsError::SymlinkRejected);

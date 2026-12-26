@@ -240,9 +240,11 @@ pub fn run(
         Ed25519KeyPair::from_pkcs8(private.as_ref()).map_err(|_| "invalid session key")?;
     let socket = socket(path);
     let registration = Control::Register {
+        initial_banner: None,
         public: session.public_key().as_ref().try_into().unwrap(),
         scope_key: None,
         preferred_id: None,
+        resume_scope: None,
         thread_id: None,
     };
     let (data, _) = request(

@@ -260,6 +260,9 @@ fn message(error: StoreError) -> &'static str {
         StoreError::IntakePaused => {
             "INTAKE_PAUSED: new questions are paused; existing requests remain available"
         }
+        StoreError::FreezeUnsupported => {
+            "v2 IPC cannot freeze network traffic; stop the daemon before offline reconciliation"
+        }
         StoreError::Conflict => "conflicting request",
         _ => "storage error",
     }

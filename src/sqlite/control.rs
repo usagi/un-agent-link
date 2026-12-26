@@ -125,6 +125,9 @@ impl<F: Fn() -> i64> Store<F> {
     }
 
     pub fn operate(&mut self, op: Operator) -> Result<Value> {
+        if self.bridge.is_some() && matches!(op, Operator::Freeze {}) {
+            return Err(StoreError::FreezeUnsupported);
+        }
         if let Operator::Activity {} = op {
             self.expire();
             let self_node = self.node_name().to_owned();
@@ -144,18 +147,19 @@ impl<F: Fn() -> i64> Store<F> {
             let m = status["mode"].as_str().unwrap_or("open");
             let health = compute_health(m, uncertain, expired, stalled, &adapter_issues);
             return Ok(json!({
-                "self_node": self_node,
-                "mode": status["mode"],
-                "as_of": status["as_of"],
-                "health": health.as_str(),
-                "nodes": nodes,
-                "sessions": sessions,
-                "events": events,
-                "notification_adapters": notification_adapters,
-                "adapter_issues": adapter_issues,
-                "recent_log": recent_log,
-                "status": status,
-            }));
+                           "self_node": self_node,
+                           "mode": status["mode"],
+            "mode_scope": if self.bridge.is_some() {"local_ipc"} else {"node"},
+                           "as_of": status["as_of"],
+                           "health": health.as_str(),
+                           "nodes": nodes,
+                           "sessions": sessions,
+                           "events": events,
+                           "notification_adapters": notification_adapters,
+                           "adapter_issues": adapter_issues,
+                           "recent_log": recent_log,
+                           "status": status,
+                       }));
         }
         if let Operator::Unresolved { after } = op {
             self.expire();
@@ -190,6 +194,7 @@ impl<F: Fn() -> i64> Store<F> {
         let mut value = value;
         if self.bridge.is_some() {
             value["protocol"] = json!(2);
+            value["mode_scope"] = json!("local_ipc");
         }
         Ok(value)
     }

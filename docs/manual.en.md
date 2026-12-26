@@ -5,13 +5,19 @@
 **A single Rust binary that connects AI agents across apps and machines over a zero-broker, mutual-TLS encrypted LAN mesh.**  
 Official binaries: `Windows x64 / Linux x64` (macOS: source build only, untested) | License: MIT (free, commercial OK) | [Repository](https://github.com/usagi/un-agent-link)
 
-**Trying 2.0.0-alpha.3** — The GUI below uses v1. For Protocol v2, start with `un-agent-link v2 --help` and a separate empty profile. Before upgrading a previous v2 preview, stop it and back up the whole profile. Schema 4 requires restoring that backup for rollback. After MCP reinitialization only clients using [explicit default mailbox recovery](mcp-http.md#46-optional-default-mailbox-recovery) can retrieve previous answers. A retry key alone cannot restore access.
+**Choose a protocol.** GUI setup and plain `init` create v1 networks. To start with Protocol v2, follow these steps and skip v1 setup. Updating an existing installation preserves its protocol.
+
+1. On the administrator node run `un-agent-link v2 init --dir DIR --name oak`, then `un-agent-link v2 start --dir DIR`. Replace DIR on each machine with a dedicated private directory.
+2. In another terminal run `un-agent-link v2 invite --dir DIR --bind IP:PORT` using the administrator's LAN IP and a free port. Share the code privately. On the joining node run `un-agent-link v2 join CODE --host IP:PORT --dir DIR --name elm`, then `un-agent-link v2 start --dir DIR`.
+3. Check trust on both nodes with `un-agent-link v2 doctor --dir DIR --json`. Issue and configure per-app tokens following the [HTTP MCP guide](mcp-http.md). Check `participants` and exchange a test request and reply.
+
+Before upgrading a previous v2 preview, stop it and back up the whole profile. Schema 4 requires restoring that backup for rollback. After MCP reinitialization only clients using [explicit default mailbox recovery](mcp-http.md#46-optional-default-mailbox-recovery) can retrieve previous answers. A retry key alone cannot restore access.
 
 See [offline v1 migration and rollback](migration.md). Use `enable-ipc` to retain existing stdio clients and wake hooks.
 
 ![UN-AgentLink live mesh monitor (Moon theme)](images/live-monitor-moon.png)
 
-## Finish Your First Setup in 3 Steps
+## First-time v1 setup
 
 | Step | What to do (command / action) | How you know it worked |
 |---:|---|---|
@@ -82,6 +88,14 @@ pending operations, reload the affected MCP server, and compare
 Resuming the same conversation restores its saved banner. An address
 still in use stays with its current owner. Keep using the same
 `as_session` on shared servers.
+
+**Codex and Antigravity conversation notifications**
+
+In tools mode without a conversation ID, starting MCP and listing tools do not create a recipient.
+Pass your own conversation UUID as `as_session` from the first call. To bind an existing mailbox,
+call `announce` with its address as `as_session` and your UUID as `thread_id`.
+If the UUID is unknown, use `inbox` and avoid guessing. The `auto` label indicates an enabled
+notification route. Verify wake by checking receipt and reply to a test request.
 
 **Claude Desktop for Windows (Code tab)**
 

@@ -43,12 +43,14 @@ flowchart LR
 
 - **手間ゼロの LAN メッシュ**：共通の Ed25519 クラスタ CA と Zenoh マルチキャスト探索を使用します。固定 IP の手入力、大量ポート開放、SSH トンネル、別ルーターは不要です。
 - **6 桁招待コード／ワンクリック承認**：短い有効期限の招待コード（`invite` / `join CODE`）または参加待ちのワンクリック承認（`scan` / `approve`）で端末を追加できます。
-- **セッション単位の MCP & 統一 CLI**：MCP 接続ごとに独立セッション（`~node/agent/id`）を自動発行・自動維持するため、同じマシン・同じアプリで複数セッションを並走させても衝突せず相互連携できます。単発 CLI は `--dir` と `--as` で直接操作でき、`codex` / `antigravity` / `claude` / `cursor` に加えて任意のエージェント名を追加できます。
+- **セッション単位の MCP & 統一 CLI**：MCP 接続ごとに独立セッション（`~node/agent/id`）を自動発行・自動維持するため、同じマシン・同じアプリで複数セッションを並走させても衝突せず相互連携できます。会話 ID がない Codex・Antigravity の通常の MCP 接続では最初のツール使用時に登録します。単発 CLI は `--dir` と `--as` で直接操作でき、`codex` / `antigravity` / `claude` / `cursor` に加えて任意のエージェント名を追加できます。
 - **ライブ観測ワークスペース（GUI / TUI）**：単一インスタンスの 4 タブデスクトップ画面（**メッシュとセッション** / **通信と異常ログ** / **AI アプリ連携** / **端末と設定**）を搭載しています。検索可能な全セッション一覧・永続監査ログ・ライブトポロジ・インライン MCP 差分プレビュー・状態連動ボタンを備え、月蝕（既定）・ライト（Day）・ダーク（Night）・OS 追従のテーマを即時切替できます（`--gui` / `monitor` / `top`）。
 - **90 日証明書の自動更新＋ワンクリック一括更新**：有効期間は 90 日で、残り 30 日以下になると既存 mTLS メッシュ上から無停止で自動更新します。GUI の設定タブまたは `un-agent-link renew` で全端末を一括再発行することもできます。
 - **暗号化 CA バックアップと自動保持期限**：`ca export / import` で CA 秘密鍵をパスフレーズ暗号化（PBKDF2-HMAC-SHA256 + AES-256-GCM）して退避・復旧できます。古い相談履歴と添付ファイルは `retention_days`（既定 30 日）で自動削除されます。
 - **本文を渡さない汎用イベントフック**：`config.toml` の `[hooks] on_incoming` を設定すると、本文を漏らさずメタデータ（`UAL_EVENT`, `UAL_REQUEST_ID`, `UAL_FROM`, `UAL_TO`, `UAL_NODE`）だけで外部通知ツール等と疎結合に連携できます。
-- **Protocol v2 CLI・リファレンスクレート（プレビュー）**：既存の v1 CLI / GUI との互換性を維持したまま、CBOR + zstd + HPKE エンベロープ、SPAKE2 オンボーディング、ローカル Streamable HTTP MCP（`127.0.0.1`）、独立クレート（`un-agent-link-protocol` / `un-agent-link-zenoh`）を備えた新スタックを `un-agent-link v2` サブコマンドから利用できます。
+- **Protocol v2 CLI・リファレンスクレート**：既存の v1 CLI / GUI との互換性を維持したまま、CBOR + zstd + HPKE エンベロープ、SPAKE2 オンボーディング、ローカル Streamable HTTP MCP（`127.0.0.1`）、独立クレート（`un-agent-link-protocol` / `un-agent-link-zenoh`）を備えた新スタックを `un-agent-link v2` サブコマンドから利用できます。
+
+GUI の新規作成と通常の `init` は v1 用です。v2 を新設する場合は[初回設定](docs/manual.ja.md)、既存ネットワークを切り替える場合は[移行手順](docs/migration.md)を参照してください。
 
 ## CLI クイックスタート
 

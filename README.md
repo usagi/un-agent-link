@@ -43,12 +43,14 @@ flowchart LR
 
 - **Zero-ceremony LAN mesh**: Shared Ed25519 cluster CA + Zenoh multicast scouting. No static IPs, port-forwarding matrices, SSH tunnels, or external routers required.
 - **6-digit invite or one-click approval**: Add a second or tenth device with a short-lived invite code (`invite` / `join CODE`), or let devices wait and approve them with one click (`scan` / `approve`).
-- **Session-level CLI & MCP**: Each MCP connection automatically registers an isolated session (`~node/agent/id`) with an auto-maintained banner, so multiple concurrent sessions on the same app and machine can collaborate without colliding. Single-shot CLI calls work with `--dir` + `--as` (`codex`, `antigravity`, `claude`, `cursor`, or any custom agent).
+- **Session-level CLI & MCP**: Each conversation can register an isolated MCP session (`~node/agent/id`) with an auto-maintained banner, so multiple concurrent sessions on the same app and machine can collaborate without colliding. Codex and Antigravity tools connections without a conversation ID register on first use. Single-shot CLI calls work with `--dir` + `--as` (`codex`, `antigravity`, `claude`, `cursor`, or any custom agent).
 - **Live Monitor & Workspace (GUI / TUI)**: Single-instance four-tab desktop workspace (**Mesh & Sessions**, **Traffic & Log**, **AI Apps**, **Devices & Settings**) with searchable session and audit tables, live animated topology, inline MCP JSON/TOML diff preview, state-gated controls, and instant theme switching (`--gui` / `monitor` / `top`).
 - **Automatic 90-day certificate renewal**: Leaf certificates renew automatically within 30 days of expiry over the existing mTLS mesh without dropping local IPC or SQLite. One-click cluster-wide reissue is available via GUI and `un-agent-link renew`.
 - **Encrypted CA backup & retention**: Export/import the cluster CA key with passphrase encryption (PBKDF2-HMAC-SHA256 + AES-256-GCM). Old consultations and artifacts expire cleanly via `retention_days`.
 - **Event hooks without leaking payloads**: Configure `[hooks] on_incoming` in `config.toml` to notify external tools using only metadata (`UAL_EVENT`, `UAL_REQUEST_ID`, `UAL_FROM`, `UAL_TO`, `UAL_NODE`).
-- **Protocol v2 CLI & reference crates (preview)**: Run `un-agent-link v2 --help` for the new Protocol v2 stack featuring CBOR + zstd + HPKE envelopes, SPAKE2 onboarding, local Streamable HTTP MCP (`127.0.0.1`), and independent `un-agent-link-protocol` / `un-agent-link-zenoh` crates alongside the existing v1 CLI and GUI.
+- **Protocol v2 CLI & reference crates**: Run `un-agent-link v2 --help` for the new Protocol v2 stack featuring CBOR + zstd + HPKE envelopes, SPAKE2 onboarding, local Streamable HTTP MCP (`127.0.0.1`), and independent `un-agent-link-protocol` / `un-agent-link-zenoh` crates alongside the existing v1 CLI and GUI.
+
+GUI setup and plain `init` create v1 networks. Use the [v2 quick start](docs/manual.en.md) for a new network or [migrate an existing network](docs/migration.md).
 
 ## CLI Quick Start
 

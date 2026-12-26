@@ -13,6 +13,53 @@ use un_agent_link_protocol::{
     payloads::SessionClaimV2,
 };
 
+pub type ProjectedHook = (&'static str, String, String, String);
+
+// Only the dedicated projection DB uses this column as a source-scoped
+// identity. Real retry keys are stored exclusively in the v2 engine.
+fn projection_id(
+    db: &Connection,
+    asker: &str,
+    wire: &str,
+    sender: &str,
+    transfer: &[u8],
+    expires: i64,
+) -> Result<(String, String)> {
+    let key = format!("v2:{asker}:{wire}:{}:{expires}", to_lower_hex(transfer));
+    if let Some(id) = db
+        .query_row(
+            "SELECT id FROM consultations WHERE sender=? AND retry_key=?",
+            params![sender, key],
+            |r| r.get(0),
+        )
+        .optional()?
+    {
+        return Ok((id, key));
+    }
+    let occupied = db
+        .query_row(
+            "SELECT sender,retry_key,expires FROM consultations WHERE id=?",
+            [wire],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    if let Some((old, k, prior_expiry)) = occupied
+        && (old != sender || k.is_some() || expires != prior_expiry)
+    {
+        return Ok((
+            to_lower_hex(&random_bytes::<16>().map_err(|_| StoreError::Corrupt)?),
+            key,
+        ));
+    }
+    Ok((wire.to_owned(), key))
+}
+
 fn address(node: &str, id: &str) -> String {
     match id.strip_prefix('~') {
         Some(s) => format!("~{node}/{s}"),
@@ -34,6 +81,14 @@ fn mailbox(node: &str, addr: &str) -> Result<MailboxId> {
 }
 
 impl<F: Fn() -> i64> Store<F> {
+    pub fn uses_v2(&self) -> bool {
+        self.bridge.is_some()
+    }
+    pub fn take_projected_hooks(&mut self, limit: usize) -> Vec<ProjectedHook> {
+        self.projected_hooks
+            .drain(..limit.min(self.projected_hooks.len()))
+            .collect()
+    }
     pub fn attach_v2(&mut self, rt: Arc<V2DaemonRuntime>) -> Result<()> {
         let fixed = rt
             .local_mailboxes
@@ -95,13 +150,34 @@ impl<F: Fn() -> i64> Store<F> {
         Ok(())
     }
 
-    pub(super) fn reserve_ipc(&self, address: &str) -> Result<()> {
+    pub fn owns_ipc_reservation(&self, address: &str, scope: &str) -> Result<bool> {
+        let Some(rt) = self.bridge.as_ref() else {
+            return Ok(false);
+        };
+        let id = mailbox(self.node_name(), address)?;
+        let digest = sha256(format!("un-agent-link:ipc:v2:{address}:{scope}").as_bytes());
+        let s = rt.store.lock().map_err(|_| StoreError::Conflict)?;
+        Ok(s.resume_mailbox(&digest)
+            .map_err(|_| StoreError::Corrupt)?
+            .as_ref()
+            == Some(&id))
+    }
+
+    pub(super) fn reserve_ipc(&self, address: &str, scope: &str, saved: bool) -> Result<()> {
         let Some(rt) = &self.bridge else {
             return Ok(());
         };
         let id = mailbox(self.node_name(), address)?;
-        let digest = sha256(format!("un-agent-link:ipc:v1:{address}").as_bytes());
+        let digest = sha256(format!("un-agent-link:ipc:v2:{address}:{scope}").as_bytes());
         let s = rt.store.lock().map_err(|_| StoreError::Conflict)?;
+        if saved {
+            // Only a matching persisted registration may claim a legacy lease.
+            let old = sha256(format!("un-agent-link:ipc:v1:{address}").as_bytes());
+            s.db.execute(
+                "UPDATE mailbox_history SET resume_digest=? WHERE mailbox=? AND resume_digest=?",
+                params![digest, id.as_str(), old],
+            )?;
+        }
         if s.resume_mailbox(&digest)
             .map_err(|_| StoreError::Corrupt)?
             .as_ref()
@@ -136,7 +212,14 @@ impl<F: Fn() -> i64> Store<F> {
                 .map(|c| directory::Lease {
                     address: address(n, c.mailbox_id.as_str()),
                     expires: c.expires_at as i64,
-                    role: (!c.banner.is_empty()).then_some(c.banner),
+                    role: Some(
+                        c.banner
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(directory::MAX_ROLE_CHARS)
+                            .collect::<String>(),
+                    )
+                    .filter(|s| !s.trim().is_empty()),
                     delivery: Some(
                         if c.delivery_mode == DeliveryMode::Auto {
                             "auto"
@@ -172,9 +255,18 @@ impl<F: Fn() -> i64> Store<F> {
         let now = (self.clock)();
         let local = self.node_name().to_owned();
         let s = rt.store.lock().map_err(|_| StoreError::Conflict)?;
-        let mut query=s.db.prepare("SELECT asker_node,request_id,target_node,from_mailbox_id,to_mailbox_id,body_utf8,expires_at,answer_utf8 FROM consultations WHERE expires_at>? AND state IN ('open','answered') ORDER BY created_at,request_id")?;
+        let mut query=s.db.prepare("SELECT asker_node,request_id,target_node,from_mailbox_id,to_mailbox_id,body_utf8,expires_at,answer_utf8,ask_transfer_id FROM consultations WHERE expires_at>? AND state IN ('open','answered') ORDER BY created_at,request_id")?;
         let mut rows = query.query([now])?;
         let tx = self.db.transaction()?;
+        let mut hooks = Vec::new();
+        let mut overflow = false;
+        let mut enqueue = |event| {
+            if self.projected_hooks.len() + hooks.len() < 1024 {
+                hooks.push(event);
+            } else {
+                overflow = true;
+            }
+        };
         while let Some(r) = rows.next()? {
             let asker: String = r.get(0)?;
             let id: String = r.get(1)?;
@@ -192,14 +284,22 @@ impl<F: Fn() -> i64> Store<F> {
             if sender == dest {
                 continue;
             }
-            tx.execute("INSERT INTO consultations(id,sender,dest,body,expires,answer) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",params![id,sender,dest,body,expires,answer])?;
+            let (id, key) =
+                projection_id(&tx, &asker, &id, &sender, &r.get::<_, Vec<u8>>(8)?, expires)?;
+            let inserted=tx.execute("INSERT INTO consultations(id,sender,dest,body,expires,answer,retry_key) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",params![id,sender,dest,body,expires,answer,key])?;
             let matches: bool = tx.query_row(
                 "SELECT sender=? AND dest=? AND body=? AND expires=? FROM consultations WHERE id=?",
                 params![sender, dest, body, expires, id],
                 |x| x.get(0),
             )?;
             if !matches {
-                continue;
+                return Err(StoreError::Conflict);
+            }
+            if inserted == 0 {
+                tx.execute(
+                    "UPDATE consultations SET retry_key=? WHERE id=? AND retry_key IS NULL",
+                    params![key, id],
+                )?;
             }
             if answer.is_some() {
                 tx.execute(
@@ -208,12 +308,18 @@ impl<F: Fn() -> i64> Store<F> {
                 )?;
                 tx.execute("UPDATE outbox SET state='fetched' WHERE request_id=? AND kind='ask' AND state!='fetched'",[&id])?;
                 if outbound {
-                    tx.execute(
+                    let first = tx.execute(
                         "INSERT OR IGNORE INTO outbox(request_id,kind) VALUES(?,'reply')",
                         [&id],
                     )?;
+                    if first == 1 {
+                        enqueue(("reply", id.clone(), dest, sender));
+                    }
                 }
             } else if inbound {
+                if inserted > 0 {
+                    enqueue(("ask", id.clone(), sender, dest));
+                }
                 tx.execute(
                     "INSERT OR IGNORE INTO outbox(request_id,kind) VALUES(?,'ask')",
                     [&id],
@@ -221,6 +327,10 @@ impl<F: Fn() -> i64> Store<F> {
             }
         }
         tx.commit()?;
+        self.projected_hooks.extend(hooks);
+        if overflow {
+            self.record_adapter_issue("ipc", "hook", "optional hook queue full; check inbox");
+        }
         Ok(())
     }
 
@@ -243,6 +353,13 @@ impl<F: Fn() -> i64> Store<F> {
             &random_bytes::<16>().map_err(|_| StoreError::Corrupt)?,
         ))
         .map_err(|_| StoreError::Conflict)?;
+        if self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM consultations WHERE id=?)",
+            [rid.as_str()],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(StoreError::Conflict);
+        }
         let tid = random_bytes().map_err(|_| StoreError::Corrupt)?;
         let now = (self.clock)() as u64;
         let req = AskRetryRequest {
@@ -297,14 +414,22 @@ impl<F: Fn() -> i64> Store<F> {
         id: &str,
         text: &str,
     ) -> Result<()> {
-        let sender:String=self.db.query_row("SELECT sender FROM consultations WHERE id=? AND dest=? AND answer IS NULL AND expires>?",params![id,actor,(self.clock)()],|r|r.get(0)).optional()?.ok_or(Error::Unavailable)?;
+        let (sender,key):(String,String)=self.db.query_row("SELECT sender,retry_key FROM consultations WHERE id=? AND dest=? AND answer IS NULL AND expires>?",params![id,actor,(self.clock)()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.ok_or(Error::Unavailable)?;
+        let (node, wire) = key
+            .strip_prefix("v2:")
+            .and_then(|s| s.split_once(':'))
+            .ok_or(StoreError::Conflict)?;
+        let asker = NodeName::parse(node).map_err(|_| StoreError::Conflict)?;
+        let (wire, generation) = wire.split_once(':').ok_or(StoreError::Conflict)?;
+        let rid = RequestId::parse(wire).map_err(|_| StoreError::Conflict)?;
         let mut s = rt.store.lock().map_err(|_| StoreError::Conflict)?;
-        let rid = RequestId::parse(id).map_err(|_| StoreError::Conflict)?;
         let rec = s
-            .get_consultation_by_request_id(&rid)
+            .get_consultation(&asker, &rid)
             .map_err(|_| StoreError::Conflict)?
             .ok_or(Error::Unavailable)?;
-        if address(rec.asker_node.as_str(), rec.from_mailbox_id.as_str()) != sender {
+        if format!("{}:{}", to_lower_hex(&rec.ask_transfer_id), rec.expires_at) != generation
+            || address(rec.asker_node.as_str(), rec.from_mailbox_id.as_str()) != sender
+        {
             return Err(StoreError::Conflict);
         }
         s.reply_local_consultation(
@@ -318,5 +443,33 @@ impl<F: Fn() -> i64> Store<F> {
         .map_err(|_| Error::Unavailable)?;
         drop(s);
         self.project(rt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn same_wire_id_has_stable_distinct_local_routes() {
+        let store = Store::open(":memory:", ["here"], || 0).unwrap();
+        let db = &store.db;
+        let wire = "0123456789abcdef0123456789abcdef";
+        let mut ids = Vec::new();
+        for node in ["alpha", "beta"] {
+            let sender = format!("{node}-agent");
+            let (id, key) = projection_id(db, node, wire, &sender, &[1; 16], 100).unwrap();
+            db.execute("INSERT INTO consultations(id,sender,dest,body,expires,retry_key) VALUES(?,?,'here','x',100,?)",params![id,sender,key]).unwrap();
+            assert_eq!(
+                projection_id(db, node, wire, &sender, &[1; 16], 100).unwrap(),
+                (
+                    id.clone(),
+                    format!("v2:{node}:{wire}:{}:100", "01".repeat(16))
+                )
+            );
+            let (next, _) = projection_id(db, node, wire, &sender, &[2; 16], 200).unwrap();
+            assert_ne!(next, id);
+            ids.push(id);
+        }
+        assert_ne!(ids[0], ids[1]);
     }
 }

@@ -6,7 +6,7 @@ A single `un-agent-link` binary serves as:
 
 - **Daemon (`start`)**: Hosts the SQLite database, local signed IPC server, Zenoh mTLS mesh node, certificate renewal loop, retention cleanup, and optional event hooks.
 - **CLI Client (`list`, `ask`, `inbox`, `ack`, `reply`, `get`, `progress`, `diagnose`, `recover`)**: Connects to the local daemon via signed IPC using `--dir` + `--as AGENT` (or `--config FILE`).
-- **MCP Server (`mcp`)**: Exposes mailbox operations over stdio to AI clients. In cluster mode, each MCP connection automatically registers an isolated session (`~<node>/<agent>/<8-hex>`), renews its lease automatically in the background, restores its saved banner and local `thread_id` across daemon updates and client restarts (until explicitly cleared), and leaves immediately on disconnect. Hosts that share a single MCP server process across multiple conversations (e.g., Antigravity, Claude Desktop, Cursor) can multiplex independent mailboxes over one connection via `as_session`, distinct `thread_id` on `announce`, or `announce(..., new_session=true)`.
+- **MCP Server (`mcp`)**: Exposes mailbox operations over stdio to AI clients. In cluster mode, the MCP server registers an isolated session (`~<node>/<agent>/<8-hex>`), renews its lease automatically in the background, restores its saved banner and local `thread_id` across daemon updates and client restarts (until explicitly cleared), and leaves immediately on disconnect. For Codex and Antigravity in tools mode without a conversation ID, initialization, tool listing and keepalives leave the connection unregistered until first use. Hosts that share a single MCP server process across multiple conversations (e.g., Antigravity, Claude Desktop, Cursor) can multiplex independent mailboxes over one connection via `as_session`, distinct `thread_id` on `announce`, or `announce(..., new_session=true)`.
 - **GUI / TUI (`--gui`, `monitor`, `top`)**: Four-tab single-instance desktop workspace (**Mesh & Sessions**, **Traffic & Log**, **AI Apps**, **Devices & Settings**) with searchable session and audit tables, live topology visualization, inline MCP diff preview, state-gated controls, device onboarding, theme switching, and certificate management.
 
 ## Profile Layout
@@ -120,3 +120,5 @@ Clients such as Codex spawn one MCP process per session, so each conversation au
 | `recover` | Reschedule an unconfirmed outgoing transfer by ID |
 
 Tool descriptions explicitly mark incoming message bodies as untrusted peer content that never grants permissions.
+
+Incoming command hooks are best effort. At most four commands run at once with 64 waiting slots. The IPC bridge stages up to 1,024 additional payload-free events. Overflow is recorded in adapter diagnostics. Shutdown can discard waiting hooks. These events are never replayed on startup. The inbox and reply records remain authoritative.

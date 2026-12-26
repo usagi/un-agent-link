@@ -82,11 +82,15 @@ pub fn signed(nonce: &Challenge, data: &[u8]) -> Vec<u8> {
 #[serde(deny_unknown_fields)]
 pub enum Control {
     Register {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_banner: Option<String>,
         public: Public,
         #[serde(default)]
         scope_key: Option<String>,
         #[serde(default)]
         preferred_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_scope: Option<String>,
         #[serde(default)]
         thread_id: Option<String>,
     },
@@ -126,13 +130,14 @@ pub enum Operation {
 const MAX_SAVED_DYNAMIC: usize = 64;
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct SavedSessionsFile {
     fixed: BTreeMap<String, SavedFixed>,
     dynamic: Vec<SavedDynamic>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SavedFixed {
     banner: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,7 +147,10 @@ struct SavedFixed {
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SavedDynamic {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reservation_scope: Option<String>,
     base_actor: String,
     session_id: String,
     banner: String,
@@ -154,8 +162,19 @@ struct SavedDynamic {
     updated_at: i64,
 }
 
+impl SavedDynamic {
+    fn stable_scope(&self) -> String {
+        self.reservation_scope
+            .clone()
+            .or_else(|| self.thread_id.as_ref().map(|t| format!("tid:{t}")))
+            .or_else(|| self.scope_key.clone())
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Clone)]
 struct LiveMeta {
+    reservation_scope: String,
     base_actor: String,
     scope_key: Option<String>,
     thread_id: Option<String>,
@@ -168,6 +187,36 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+fn saved_id(saved: Option<&SavedSessionsFile>, actor: &str, id: &str) -> bool {
+    saved.is_some_and(|data| {
+        data.dynamic
+            .iter()
+            .any(|entry| entry.base_actor == actor && entry.session_id == id)
+    })
+}
+
+fn fresh_id(saved: Option<&SavedSessionsFile>, actor: &str, random: Challenge) -> Option<String> {
+    let bits = u32::from_be_bytes(random[..4].try_into().unwrap());
+    let id = format!("{bits:08x}");
+    (!saved_id(saved, actor, &id)).then_some(id)
+}
+#[test]
+fn random_candidates_skip_unrestored_saved_addresses() {
+    let data: SavedSessionsFile = serde_json::from_str(
+        r#"{"dynamic":[{"base_actor":"oak-codex","session_id":"1234abcd","banner":"waiting"}]}"#,
+    )
+    .unwrap();
+    assert!(saved_id(Some(&data), "oak-codex", "1234abcd"));
+    assert!(!saved_id(Some(&data), "oak-claude", "1234abcd"));
+    let mut r = challenge().unwrap();
+    r[..4].copy_from_slice(&0x1234abcdu32.to_be_bytes());
+    assert!(fresh_id(Some(&data), "oak-codex", r).is_none());
+    assert_eq!(
+        fresh_id(Some(&data), "oak-claude", r).as_deref(),
+        Some("1234abcd")
+    );
+}
+
 fn valid_short_id(s: &str) -> bool {
     s.len() == 8 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -177,28 +226,80 @@ fn normalize_thread_id(raw: Option<&str>) -> Option<String> {
     (!parsed.is_nil()).then(|| parsed.to_string())
 }
 
-fn load_saved_sessions(path: &Path) -> SavedSessionsFile {
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+impl SavedSessionsFile {
+    fn valid(&self) -> bool {
+        use un_agent_link::sqlite::directory::valid_role;
+        let valid = |banner: &str, tid: Option<&str>| {
+            valid_role(banner) && normalize_thread_id(tid).as_deref() == tid
+        };
+        let mut seen = BTreeSet::new();
+        self.dynamic.len() <= MAX_SAVED_DYNAMIC
+            && self
+                .fixed
+                .iter()
+                .all(|(a, e)| !a.is_empty() && valid(&e.banner, e.thread_id.as_deref()))
+            && self.dynamic.iter().all(|e| {
+                !e.base_actor.is_empty()
+                    && valid_short_id(&e.session_id)
+                    && seen.insert((&e.base_actor, &e.session_id))
+                    && valid(&e.banner, e.thread_id.as_deref())
+            })
+    }
 }
 
-fn save_sessions_file(path: &Path, data: &SavedSessionsFile) {
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    let Ok(bytes) = serde_json::to_vec_pretty(data) else {
-        return;
-    };
-    let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent) else {
-        return;
-    };
-    #[cfg(unix)]
-    let _ = fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600));
-    if tmp.write_all(&bytes).is_ok() && tmp.as_file().sync_all().is_ok() {
-        let _ = tmp.persist(path);
+#[test]
+fn reject_corrupt_session_identity() {
+    let entry = serde_json::json!({"session_id":"aabbccdd","base_actor":"a","banner":"x"});
+    for value in [
+        serde_json::json!([entry, entry]),
+        serde_json::json!([{"session_id":"invalid","base_actor":"a","banner":"x"}]),
+        serde_json::json!([{"session_id":"aabbccdd","base_actor":"a","banner":"x","thread_id":"oops"}]),
+    ] {
+        assert!(
+            !serde_json::from_value::<SavedSessionsFile>(serde_json::json!({"dynamic":value}))
+                .unwrap()
+                .valid()
+        );
     }
+}
+
+fn load_saved_sessions(path: &Path) -> Result<SavedSessionsFile, &'static str> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {
+            let bytes = fs::read(path).map_err(|_| "cannot read saved session metadata")?;
+            serde_json::from_slice::<SavedSessionsFile>(&bytes)
+                .ok()
+                .filter(SavedSessionsFile::valid)
+                .ok_or("invalid saved session metadata")
+        }
+        Ok(_) => Err("invalid saved session file"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+        Err(_) => Err("cannot read saved session metadata"),
+    }
+}
+
+#[cfg(feature = "zenoh")]
+pub(crate) fn validate_saved(dir: &Path) -> Result<Vec<(String, String, String)>, &'static str> {
+    Ok(load_saved_sessions(&dir.join("saved-sessions.json"))?
+        .dynamic
+        .iter()
+        .map(|e| (e.base_actor.clone(), e.session_id.clone(), e.stable_scope()))
+        .collect())
+}
+
+fn save_sessions_file(path: &Path, data: &SavedSessionsFile) -> std::io::Result<()> {
+    let parent = path.parent().ok_or(std::io::ErrorKind::InvalidInput)?;
+    if !data.valid() {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let bytes = serde_json::to_vec_pretty(data)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    #[cfg(unix)]
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o600))?;
+    tmp.write_all(&bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
 }
 
 pub struct Registry {
@@ -276,9 +377,13 @@ impl Registry {
         })
     }
 
-    pub fn enable_saved_sessions(&mut self, dir: &Path, store: &mut crate::Database) {
+    pub fn enable_saved_sessions(
+        &mut self,
+        dir: &Path,
+        store: &mut crate::Database,
+    ) -> Result<(), &'static str> {
         let path = dir.join("saved-sessions.json");
-        let data = load_saved_sessions(&path);
+        let data = load_saved_sessions(&path)?;
         for (actor, entry) in &data.fixed {
             if store.local_sessions().contains(actor) {
                 let _ = store.announce(actor, &entry.banner);
@@ -288,6 +393,16 @@ impl Registry {
             }
         }
         self.saved = Some((path, data));
+        Ok(())
+    }
+
+    #[cfg(feature = "zenoh")]
+    pub fn saved_reservations(&self) -> Vec<(String, String, String)> {
+        self.saved
+            .iter()
+            .flat_map(|(_, data)| &data.dynamic)
+            .map(|e| (e.base_actor.clone(), e.session_id.clone(), e.stable_scope()))
+            .collect()
     }
 
     pub fn refresh_saved_fixed(&self, store: &mut crate::Database) {
@@ -301,10 +416,16 @@ impl Registry {
         }
     }
 
-    pub fn record_announce(&mut self, who: &str, banner: &str, current_thread_id: Option<&str>) {
-        let Some((path, data)) = self.saved.as_mut() else {
-            return;
+    pub fn record_announce(
+        &mut self,
+        who: &str,
+        banner: &str,
+        current_thread_id: Option<&str>,
+    ) -> Result<(), String> {
+        let Some((path, current)) = self.saved.as_mut() else {
+            return Ok(());
         };
+        let mut data = current.clone();
         let now = now_unix();
         let tid = normalize_thread_id(current_thread_id);
         let changed =
@@ -314,15 +435,13 @@ impl Registry {
                     let scope_key = meta.scope_key.clone();
                     let eff_tid = tid.or_else(|| meta.thread_id.clone());
                     let prev_len = data.dynamic.len();
-                    data.dynamic.retain(|e| {
-                        !(e.base_actor == base_actor
-                            && (e.session_id == sess_id
-                                || (eff_tid.is_some() && e.thread_id == eff_tid)))
-                    });
+                    data.dynamic
+                        .retain(|e| e.base_actor != base_actor || e.session_id != sess_id);
                     if banner.is_empty() {
                         data.dynamic.len() != prev_len
                     } else {
                         data.dynamic.push(SavedDynamic {
+                            reservation_scope: Some(meta.reservation_scope.clone()),
                             base_actor,
                             session_id: sess_id.to_owned(),
                             banner: banner.to_owned(),
@@ -358,26 +477,36 @@ impl Registry {
                 false
             };
         if changed {
-            save_sessions_file(path, data);
+            save_sessions_file(path, &data)
+                .map_err(|_| "cannot persist session metadata".to_owned())?;
+            *current = data;
         }
+        Ok(())
     }
 
-    pub fn record_target(&mut self, who: &str, target: Option<&str>) {
-        let tid = normalize_thread_id(target);
+    pub fn record_target(&mut self, who: &str, target: Option<&str>) -> Result<(), String> {
+        self.persist_target(who, target)?;
         if let Some(meta) = self.live_meta.get_mut(who) {
-            meta.thread_id = tid.clone();
+            meta.thread_id = normalize_thread_id(target);
         }
-        let Some((path, data)) = self.saved.as_mut() else {
-            return;
+        Ok(())
+    }
+    fn persist_target(&mut self, who: &str, target: Option<&str>) -> Result<(), String> {
+        let tid = normalize_thread_id(target);
+
+        let Some((path, current)) = self.saved.as_mut() else {
+            return Ok(());
         };
+        let mut data = current.clone();
         let mut changed = false;
         if let Some((_, _, sess_id)) = un_agent_link::sqlite::directory::parse_session(who) {
             if let Some(meta) = self.live_meta.get(who) {
                 for entry in &mut data.dynamic {
                     if entry.base_actor == meta.base_actor
                         && entry.session_id == sess_id
-                        && entry.thread_id != tid
+                        && (entry.thread_id != tid || entry.reservation_scope.is_none())
                     {
+                        entry.reservation_scope = Some(meta.reservation_scope.clone());
                         entry.thread_id = tid.clone();
                         entry.updated_at = now_unix();
                         changed = true;
@@ -387,13 +516,16 @@ impl Registry {
         } else if let Some(entry) = data.fixed.get_mut(who)
             && entry.thread_id != tid
         {
-            entry.thread_id = tid;
+            entry.thread_id = tid.clone();
             entry.updated_at = now_unix();
             changed = true;
         }
         if changed {
-            save_sessions_file(path, data);
+            save_sessions_file(path, &data)
+                .map_err(|_| "cannot persist session metadata".to_owned())?;
+            *current = data;
         }
+        Ok(())
     }
 
     // Cluster sessions derive from the local fixed mailbox. Keep channel
@@ -493,9 +625,11 @@ impl Registry {
                 Ok(json!(store.claim_for(addr).map_err(crate::message)?))
             }
             Control::Register {
+                initial_banner,
                 public,
                 scope_key,
                 preferred_id,
+                resume_scope,
                 thread_id,
             } => {
                 if self.native_apps.contains(who)
@@ -531,6 +665,14 @@ impl Registry {
                     };
                     let matched = self.saved.as_ref().and_then(|(_, data)| {
                         let candidates = || data.dynamic.iter().filter(|e| e.base_actor == who);
+                        if let (Some(pid), Some(tid)) =
+                            (preferred_id.as_deref(), req_tid.as_deref())
+                            && let Some(entry) = candidates().find(|e| {
+                                e.session_id == pid && e.thread_id.as_deref() == Some(tid)
+                            })
+                        {
+                            return Some(entry.clone());
+                        }
                         if let Some(tid) = req_tid.as_deref()
                             && let Some(hit) = candidates()
                                 .filter(|e| e.thread_id.as_deref() == Some(tid))
@@ -541,6 +683,8 @@ impl Registry {
                         if let Some(pid) = preferred_id.as_deref()
                             && let Some(hit) = candidates().find(|e| {
                                 e.session_id == pid
+                                    && scope_key.is_some()
+                                    && e.scope_key == scope_key
                                     && is_free(pid)
                                     && (req_tid.is_none() || e.thread_id.is_none())
                             })
@@ -561,17 +705,40 @@ impl Registry {
                         }
                         None
                     });
-                    let chosen = if let Some(ref m) = matched
+                    // A second connection for the same UUID owns a separate mailbox.
+                    // Its verified reservation wins over an older saved banner.
+                    let scope = req_tid
+                        .as_ref()
+                        .map(|t| format!("tid:{t}"))
+                        .or_else(|| scope_key.clone())
+                        .unwrap_or_default();
+                    let resume = preferred_id
+                        .as_deref()
+                        .filter(|id| valid_short_id(id) && is_free(id));
+                    let chosen = if let Some(previous) = resume_scope.as_deref()
+                        && store.uses_v2()
+                    {
+                        let id = resume.ok_or("previous session unavailable")?;
+                        if !store
+                            .owns_ipc_reservation(&format!("~{node}/{app}/{id}"), previous)
+                            .map_err(crate::message)?
+                        {
+                            return Err("previous reservation unavailable".into());
+                        }
+                        Some(id.to_owned())
+                    } else if let Some(id) = resume
+                        && store
+                            .owns_ipc_reservation(&format!("~{node}/{app}/{id}"), &scope)
+                            .map_err(crate::message)?
+                    {
+                        Some(id.to_owned())
+                    } else if let Some(ref m) = matched
                         && is_free(&m.session_id)
                     {
                         Some(m.session_id.clone())
                     } else if let Some(pid) = preferred_id.as_deref()
                         && valid_short_id(pid)
-                        && !self.saved.as_ref().is_some_and(|(_, data)| {
-                            data.dynamic
-                                .iter()
-                                .any(|e| e.base_actor == who && e.session_id == pid)
-                        })
+                        && !saved_id(self.saved.as_ref().map(|s| &s.1), who, pid)
                         && is_free(pid)
                     {
                         Some(pid.to_owned())
@@ -579,9 +746,10 @@ impl Registry {
                         let mut gen_id = None;
                         for _ in 0..16 {
                             let random = challenge().map_err(|_| "random source unavailable")?;
-                            let id = u32::from_be_bytes(random[..4].try_into().unwrap());
-                            let short = format!("{id:08x}");
-                            if is_free(&short) {
+                            if let Some(short) =
+                                fresh_id(self.saved.as_ref().map(|s| &s.1), who, random)
+                                && is_free(&short)
+                            {
                                 gen_id = Some(short);
                                 break;
                             }
@@ -593,7 +761,75 @@ impl Registry {
                 } else {
                     return Err("session authentication failed".into());
                 };
-                let expires = store.register(&address).map_err(crate::message)?;
+                let saved_match = saved_match.filter(|entry| {
+                    address.rsplit('/').next() == Some(entry.session_id.as_str())
+                        || (req_tid.is_some() && entry.thread_id == req_tid)
+                });
+                // Derive the first binding solely from persisted metadata. Even a
+                // crash between the JSON write and digest upgrade yields the same scope.
+                if let Some(m) = saved_match.as_ref()
+                    && m.reservation_scope.is_none()
+                    && let Some((path, data)) = self.saved.as_mut()
+                    && let Some(entry) = data
+                        .dynamic
+                        .iter_mut()
+                        .find(|e| e.base_actor == m.base_actor && e.session_id == m.session_id)
+                {
+                    entry.reservation_scope = Some(m.stable_scope());
+                    if save_sessions_file(path, data).is_err() {
+                        if let Some(entry) = data
+                            .dynamic
+                            .iter_mut()
+                            .find(|e| e.base_actor == m.base_actor && e.session_id == m.session_id)
+                        {
+                            entry.reservation_scope = None;
+                        }
+                        return Err("cannot persist session reservation".into());
+                    }
+                }
+                // Overlapping clients for the same thread inherit the banner,
+                // but only the original address may upgrade its legacy reservation.
+                let restoring = saved_match
+                    .as_ref()
+                    .filter(|m| address.rsplit('/').next() == Some(m.session_id.as_str()));
+                let scope = resume_scope
+                    .clone()
+                    .or_else(|| restoring.map(SavedDynamic::stable_scope))
+                    .or_else(|| {
+                        req_tid
+                            .as_ref()
+                            .map(|t| format!("tid:{t}"))
+                            .or_else(|| scope_key.clone())
+                    })
+                    .unwrap_or_default();
+                let mut address = address;
+                let mut registration = store.register_scoped(&address, &scope, restoring.is_some());
+                if store.uses_v2()
+                    && resume_scope.is_none()
+                    && restoring.is_none()
+                    && self.fixed.contains_key(who)
+                {
+                    for _ in 0..16 {
+                        if !matches!(
+                            registration,
+                            Err(un_agent_link::sqlite::StoreError::Conflict)
+                        ) {
+                            break;
+                        }
+                        let (prefix, _) = address.rsplit_once('/').ok_or("invalid session")?;
+                        let random = challenge().map_err(|_| "random source unavailable")?;
+                        let Some(id) = fresh_id(self.saved.as_ref().map(|s| &s.1), who, random)
+                        else {
+                            continue;
+                        };
+                        address = format!("{prefix}/{id}");
+                        if self.live.contains_key(&address) {
+                            continue;
+                        }
+                        registration = store.register_scoped(&address, &scope, false);
+                    }
+                }
+                let expires = registration.map_err(crate::message)?;
                 self.live.insert(address.clone(), public);
                 let effective_thread = saved_match
                     .as_ref()
@@ -602,27 +838,45 @@ impl Registry {
                 self.live_meta.insert(
                     address.clone(),
                     LiveMeta {
+                        reservation_scope: scope.clone(),
                         base_actor: who.to_owned(),
                         scope_key: scope_key.clone(),
                         thread_id: effective_thread.clone(),
                     },
                 );
-                if let Some(ref tid) = effective_thread {
-                    let _ = store.set_local_target(&address, Some(tid));
-                }
-                let restored_banner = saved_match.as_ref().map(|m| m.banner.clone());
-                if let Some(ref b) = restored_banner {
-                    let _ = store.announce(&address, b);
-                }
-                if let Some(ref m) = saved_match
-                    && let Some(ref tid) = req_tid
-                    && m.thread_id.as_deref() != Some(tid.as_str())
-                {
-                    self.record_target(&address, Some(tid));
+                let restored_banner = initial_banner
+                    .clone()
+                    .or_else(|| saved_match.as_ref().map(|m| m.banner.clone()))
+                    .filter(|s| !s.is_empty());
+                let commit = (|| -> Result<(), String> {
+                    if let Some(ref tid) = effective_thread {
+                        store
+                            .set_local_target(&address, Some(tid))
+                            .map_err(crate::message)?;
+                    }
+                    if let Some(b) = restored_banner.as_deref() {
+                        store.announce(&address, b).map_err(crate::message)?;
+                    }
+                    if let Some(b) = initial_banner.as_deref() {
+                        self.record_announce(&address, b, effective_thread.as_deref())?;
+                    } else if let Some(ref m) = saved_match
+                        && let Some(ref tid) = req_tid
+                        && m.thread_id.as_deref() != Some(tid.as_str())
+                    {
+                        self.record_target(&address, Some(tid))?;
+                    }
+                    Ok(())
+                })();
+                if let Err(err) = commit {
+                    self.live.remove(&address);
+                    self.live_meta.remove(&address);
+                    store.leave(&address).map_err(crate::message)?;
+                    return Err(err);
                 }
                 let delivery = store.delivery_label(&address);
                 Ok(json!({
                     "address": address,
+                    "resume_scope":store.uses_v2().then_some(scope),
                     "daemon_version": env!("CARGO_PKG_VERSION"),
                     "expires": expires,
                     "banner": restored_banner,
@@ -639,10 +893,14 @@ impl Registry {
                 Ok(json!({"removed":who}))
             }
             Control::SetTarget { target } => {
+                let undo = store.checkpoint_session(who);
                 let delivery = store
                     .set_local_target(who, target.as_deref())
                     .map_err(crate::message)?;
-                self.record_target(who, store.local_target(who));
+                if let Err(err) = self.record_target(who, store.local_target(who)) {
+                    undo(store);
+                    return Err(err);
+                }
                 Ok(json!({"self": who, "delivery": delivery}))
             }
         }
@@ -653,6 +911,36 @@ impl Registry {
 mod channel_tests {
     use super::*;
 
+    #[test]
+    fn metadata_failure_does_not_change_registry() {
+        let mut reg = Registry {
+            channels: BTreeSet::new(),
+            channel_apps: BTreeSet::new(),
+            native_apps: BTreeSet::new(),
+            operators: BTreeMap::new(),
+            fixed: BTreeMap::new(),
+            apps: BTreeMap::new(),
+            live: BTreeMap::new(),
+            live_meta: BTreeMap::new(),
+            saved: None,
+        };
+
+        let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let path = tmp.path().join("sessions");
+        reg.fixed.insert("oak".into(), [1; 32]);
+        reg.saved = Some((path.clone(), SavedSessionsFile::default()));
+        reg.record_announce("oak", "saved", None).unwrap();
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(reg.record_announce("oak", "", None).is_err());
+        assert!(
+            reg.record_target("oak", Some(&uuid::Uuid::from_u128(1).to_string()))
+                .is_err()
+        );
+        let e = &reg.saved.as_ref().unwrap().1.fixed["oak"];
+        assert_eq!(e.banner, "saved");
+        assert!(e.thread_id.is_none());
+    }
     #[test]
     fn channel_requires_explicit_route_and_own_fixed_signature() {
         let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();

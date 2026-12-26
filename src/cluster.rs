@@ -749,6 +749,7 @@ pub fn export_ca(dir: &Path, out_file: &Path, passphrase: &str) -> Result<Value>
 
 /// Import an encrypted CA backup into a cluster node (verifying cluster ID match).
 pub fn import_ca(dir: &Path, in_file: &Path, passphrase: &str) -> Result<Value> {
+    require_v1_management(dir)?;
     ensure!(!passphrase.is_empty(), "passphrase must not be empty");
     let (cluster_id, node, _) = read_cluster_meta(dir)?;
     let env: Value = serde_json::from_slice(&fs::read(in_file)?)?;
@@ -835,10 +836,21 @@ pub fn take_member_renew_request(dir: &Path) -> bool {
     }
 }
 
+fn require_v1_management(dir: &Path) -> Result<()> {
+    match dir.join(".v2-active").symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+        Ok(_) => anyhow::bail!(
+            "Protocol v2 is active. Manage membership with un-agent-link v2 --help and the migrated profile. / v2 移行済みです。端末の管理には移行先プロファイルと v2 コマンドを使用してください。"
+        ),
+    }
+}
+
 /// Trigger immediate certificate renewal:
 /// - On admin node: re-sign self and bump signed `cert_epoch.json` so all linked peers renew.
 /// - On member node: write a marker picked up by the running daemon within ~1s.
 pub fn trigger_cluster_cert_renewal(dir: &Path) -> Result<Value> {
+    require_v1_management(dir)?;
     let (cluster_id, node, is_admin) = read_cluster_meta(dir)?;
     if is_admin {
         let days_left = renew_self_as_admin(dir)?;
@@ -1162,6 +1174,7 @@ fn write_retired_mailboxes(dir: &Path, retired: &BTreeSet<String>) -> Result<()>
 }
 
 pub fn add_agent(dir: &Path, agent: &str) -> Result<Value> {
+    require_v1_management(dir)?;
     validate_agent_name(agent)?;
     let cfg_path = dir.join("config.toml");
     let mut doc = load_config_doc(dir)?.unwrap_or_default();
@@ -1200,6 +1213,7 @@ pub fn add_agent(dir: &Path, agent: &str) -> Result<Value> {
 }
 
 pub fn remove_agent(dir: &Path, agent: &str) -> Result<Value> {
+    require_v1_management(dir)?;
     validate_agent_name(agent)?;
     let cfg_path = dir.join("config.toml");
     let mut doc = load_config_doc(dir)?.unwrap_or_default();
@@ -1656,6 +1670,7 @@ pub fn read_cluster_meta(dir: &Path) -> Result<(String, String, bool)> {
 
 /// Revoke a node from the cluster (requires admin CA key).
 pub fn revoke_node(dir: &Path, target: &str) -> Result<Value> {
+    require_v1_management(dir)?;
     let (cluster_id, my_node, is_admin) = read_cluster_meta(dir)?;
     ensure!(
         is_admin,
@@ -1918,6 +1933,7 @@ pub async fn run_invite_server(
     opts: InviteOptions,
     on_ready: impl FnOnce(&str, SocketAddr),
 ) -> Result<Vec<String>> {
+    require_v1_management(&opts.dir)?;
     let (cluster_id, admin_node, is_admin) = read_cluster_meta(&opts.dir)?;
     ensure!(
         is_admin,
@@ -2626,6 +2642,7 @@ pub async fn wait_for_approval(
 
 /// Approve a waiting node with one click from an admin node.
 pub async fn approve_waiting_node(dir: &Path, target: &WaitingNode) -> Result<Value> {
+    require_v1_management(dir)?;
     let (cluster_id, admin_node, is_admin) = read_cluster_meta(dir)?;
     ensure!(is_admin, "only an admin node with ca.key can approve");
     let ca_key = load_keypair(dir, CA_KEY_FILE, "ca", &cluster_id)?;
@@ -2709,6 +2726,7 @@ pub async fn send_artifact(
     request_id: &str,
     file: &Path,
 ) -> Result<Value> {
+    require_v1_management(dir)?;
     ensure!(valid_node_name(to_node), "invalid target node name");
     ensure!(
         safe_artifact_segment(request_id),

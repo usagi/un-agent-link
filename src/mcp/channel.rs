@@ -48,7 +48,7 @@ pub(super) async fn start(server: &Server, sink: Sink, closed: CancellationToken
                 #[cfg(any(unix, windows))]
                 SessionBackend::Dynamic(pool) => {
                     let (data, _) = pool
-                        .default_slot()
+                        .default_slot()?
                         .channel_request(&crate::daemon::auth::Channel::Claim {})?;
                     serde_json::from_value(data).map_err(|_| "invalid channel response".to_owned())
                 }
@@ -126,7 +126,7 @@ pub(super) async fn start(server: &Server, sink: Sink, closed: CancellationToken
                         request_id: n.request_id,
                         kind: n.kind,
                     };
-                    let (data, _) = pool.default_slot().channel_request(&op)?;
+                    let (data, _) = pool.default_slot()?.channel_request(&op)?;
                     data.as_bool()
                         .ok_or_else(|| "invalid channel confirmation".to_owned())
                 }

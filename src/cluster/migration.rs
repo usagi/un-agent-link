@@ -25,7 +25,7 @@ v2 migrate create V1 OUT [BIND_IP:PORT MEMBER ...] [--mcp-port PORT]
 v2 migrate join V1 OUT ADMIN_IP:PORT [--mcp-port PORT]
 v2 migrate mcp V1 OUT diff|apply|restore APP FILE
 v2 migrate unresolved V1 OUT
-v2 migrate rollback V1 OUT --history-reviewed [--reconciled ASKER/ID ... | --reconciled-file FILE]
+v2 migrate rollback V1 OUT --history-reviewed [--reconciled ASKER/ID ... | --reconciled-file FILE] [--hold-expired ID:KIND,...]
 Stop v1 on every node first. Use a new private OUT per node. Start OUT/profile only after all nodes report success and the same cluster ID. External MCP registrations remain unchanged.";
 const DB: &str = "un-agent-link-node.sqlite3";
 const DNS: &str = "migration.un-agent-link.invalid";
@@ -528,11 +528,92 @@ fn reconcile(db: &Connection, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+// Copy policy only, never queued notices or messages. Older IPC migrations
+// need the same one-time import before their first upgraded daemon starts.
+// A crash must never leave a partial switch, mute marker or rollback receipt.
+fn publish_marker(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().context("missing marker parent")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(path)?;
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+fn import_mutes(src: &Path, profile: &Path, node: &str) -> Result<()> {
+    let marker = profile.join("v1-mutes-imported");
+    if marker.try_exists()? {
+        ensure!(
+            marker.symlink_metadata()?.is_file() && fs::read(&marker)? == node.as_bytes(),
+            "invalid mute import record"
+        );
+        return Ok(());
+    }
+    if src.join(DB).try_exists()? {
+        let old = Connection::open_with_flags(src.join(DB), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut journal =
+            Connection::open_with_flags(profile.join(DB), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let tx = journal.transaction()?;
+        let mut q = old.prepare("SELECT recipient FROM muted")?;
+        for row in q.query_map([], |r| r.get::<_, String>(0))? {
+            let recipient = row?;
+            use un_agent_link::sqlite::directory::{owner, valid_name};
+            ensure!(
+                owner(&recipient) == Some(node)
+                    || recipient
+                        .strip_prefix(node)
+                        .and_then(|s| s.strip_prefix('-'))
+                        .is_some_and(valid_name),
+                "invalid local notification recipient"
+            );
+            tx.execute(
+                "INSERT OR IGNORE INTO muted(recipient) VALUES(?)",
+                [recipient],
+            )?;
+        }
+        tx.commit()?;
+    }
+    publish_marker(&marker, node.as_bytes())
+}
+
 enum Offline<'a> {
     Enable,
     Client(&'a [&'a str]),
     List,
     Rollback(&'a [&'a str]),
+}
+
+// Drive the check from the engine, including deliveries not yet mirrored
+// when the daemon stopped. No receipt is inferred from a successful ACK.
+fn check_answer_receipts(db: &Connection, ipc: &Connection, node: &str) -> Result<()> {
+    let mut answers=db.prepare("SELECT request_id,from_mailbox_id,lower(hex(ask_transfer_id)),expires_at,answer_utf8 FROM consultations WHERE asker_node=? AND state='answered' AND expires_at>?")?;
+    let mut rows = answers.query(rusqlite::params![node, crate::now()])?;
+    let mut receipt = ipc.prepare(
+        "SELECT EXISTS(SELECT 1 FROM consultations c JOIN outbox o ON o.request_id=c.id
+        WHERE c.sender=?1 AND c.expires=?2 AND c.answer=?3 AND o.kind='reply' AND o.state='fetched'
+        AND (c.retry_key=?4 OR (c.retry_key IS NULL AND c.id=?5)))",
+    )?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let mailbox: String = row.get(1)?;
+        let transfer: String = row.get(2)?;
+        let expires: i64 = row.get(3)?;
+        let answer: String = row.get(4)?;
+        let sender = match mailbox.strip_prefix('~') {
+            Some(m) => format!("~{node}/{m}"),
+            None => format!("{node}-{mailbox}"),
+        };
+        let key = format!("v2:{node}:{id}:{transfer}:{expires}");
+        ensure!(
+            receipt.query_row(rusqlite::params![sender, expires, answer, key, id], |r| {
+                r.get::<_, bool>(0)
+            })?,
+            "missing IPC reply receipt; retrieve replies or wait for expiry before rollback"
+        );
+    }
+    Ok(())
 }
 
 fn offline(src: &Path, out: &Path, action: Offline<'_>) -> Result<()> {
@@ -545,7 +626,19 @@ fn offline(src: &Path, out: &Path, action: Offline<'_>) -> Result<()> {
         );
     }
     let _lock = v2::try_acquire_profile_lock(&p)?;
-    let cfg = v2::V2NodeConfig::load(&p.config_path())?;
+    let dest = p.root().join("v2-config.retired");
+    let finishing = matches!(action, Offline::Rollback(_))
+        && !p.config_path().try_exists()?
+        && dest.try_exists()?;
+    let cfg = if finishing {
+        ensure!(
+            dest.symlink_metadata()?.is_file(),
+            "missing retired profile"
+        );
+        v2::V2NodeConfig::load(&dest)?
+    } else {
+        v2::V2NodeConfig::load(&p.config_path())?
+    };
     let receipt: Value = serde_json::from_slice(&fs::read(out.join("migration.json"))?)?;
     ensure!(
         receipt["cluster_id_hex"] == cfg.cluster_id_hex
@@ -597,6 +690,8 @@ fn offline(src: &Path, out: &Path, action: Offline<'_>) -> Result<()> {
         "unknown database trust state"
     );
     if matches!(action, Offline::Enable) {
+        let saved = crate::daemon::auth::validate_saved(src).map_err(anyhow::Error::msg)?;
+        v2::daemon::LocalMcpStores::load(&p, &cfg)?;
         for app in ["codex", "claude", "antigravity", "cursor"] {
             ensure!(
                 !out.join(format!("mcp-{app}")).try_exists()?,
@@ -612,11 +707,27 @@ fn offline(src: &Path, out: &Path, action: Offline<'_>) -> Result<()> {
             .iter()
             .map(|a| format!("{}-{a}", cfg.node_name))
             .collect::<Vec<_>>();
-        un_agent_link::sqlite::Store::open(journal, fixed.iter().map(String::as_str), crate::now)
-            .map_err(|_| anyhow::anyhow!("cannot provision notification journal"))?;
+        let mut store = un_agent_link::sqlite::Store::open(
+            journal,
+            fixed.iter().map(String::as_str),
+            crate::now,
+        )
+        .map_err(|_| anyhow::anyhow!("cannot provision notification journal"))?;
+        let owners = fixed
+            .into_iter()
+            .map(|id| (id, cfg.node_name.clone()))
+            .collect();
+        store
+            .bind_profile(&cfg.node_name, &owners, &Default::default())
+            .map_err(|_| anyhow::anyhow!("cannot bind notification journal"))?;
+        drop(store);
+        let writable = Connection::open_with_flags(p.db_path(), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        v2::daemon::reserve_saved_ipc(&writable, &cfg.node_name, saved)?;
+        drop(writable);
+        import_mutes(src, p.root(), &cfg.node_name)?;
         let abs = out.canonicalize()?;
         let path = abs.to_str().context("non UTF-8 output path")?;
-        write_private(&active, path.as_bytes(), false)?;
+        publish_marker(&active, path.as_bytes())?;
         return Ok(());
     }
     if !initialized || trust != "healthy" {
@@ -652,8 +763,30 @@ fn offline(src: &Path, out: &Path, action: Offline<'_>) -> Result<()> {
         |r| r.get(0),
     )?;
     ensure!(!busy, "resolve v2 work before rollback");
-    if active.try_exists()? {
-        check_held(&p.root().join(DB), "")?;
+    let (args, notices) = match args {
+        [args @ .., "--hold-expired", ids] => (args, *ids),
+        _ => (args, ""),
+    };
+    if active.try_exists()? || (finishing && p.root().join(DB).try_exists()?) {
+        let journal = p.root().join(DB);
+        check_journal_owner(&journal, &cfg.node_name)?;
+        check_held(&journal, notices)?;
+        // A reply can already be mirrored while the local sender is offline.
+        // Its outbox row is created only when that sender registers again.
+        let ipc = Connection::open_with_flags(journal, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        check_answer_receipts(&db, &ipc, &cfg.node_name)?;
+        let unread:bool=ipc.query_row(
+            "SELECT EXISTS(SELECT 1 FROM consultations c
+             WHERE c.expires>?1 AND c.answer IS NOT NULL
+             AND (instr(c.sender, '~'||?2||'/')=1 OR instr(c.sender, ?2||'-')=1)
+             AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.request_id=c.id AND o.kind='reply' AND o.state='fetched'))",
+             rusqlite::params![crate::now(),cfg.node_name],|row|row.get(0))?;
+        ensure!(
+            !unread,
+            "retrieve outstanding local replies before rollback"
+        );
+    } else {
+        ensure!(notices.is_empty(), "no IPC journal");
     }
     // Closed requests can retain an ambiguous delivery state after expiry. Require
     // exact per-request reconciliation without rewriting history or resending.
@@ -665,13 +798,25 @@ fn offline(src: &Path, out: &Path, action: Offline<'_>) -> Result<()> {
         )
     };
     reconcile(&db, args)?;
-    let dest = p.root().join("v2-config.retired");
-    ensure!(!dest.try_exists()?, "already retired");
+    if !notices.is_empty() {
+        let record = out.join("rollback-held-notices");
+        if record.try_exists()? {
+            ensure!(
+                record.symlink_metadata()?.is_file() && fs::read(&record)? == notices.as_bytes(),
+                "different rollback record"
+            );
+        } else {
+            publish_marker(&record, notices.as_bytes())?;
+        }
+    }
     let ready = client(src, &cfg.node_name).is_ok()
         && read_cluster_meta(src)
             .and_then(|(id, _, _)| RevocationList::load(src, &id))
             .is_ok_and(|r| !r.is_some_and(|l| l.nodes.contains(&cfg.node_name)));
-    fs::rename(p.config_path(), dest)?;
+    if !finishing {
+        ensure!(!dest.try_exists()?, "already retired");
+        fs::rename(p.config_path(), dest)?;
+    }
     if active.try_exists()? {
         fs::remove_file(active)?;
     }
@@ -679,6 +824,29 @@ fn offline(src: &Path, out: &Path, action: Offline<'_>) -> Result<()> {
         "{}",
         json!({"retired":cfg.node_name,"v1_credentials_valid":ready,"next":"Check credentials on every node before v1 restart. Renew expired certificates first. Do not replay messages."})
     );
+    Ok(())
+}
+
+fn check_journal_owner(journal: &Path, node: &str) -> Result<()> {
+    ensure!(
+        journal.symlink_metadata()?.is_file(),
+        "missing notification journal"
+    );
+    ensure!(
+        un_agent_link::sqlite::schema::check(journal).ok()
+            == Some(un_agent_link::sqlite::schema::VERSION),
+        "invalid notification journal"
+    );
+    let existing = Connection::open_with_flags(journal, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    ensure!(
+        existing.query_row(
+            "SELECT EXISTS(SELECT 1 FROM binding WHERE local=? AND peer='')",
+            [node],
+            |r| r.get::<_, bool>(0)
+        )?,
+        "wrong notification journal owner"
+    );
+    drop(existing);
     Ok(())
 }
 
@@ -707,11 +875,31 @@ pub(crate) fn active_profile(src: &Path) -> Result<Option<PathBuf>> {
             "v1 identity changed"
         );
     }
-    ensure!(
-        p.root().join(DB).symlink_metadata()?.is_file(),
-        "missing notification journal"
-    );
+    check_journal_owner(&p.root().join(DB), &cfg.node_name)?;
+    import_mutes(src, p.root(), &cfg.node_name)?;
     Ok(Some(p.root().to_owned()))
+}
+
+// IPC spells fixed mailboxes as node-agent. Reject ambiguous namespaces
+// before issuing any credentials, even if an agent is added later.
+fn check_namespaces(node: &str, members: &BTreeSet<String>) -> Result<()> {
+    for name in members.iter().map(String::as_str).chain([node]) {
+        for (i, _) in name.match_indices('-') {
+            let prefix = &name[..i];
+            ensure!(
+                prefix != node && !members.contains(prefix),
+                "ambiguous fixed IPC addresses for nodes {prefix} and {name}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn conflicting_fixed_namespaces_are_rejected() {
+    assert!(check_namespaces("a", &BTreeSet::from(["a-b".into()])).is_err());
+    assert!(check_namespaces("oak", &BTreeSet::from(["a-b".into(), "a".into()])).is_err());
+    assert!(check_namespaces("a-b", &BTreeSet::from(["a-c".into()])).is_ok());
 }
 
 pub fn run(args: &[&str]) -> Result<()> {
@@ -846,6 +1034,7 @@ pub fn run(args: &[&str]) -> Result<()> {
         ("join", [addr]) => Some(addr.parse::<SocketAddr>()?),
         _ => anyhow::bail!(USAGE),
     };
+    check_namespaces(&node, &members)?;
     builder
         .create(out)
         .context("use a new migration directory")?;
@@ -1405,6 +1594,11 @@ mod tests {
         let db = Connection::open(v1.join(DB)).unwrap();
         db.execute("UPDATE outbox SET state='uncertain'", [])
             .unwrap();
+        db.execute(
+            "INSERT INTO muted VALUES('oak-codex'),('~oak/claude/aabbccdd')",
+            [],
+        )
+        .unwrap();
         let key = format!("{id}:ask");
         let create = ["create", src, dst, "--hold-expired", &key];
         assert!(run(&create).is_err());
@@ -1414,17 +1608,131 @@ mod tests {
         assert!(run(&["create", src, dst]).is_err());
         assert!(run(&["create", src, dst, "--hold-expired", &format!("{id}:reply")]).is_err());
         run(&create).unwrap();
+        for dir in [&v1, &out.join("profile")] {
+            let path = dir.join("saved-sessions.json");
+            let original = fs::read(&path).ok();
+            fs::write(&path, b"{").unwrap();
+            assert!(run(&["enable-ipc", src, dst]).is_err());
+            assert!(!v1.join(".v2-active").exists());
+            if let Some(bytes) = original {
+                fs::write(path, bytes).unwrap();
+            } else {
+                fs::remove_file(path).unwrap();
+            }
+        }
+        let path = v1.join("saved-sessions.json");
+        let db = Connection::open(v2::V2ProfileDir::new(out.join("profile")).db_path()).unwrap();
+        db.execute(
+            "INSERT INTO mailbox_history(mailbox) VALUES('~codex/1234abcd')",
+            [],
+        )
+        .unwrap();
+        for base in ["elm-codex", "oak-?", "oak-codex"] {
+            fs::write(&path, serde_json::json!({"dynamic":[{"base_actor":base,"banner":"saved","session_id":"1234abcd"}]}).to_string()).unwrap();
+            assert!(run(&["enable-ipc", src, dst]).is_err());
+            assert!(!v1.join(".v2-active").exists());
+        }
+        fs::remove_file(path).unwrap();
+        drop(db);
         run(&["enable-ipc", src, dst]).unwrap();
         assert!(v1.join(".v2-active").is_file());
+        assert!(super::super::require_v1_management(&v1).is_err());
         let profile = active_profile(&v1).unwrap().unwrap();
         let journal = profile.join(DB);
         let saved = profile.join("saved");
         fs::rename(&journal, &saved).unwrap();
         assert!(active_profile(&v1).is_err());
-        fs::rename(saved, journal).unwrap();
+        fs::write(&journal, []).unwrap();
+        assert!(active_profile(&v1).is_err());
+        assert_eq!(fs::metadata(&journal).unwrap().len(), 0);
+        fs::remove_file(&journal).unwrap();
+        fs::rename(saved, &journal).unwrap();
         assert!(run(&["plan", src]).is_err());
-        run(&["rollback", src, dst, "--history-reviewed"]).unwrap();
+        for op in [super::super::add_agent, super::super::remove_agent] {
+            assert!(
+                op(&v1, "codex")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Protocol v2")
+            );
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert!(
+            rt.block_on(super::super::send_artifact(
+                &v1,
+                "elm",
+                "test",
+                &v1.join("node.pem")
+            ))
+            .unwrap_err()
+            .to_string()
+            .contains("Protocol v2")
+        );
+        let mirror = Connection::open(&journal).unwrap();
+        mirror.execute("INSERT INTO consultations(id,sender,dest,body,expires,answer) VALUES('offline','~oak/claude/01234567','oak-codex','hello',?,'ok')",[crate::now()+120]).unwrap();
+        assert!(
+            run(&["rollback", src, dst, "--history-reviewed"])
+                .unwrap_err()
+                .to_string()
+                .contains("outstanding local replies")
+        );
+        mirror
+            .execute("DELETE FROM consultations WHERE id='offline'", [])
+            .unwrap();
+        drop(mirror);
+        let mut notices = Store::open(&journal, ["oak-codex", "oak-claude"], crate::now).unwrap();
+        assert!(!notices.notifications("oak-codex", None).unwrap());
+        let off = notices
+            .ask("oak-claude", "oak-codex", "muted", None)
+            .unwrap();
+        assert!(notices.claim_for("oak-codex").unwrap().is_none());
+        assert!(!off.is_empty());
+        let msg = notices
+            .ask("oak-codex", "oak-claude", "test", None)
+            .unwrap();
+        drop(notices);
+        let c = Connection::open(&journal).unwrap();
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM muted", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        c.execute(
+            "UPDATE outbox SET state='uncertain' WHERE request_id=?",
+            [&msg],
+        )
+        .unwrap();
+        let pending = format!("{msg}:ask");
+        let back = [
+            "rollback",
+            src,
+            dst,
+            "--history-reviewed",
+            "--hold-expired",
+            &pending,
+        ];
+        assert!(run(&back).is_err());
+        c.execute("UPDATE consultations SET expires=1", []).unwrap();
+        let mut gc = Store::open(&journal, ["oak-codex", "oak-claude"], crate::now).unwrap();
+        assert_eq!(gc.purge_older_than(2).unwrap(), 1);
+        drop(gc);
+        drop(c);
+        assert!(run(&["rollback", src, dst, "--history-reviewed"]).is_err());
+        fs::rename(
+            profile.join("v2-config.json"),
+            profile.join("v2-config.retired"),
+        )
+        .unwrap();
+        run(&back).unwrap();
+        assert_eq!(
+            fs::read_to_string(out.join("rollback-held-notices")).unwrap(),
+            pending
+        );
         assert!(!v1.join(".v2-active").exists());
+        run(&back).unwrap();
+        super::super::require_v1_management(&v1).unwrap();
         for path in [v1, out.join("v1-backup")] {
             let db = Connection::open(path.join(DB)).unwrap();
             assert_eq!(

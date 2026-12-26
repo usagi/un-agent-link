@@ -58,6 +58,13 @@ fn integrity(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn check_journal(db: &Connection) -> Result<()> {
+    if inspect(db)? != VERSION {
+        return Err(StoreError::Incompatible);
+    }
+    integrity(db)
+}
+
 pub fn check(path: &Path) -> Result<i64> {
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let tx = db.transaction()?;

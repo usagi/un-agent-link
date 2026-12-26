@@ -596,8 +596,15 @@ impl App {
                 {
                     self.model.theme_pref = pref;
                     let dir = PathBuf::from(self.model.draft_folder.trim());
-                    let _ = cluster::write_ui_theme(&dir, pref.key());
-                    let msg = if self.model.lang == Lang::Ja {
+                    let saved = matches!(dir.join(".v2-active").try_exists(), Ok(false))
+                        && cluster::write_ui_theme(&dir, pref.key()).is_ok();
+                    let msg = if !saved {
+                        if self.model.lang == Lang::Ja {
+                            "テーマは今回のみ適用しました"
+                        } else {
+                            "Theme applied for this session only"
+                        }
+                    } else if self.model.lang == Lang::Ja {
                         "テーマを即時反映して保存しました"
                     } else {
                         "Theme applied and saved"

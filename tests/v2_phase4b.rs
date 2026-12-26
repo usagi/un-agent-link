@@ -2674,6 +2674,32 @@ async fn revoke_all_three_scopes_offline_and_live_plus_standby_emergency_revoke(
         now,
     )
     .unwrap();
+    // A migrated member may restore its CA. An unbound v1 journal must
+    // still be rejected even if the other v2 artifacts are present.
+    let mut journal = un_agent_link::sqlite::Store::open(
+        epsilon_dir.join("un-agent-link-node.sqlite3"),
+        ["epsilon-codex"],
+        || now as i64,
+    )
+    .unwrap();
+    assert!(matches!(
+        import_v2_ca_backup(
+            &epsilon_dir,
+            &backup_path,
+            "correct-horse-battery-staple",
+            now
+        ),
+        Err(un_agent_link::v2::daemon::V2DaemonError::ConflictWithV1)
+    ));
+    journal
+        .bind_profile(
+            "epsilon",
+            &[("epsilon-codex".to_owned(), "epsilon".to_owned())].into(),
+            &Default::default(),
+        )
+        .unwrap();
+    drop(journal);
+    std::fs::write(epsilon_dir.join("v1-mutes-imported"), "epsilon").unwrap();
     let imp_val = import_v2_ca_backup(
         &epsilon_dir,
         &backup_path,
@@ -2734,6 +2760,22 @@ async fn revoke_all_three_scopes_offline_and_live_plus_standby_emergency_revoke(
         .await
         .unwrap();
 
+    let mut ipc =
+        un_agent_link::sqlite::Store::open(":memory:", ["alpha-codex"], || now as i64).unwrap();
+    ipc.bind_profile(
+        "alpha",
+        &[("alpha-codex".to_owned(), "alpha".to_owned())].into(),
+        &Default::default(),
+    )
+    .unwrap();
+    ipc.attach_v2(alpha_d.runtime()).unwrap();
+    let addr = "~alpha/codex/01234567";
+    ipc.register_scoped(addr, "first", false).unwrap();
+    ipc.leave(addr).unwrap();
+    assert!(ipc.register_scoped(addr, "second", false).is_err());
+    ipc.register_scoped(addr, "first", false).unwrap();
+    ipc.leave(addr).unwrap();
+    drop(ipc);
     // 2. Live CLI subprocess revoke across all 3 scopes against running alpha daemon.
     for (target, scope_flag) in [("zeta", "node"), ("eta", "cert"), ("theta", "pubkey")] {
         let out = Command::new(bin)
