@@ -248,9 +248,10 @@ async fn handle(
                 }
                 auth::Operation::Channel(op) => (notifications::channel(&mut store, who, op), None),
                 auth::Operation::Manage(control) => (
-                    registry
-                        .manage(&mut store, &who, control)
-                        .map(|v| (v, Duration::ZERO)),
+                    registry.manage(&mut store, &who, control).and_then(|v| {
+                        store.publish_ipc().map_err(|e| message(e).to_string())?;
+                        Ok((v, Duration::ZERO))
+                    }),
                     None,
                 ),
             }
@@ -324,9 +325,40 @@ pub async fn serve(
         }
         fs::remove_file(&sock).map_err(|_| "cannot remove stale socket")?;
     }
-    let db = Arc::new(Mutex::new(database(path, &config)?));
     #[cfg(feature = "zenoh")]
-    let pair = network::prepare(path, &config, &mut db.lock().unwrap())?;
+    let profile =
+        crate::cluster::migration::active_profile(path.parent().unwrap_or(Path::new(".")))
+            .map_err(|e| e.to_string())?;
+    #[cfg(not(feature = "zenoh"))]
+    let profile: Option<PathBuf> = None;
+    let ipc_path = profile.as_ref().map(|d| d.join("ipc.pem"));
+    let db = Arc::new(Mutex::new(database(
+        ipc_path.as_deref().unwrap_or(path),
+        &config,
+    )?));
+    #[cfg(feature = "zenoh")]
+    let v2 = if let Some(dir) = profile.as_deref() {
+        let Some(network::Endpoint::Cluster(c)) = &config.zenoh else {
+            return Err("v2 requires cluster IPC".into());
+        };
+        let handle = un_agent_link::v2::start_v2_daemon(dir, Default::default())
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut store = db.lock().unwrap();
+        store
+            .bind_profile(&c.node, &c.owners, &Default::default())
+            .map_err(message)?;
+        store.attach_v2(handle.runtime()).map_err(message)?;
+        Some(handle)
+    } else {
+        None
+    };
+    #[cfg(feature = "zenoh")]
+    let pair = if v2.is_some() {
+        None
+    } else {
+        network::prepare(path, &config, &mut db.lock().unwrap())?
+    };
     // Validate the local allowlist after ownership binding and before opening the network.
     let mut registry = auth::Registry::load(path, db.lock().unwrap().local_sessions())?;
     let workers = notifications::prepare(
@@ -401,7 +433,28 @@ pub async fn serve(
     };
 
     #[cfg(feature = "zenoh")]
-    let network = network::run(path, config, network::open(pair).await?, db.clone());
+    let network = {
+        let shared = db.clone();
+        let open = network::open(pair).await?;
+        let using_v2 = v2.is_some();
+        async move {
+            if !using_v2 {
+                return network::run(path, config, open, shared).await;
+            }
+            loop {
+                let db = shared.clone();
+                tokio::task::spawn_blocking(move || {
+                    db.lock()
+                        .map_err(|_| "IPC storage unavailable")?
+                        .refresh_ipc()
+                        .map_err(message)
+                })
+                .await
+                .map_err(|_| "IPC refresh failed")??;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    };
     #[cfg(not(feature = "zenoh"))]
     let network = std::future::pending::<Result<(), String>>();
     let notifications = notifications::run(workers, dynamic_adapters, db.clone());
@@ -433,14 +486,31 @@ pub async fn serve(
 
     #[cfg(unix)]
     let local = listen(sock, db, registry, hook_dir);
-    tokio::select! {
+    let result = tokio::select! {
         res=network=>res,
         res=notifications=>res,
         res=local=>res,
         _=keepalive=>Ok(()),
         _=tray_shutdown=>Ok(()),
         _=tokio::signal::ctrl_c()=>Ok(()),
+        _=terminate()=>Ok(()),
+    };
+    #[cfg(feature = "zenoh")]
+    if let Some(handle) = v2 {
+        handle.shutdown().await;
     }
+    result
+}
+
+async fn terminate() {
+    #[cfg(unix)]
+    if let Ok(mut stream) =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        stream.recv().await;
+        return;
+    }
+    std::future::pending::<()>().await;
 }
 
 #[cfg(unix)]

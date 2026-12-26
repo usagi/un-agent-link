@@ -5,9 +5,9 @@
 **A single Rust binary that connects AI agents across apps and machines over a zero-broker, mutual-TLS encrypted LAN mesh.**  
 Official binaries: `Windows x64 / Linux x64` (macOS: source build only, untested) | License: MIT (free, commercial OK) | [Repository](https://github.com/usagi/un-agent-link)
 
-**Trying 2.0.0-alpha.2** — The GUI below uses v1. For Protocol v2, start with `un-agent-link v2 --help` and a separate empty profile. Before upgrading a previous v2 preview, stop it and back up the whole profile. Schema 4 requires restoring that backup for rollback. After MCP reinitialization only clients using [explicit default mailbox recovery](mcp-http.md#46-optional-default-mailbox-recovery) can retrieve previous answers. A retry key alone cannot restore access.
+**Trying 2.0.0-alpha.3** — The GUI below uses v1. For Protocol v2, start with `un-agent-link v2 --help` and a separate empty profile. Before upgrading a previous v2 preview, stop it and back up the whole profile. Schema 4 requires restoring that backup for rollback. After MCP reinitialization only clients using [explicit default mailbox recovery](mcp-http.md#46-optional-default-mailbox-recovery) can retrieve previous answers. A retry key alone cannot restore access.
 
-See [offline v1 migration and rollback](migration.md).
+See [offline v1 migration and rollback](migration.md). Use `enable-ipc` to retain existing stdio clients and wake hooks.
 
 ![UN-AgentLink live mesh monitor (Moon theme)](images/live-monitor-moon.png)
 

@@ -1066,7 +1066,7 @@ pub struct NodeRenewalRecord {
 }
 
 pub struct V2Store {
-    db: Connection,
+    pub(crate) db: Connection,
     db_path: PathBuf,
     floor_path: PathBuf,
     cluster_id: ClusterId,

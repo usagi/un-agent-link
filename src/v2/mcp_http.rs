@@ -2370,6 +2370,12 @@ fn tool_participants(shared: &SharedState, sid: &str, args: &Value, now: u64) ->
         }
     }
     if let Some(rt) = &shared.runtime {
+        for claim in rt.ipc_claims(now) {
+            let mb = claim.mailbox_id.as_str();
+            if let Some((agent, _)) = mb.strip_prefix('~').and_then(|s| s.split_once('/')) {
+                items.push(json!({"node":local,"agent":agent,"mailbox":format!("{local}/{mb}"),"mailbox_id":mb,"banner":claim.banner,"expires_at":claim.expires_at,"self":false}));
+            }
+        }
         for (node, claim) in rt.remote_sessions(now) {
             let mb = claim.mailbox_id.as_str();
             if let Some((agent, _)) = mb.strip_prefix('~').and_then(|s| s.split_once('/')) {
@@ -2443,6 +2449,14 @@ fn tool_ask(
                 .clone()
         })
         .unwrap_or_default();
+    let mut fixed = fixed;
+    if let Some(rt) = &shared.runtime {
+        fixed.extend(
+            rt.ipc_claims(now)
+                .into_iter()
+                .map(|c| c.mailbox_id.as_str().to_owned()),
+        );
+    }
     let (local, res) = shared.with_live_mailboxes(fixed, now, |store, live| {
         let local = store.local_node() == &target_node;
         let accepted = !local || live.contains(to_mailbox_id.as_str());

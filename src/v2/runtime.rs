@@ -410,8 +410,9 @@ pub struct V2DaemonRuntime {
     pub byte_budget: Arc<InFlightByteBudget>,
     pub peers: Arc<RwLock<PeerDirectory>>,
     pub local_mailboxes: Arc<RwLock<BTreeSet<String>>>,
+    pub(crate) ipc_sessions: RwLock<Vec<SessionClaimV2>>,
     pub(super) mcp: RwLock<std::sync::Weak<super::mcp_http::SharedState>>,
-    pub(super) info_changed: Arc<tokio::sync::Notify>,
+    pub(crate) info_changed: Arc<tokio::sync::Notify>,
     sync_cycles: Mutex<BTreeMap<NodeName, SyncCycleProgress>>,
     next_sync_cycle_id: AtomicU64,
     snapshot_seq: AtomicU64,
@@ -451,6 +452,7 @@ impl V2DaemonRuntime {
             byte_budget: Arc::new(byte_budget),
             peers: Arc::new(RwLock::new(PeerDirectory::new())),
             local_mailboxes: Arc::new(RwLock::new(mailboxes)),
+            ipc_sessions: RwLock::new(Vec::new()),
             mcp: RwLock::default(),
             info_changed: Arc::new(tokio::sync::Notify::new()),
             sync_cycles: Mutex::new(BTreeMap::new()),
@@ -583,7 +585,7 @@ impl V2DaemonRuntime {
         *self.sse_notifier.write().unwrap_or_else(|e| e.into_inner()) = Some(notifier);
     }
 
-    pub(super) fn notify_delivery(
+    pub(crate) fn notify_delivery(
         &self,
         to: &MailboxId,
         kind: DeliverKind,
@@ -618,16 +620,31 @@ impl V2DaemonRuntime {
         notify(agent, &msg);
     }
 
-    fn with_mailboxes<T>(
+    pub(crate) fn ipc_claims(&self, now: u64) -> Vec<SessionClaimV2> {
+        self.ipc_sessions
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|c| c.expires_at > now)
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn with_mailboxes<T>(
         &self,
         now: u64,
         apply: impl FnOnce(&mut V2Store, &BTreeSet<String>) -> T,
     ) -> T {
-        let fixed = self
+        let mut fixed = self
             .local_mailboxes
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        fixed.extend(
+            self.ipc_claims(now)
+                .into_iter()
+                .map(|c| c.mailbox_id.as_str().to_owned()),
+        );
         if let Some(mcp) = self.live_mcp() {
             mcp.with_live_mailboxes(fixed, now, apply)
         } else {
@@ -644,6 +661,13 @@ impl V2DaemonRuntime {
 
     /// List leases without holding the directory lock during certificate validation.
     pub fn remote_sessions(&self, now: u64) -> Vec<(NodeName, SessionClaimV2)> {
+        self.verified_snapshots(now)
+            .into_iter()
+            .flat_map(|(n, s)| s.active_sessions.into_iter().map(move |c| (n.clone(), c)))
+            .collect()
+    }
+
+    pub(crate) fn verified_snapshots(&self, now: u64) -> Vec<(NodeName, InfoSnapshotV2)> {
         let candidates: Vec<_> = {
             let peers = self.peers.read().unwrap_or_else(|e| e.into_inner());
             peers
@@ -655,17 +679,14 @@ impl V2DaemonRuntime {
                     let deadline = snap
                         .snapshot_expires_at
                         .min(received.saturating_add(DEFAULT_INFO_SNAPSHOT_TTL_SECS));
-                    if deadline <= now
-                        || snap.active_sessions.is_empty()
-                        || signer != sha256(&p.leaf_cert_der)
-                    {
+                    if deadline <= now || signer != sha256(&p.leaf_cert_der) {
                         return None;
                     }
                     Some((
                         node.clone(),
                         p.leaf_cert_der.clone(),
                         deadline,
-                        snap.active_sessions.clone(),
+                        snap.clone(),
                     ))
                 })
                 .collect()
@@ -691,7 +712,7 @@ impl V2DaemonRuntime {
             )
         };
         let mut out = Vec::new();
-        for (node, der, deadline, claims) in candidates {
+        for (node, der, deadline, mut snap) in candidates {
             if node == local {
                 continue;
             }
@@ -702,6 +723,7 @@ impl V2DaemonRuntime {
             };
             let mut seen = BTreeSet::new();
             let mut duplicates = BTreeSet::new();
+            let claims = std::mem::take(&mut snap.active_sessions);
             for c in &claims {
                 if !seen.insert(c.mailbox_id.clone()) {
                     duplicates.insert(c.mailbox_id.clone());
@@ -716,9 +738,10 @@ impl V2DaemonRuntime {
                     && claim.mailbox_id.is_leased()
                     && !duplicates.contains(&claim.mailbox_id)
                 {
-                    out.push((node.clone(), claim));
+                    snap.active_sessions.push(claim);
                 }
             }
+            out.push((node, snap));
         }
         out
     }
@@ -801,9 +824,13 @@ impl V2DaemonRuntime {
             tags,
             fixed_mailboxes,
             active_sessions: if self.allows_outbound(Purpose::Deliver) {
-                self.live_mcp()
+                let mut sessions = self
+                    .live_mcp()
                     .map(|mcp| mcp.active_session_claims(now_unix))
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                sessions.extend(self.ipc_claims(now_unix));
+                sessions.truncate(64);
+                sessions
             } else {
                 Vec::new()
             },

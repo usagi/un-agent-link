@@ -5,6 +5,7 @@ pub mod link;
 pub mod notification;
 mod operations;
 pub mod schema;
+mod v2_ipc;
 use crate::{Error, LIFETIME, body};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
@@ -64,6 +65,7 @@ pub struct Notice {
 }
 
 pub struct Store<F> {
+    bridge: Option<std::sync::Arc<crate::v2::runtime::V2DaemonRuntime>>,
     db: Connection,
     sessions: BTreeSet<String>,
     clock: F,
@@ -95,6 +97,7 @@ impl<F: Fn() -> i64> Store<F> {
         tx.commit()?;
         let sessions: BTreeSet<_> = sessions.into_iter().map(String::from).collect();
         Ok(Self {
+            bridge: None,
             db,
             local: sessions.clone(),
             directory: Default::default(),
@@ -126,6 +129,11 @@ impl<F: Fn() -> i64> Store<F> {
     }
 
     pub fn has_retry_key(&self, sender: &str, key: &str) -> bool {
+        if let Some(rt) = &self.bridge {
+            return rt.store.lock().map_or(true,|store|store.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM retry_keys WHERE profile='signed-ipc' AND agent=? AND operation='ask' AND retry_key=? AND expires_at>?)",
+            params![sender,key,(self.clock)()],|r|r.get(0)).unwrap_or(true));
+        }
         self.db
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM consultations WHERE sender=?1 AND retry_key=?2)",
@@ -150,6 +158,9 @@ impl<F: Fn() -> i64> Store<F> {
             return Err(Error::SelfAddressed.into());
         }
         let text = body(text)?;
+        if let Some(rt) = self.bridge.clone() {
+            return self.ask_v2(&rt, sender, dest, text, key);
+        }
         let remote = !self.local.contains(dest);
         let id = self.write(|db, now| {
             if let Some(key) = key {
@@ -225,6 +236,9 @@ impl<F: Fn() -> i64> Store<F> {
     pub fn reply(&mut self, actor: &str, id: &str, text: &str) -> Result<()> {
         self.participants(actor)?;
         let text = body(text)?;
+        if let Some(rt) = self.bridge.clone() {
+            return self.reply_v2(&rt, actor, id, text);
+        }
         let local = self.local.clone();
         let leases = self.directory.leases.clone();
         let sender = self.write(|db, now| {

@@ -1933,6 +1933,14 @@ fn cluster_mcp_first_selector_releases_unused_default_without_nested_runtime() {
 
 #[test]
 fn cluster_claude_monitor_resume_and_restart() {
+    monitor_resume(false);
+}
+#[test]
+fn migrated_ipc_reconnects_and_wakes_without_replay() {
+    monitor_resume(true);
+}
+
+fn monitor_resume(migrate: bool) {
     let _lock = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = tempfile::tempdir().unwrap();
     let node = root.path().join("node");
@@ -1990,6 +1998,24 @@ fn cluster_claude_monitor_resume_and_restart() {
         a["self"]
     );
     drop(daemon);
+    if migrate {
+        let output = root.path().join("v2");
+        let out = output.to_str().unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+            .to_string();
+        run_json(&["v2", "migrate", "create", dir, out, "--mcp-port", &port]);
+        assert!(
+            Command::new(BIN)
+                .args(["v2", "migrate", "enable-ipc", dir, out])
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
     let _daemon = launch();
     wait_for_participants(&codex, &["maple-claude"], Duration::from_secs(10));
     let c = current.call_tool(2, "participants", json!({}));

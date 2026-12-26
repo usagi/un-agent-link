@@ -8,7 +8,31 @@
 2. v1 管理端末を1台選んで create を実行し、5分以内に指定した全端末から join を実行する。例の IP は管理端末の LAN アドレスに置き換える。単独なら IP と端末一覧を省く。参加端末は全員が揃うまで待つ。
 3. 全コマンドの成功と同じ cluster_id_hex を確認し、各端末で start を実行する。別端末からも doctor の信頼状態と MCP の participants、試験宛先への往復を確認してから業務を再開する。
 
+### 既存のstdio MCPと自動起床を使い続ける場合
+
+管理側と参加側で移行が成功し、全端末のクラスタIDが一致したら、停止中に各端末で以下を実行する。上記手順3の起動方法を置き換える。
+
+```text
+un-agent-link v2 migrate enable-ipc OLD OUT
+un-agent-link start --dir OLD
+un-agent-link v2 doctor --dir OUT/profile --json
+```
+
+既存のサービスが同じ `start` を実行する場合はサービスから一度だけ起動する。旧プロファイルの署名付きIPC、会話の登録情報、通知設定とClaudeの監視を使い、ネットワーク配送にはv2だけを使う。旧アプリの登録は変更しない。IPCの既存クライアントは再登録に対応していれば接続を維持できる。再登録に失敗した場合だけ作業の区切りで再読込する。起床には既存のアダプターと端末上でのアプリの対応が必要。HTTP登録への変換と併用しない。
+
+`OUT/profile` 内の通知用DBも保全する。IPCの受領はその端末での通知確認。旧版の履歴や進捗の転送は対象外。停止前に両端で残件とv2の送信待ちを確認する。復帰時は全端末を停止し、下記の `rollback` で起動先の指定も解除してから旧版に戻す。
+
+期限切れで成否不明の通知だけは、記録を照合して再送しないと判断した場合に限り、`plan`、`create`、`join` の末尾に `--hold-expired ID:ask,ID:reply` を付けられる。対象端末が示す全件を表示順に指定する。元の状態と退避DBは成否不明のまま残り、移行記録にIDと種別を保存する。期限内の残件には使えない。
+
 ## English
+
+### Keep existing stdio MCP clients and wake adapters
+
+After step 2 below succeeds everywhere, check the cluster IDs. For this mode, replace the startup in step 3 with the commands above. Run `enable-ipc` offline on each node. Start the existing service once if it already runs `start --dir OLD`. The signed local endpoint uses existing registrations, notification settings and Claude monitors. Only v2 handles network delivery. Keep the existing stdio registrations. Reload clients that cannot re-register at a work boundary. Wake requires a configured adapter and host support. Do not combine this mode with HTTP client conversion.
+
+Preserve the notification database in `OUT/profile`. IPC acknowledgements confirm local notices. Prior message history and cross-node legacy progress updates are excluded. Check pending work on both sides including the v2 outbox. Stop all nodes and run the rollback procedure below to clear the startup selection before reverting the executable.
+
+If inspection confirms that expired uncertain notices must remain on hold without replay, append `--hold-expired ID:ask,ID:reply` to plan, create or join. Supply the exact list printed on that node in order. Both the original and backup retain the unknown outcome. The migration receipt records IDs and types. Live unresolved work still blocks migration.
 
 **Offline preview.** Profile conversion, backup and enrollment are automatic. The operator controls service lifecycle and client cutover. Updating the executable alone leaves v1 active.
 
@@ -39,9 +63,9 @@ Keep OLD intact, including subdirectories. OUT/v1-backup holds top-level regular
 <details>
 <summary>MCP・復帰 / Client cutover and rollback</summary>
 
-両デーモンとアプリを止めた状態で、明示したファイルの既存登録だけを変換する。元の実行パスと設定パスが一致する場合に限る。対応名は codex、claude-code、antigravity、cursor。Claude Desktop の stdio 専用構成は対象外。diff が示す環境変数にアプリ別トークンを安全に渡せる場合だけ apply する。token issue の出力は秘密。ログに残さない。既存トークンがある場合は再発行しない。
+両デーモンとアプリを止めた状態で、明示したファイルの既存登録だけを変換する。元の実行パスと設定パスが一致する場合に限る。対応名は codex、claude-code、antigravity、cursor。Claude Desktop の stdio 専用構成は上記の enable-ipc を使う。diff が示す環境変数にアプリ別トークンを安全に渡せる場合だけ apply する。token issue の出力は秘密。ログに残さない。既存トークンがある場合は再発行しない。
 
-With both daemons and the app stopped, convert only a matching v1 registration for the same executable and profile paths. Supported dialects are codex, claude-code, antigravity and cursor. Claude Desktop stdio is excluded. Only apply if the client supports the environment variable shown by diff. Supply the per-agent bearer securely. Token issuance prints a secret. Never log it or reissue an existing token.
+With both daemons and the app stopped, convert only a matching v1 registration for the same executable and profile paths. Supported dialects are codex, claude-code, antigravity and cursor. Use enable-ipc above for Claude Desktop stdio. Only apply if the client supports the environment variable shown by diff. Supply the per-agent bearer securely. Token issuance prints a secret. Never log it or reissue an existing token.
 
 ```text
 un-agent-link v2 migrate mcp OLD OUT diff codex FILE

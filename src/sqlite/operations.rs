@@ -34,6 +34,7 @@ impl<F: Fn() -> i64> Store<F> {
         self.participants(actor)?;
         let local = self.local.clone();
         let node = self.directory.node.clone();
+        let legacy = self.bridge.is_none();
         self.write(|db, now| {
             let sender: String = db
                 .query_row(
@@ -49,7 +50,8 @@ impl<F: Fn() -> i64> Store<F> {
                 [id],
             )?;
             // A departed local lease must never turn into a network route.
-            if changed == 1
+            if legacy
+                && changed == 1
                 && !local.contains(&sender)
                 && node.is_some()
                 && directory::owner(&sender) != node.as_deref()

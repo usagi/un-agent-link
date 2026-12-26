@@ -138,7 +138,7 @@ pub struct NodeCapabilities {
 pub(super) struct Directory {
     pub node: Option<String>,
     pub owners: BTreeMap<String, String>,
-    roles: BTreeMap<String, String>,
+    pub(super) roles: BTreeMap<String, String>,
     deliveries: BTreeMap<String, String>,
     /// Local-only mapping of session address to native thread/conversation UUID.
     /// Never serialized or sent over Zenoh.
@@ -198,6 +198,7 @@ impl<F: Fn() -> i64> Store<F> {
         {
             return Err(StoreError::Conflict);
         }
+        self.reserve_ipc(address)?;
         let expires = (self.clock)().saturating_add(LEASE_SECONDS);
         self.directory.leases.insert(address.into(), expires);
         self.local.insert(address.into());
@@ -754,6 +755,9 @@ impl<F: Fn() -> i64> Store<F> {
             )
             .map_err(|_| StoreError::Rule(crate::Error::Unavailable))?;
         let now = (self.clock)();
+        if self.bridge.is_some() && !self.local.contains(&sender) {
+            return Err(crate::Error::Unavailable.into());
+        }
         let note = ProgressNote {
             message: msg.to_owned(),
             percent,

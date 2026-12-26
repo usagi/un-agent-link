@@ -19,7 +19,8 @@ use un_agent_link_protocol::{
     onboarding::{InviteAttemptLimiter, InviteMode},
 };
 
-const USAGE:&str="v2 migrate plan V1
+const USAGE:&str="v2 migrate plan V1 [--hold-expired ID:KIND,...] (same trailing option on create/join)
+v2 migrate enable-ipc V1 OUT
 v2 migrate create V1 OUT [BIND_IP:PORT MEMBER ...] [--mcp-port PORT]
 v2 migrate join V1 OUT ADMIN_IP:PORT [--mcp-port PORT]
 v2 migrate mcp V1 OUT diff|apply|restore APP FILE
@@ -33,25 +34,40 @@ fn now() -> u64 {
     crate::now() as u64
 }
 
+#[cfg(test)]
 fn check_db(path: &Path) -> Result<()> {
+    check_held(path, "")
+}
+
+fn check_held(path: &Path, held: &str) -> Result<()> {
     use un_agent_link::sqlite::schema;
     ensure!(
         schema::check(path).map_err(|_| anyhow::anyhow!("invalid v1 database"))? == schema::VERSION,
         "unsupported v1 schema"
     );
     let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let at = crate::now();
     let busy: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM consultations WHERE answer IS NULL AND expires>?1)
         OR EXISTS(SELECT 1 FROM outbox o JOIN consultations c ON c.id=o.request_id
-         WHERE o.state='uncertain' OR (c.expires>?1 AND o.kind='reply' AND o.state!='fetched'))
+         WHERE c.expires>?1 AND (o.state='uncertain' OR (o.kind='reply' AND o.state!='fetched')))
         OR EXISTS(SELECT 1 FROM transfers t JOIN consultations c ON c.id=t.request_id
          WHERE t.delivered=0 AND c.expires>?1)",
-        [crate::now()],
+        [at],
         |r| r.get(0),
     )?;
     ensure!(
         !busy,
         "resolve v1 requests, unread replies and outstanding deliveries first"
+    );
+    let mut q = db.prepare("SELECT request_id||':'||kind FROM outbox JOIN consultations ON request_id=id WHERE state='uncertain' AND expires<=? ORDER BY request_id,kind")?;
+    let ids = q
+        .query_map([at], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ensure!(
+        ids.join(",") == held,
+        "expired uncertain notifications require exact --hold-expired list after review: {}",
+        ids.join(",")
     );
     Ok(())
 }
@@ -109,7 +125,7 @@ fn options(src: &Path, node: &str) -> Result<V2InitOptions> {
     Ok(opts)
 }
 
-fn backup(src: &Path, dst: &Path) -> Result<()> {
+fn backup(src: &Path, dst: &Path, held: &str) -> Result<()> {
     fs::create_dir(dst)?;
     for e in fs::read_dir(src)? {
         let e = e?;
@@ -120,14 +136,22 @@ fn backup(src: &Path, dst: &Path) -> Result<()> {
         }
         let name = e.file_name();
         let f = name.to_string_lossy();
-        if f == "ual.lock" || matches!(f.strip_prefix(DB), Some("-wal" | "-shm" | "-journal")) {
+        // An active Claude reader holds an exclusive, empty process lock on Windows.
+        let monitor = f
+            .strip_prefix(".monitor-")
+            .and_then(|n| n.strip_suffix(".lock"))
+            .is_some_and(|n| uuid::Uuid::parse_str(n).is_ok());
+        if monitor
+            || f == "ual.lock"
+            || matches!(f.strip_prefix(DB), Some("-wal" | "-shm" | "-journal"))
+        {
             continue;
         }
         let dest = dst.join(&name);
         if f == DB {
             let db = Connection::open_with_flags(e.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             db.backup("main", &dest, None)?;
-            check_db(&dest)?;
+            check_held(&dest, held)?;
         } else {
             let mut out = fs::File::create_new(&dest)?;
             std::io::copy(&mut fs::File::open(e.path())?, &mut out)?;
@@ -505,6 +529,7 @@ fn reconcile(db: &Connection, args: &[&str]) -> Result<()> {
 }
 
 enum Offline<'a> {
+    Enable,
     Client(&'a [&'a str]),
     List,
     Rollback(&'a [&'a str]),
@@ -540,7 +565,20 @@ fn offline(src: &Path, out: &Path, action: Offline<'_>) -> Result<()> {
             "v1 changed since migration"
         );
     }
+    let held = receipt["held_expired"].as_str().unwrap_or("");
+    if src.join(DB).try_exists()? {
+        check_held(&src.join(DB), held)?;
+    }
+    let active = src.join(".v2-active");
+    if active.try_exists()? {
+        ensure!(
+            active.symlink_metadata()?.is_file()
+                && fs::canonicalize(fs::read_to_string(&active)?)? == out.canonicalize()?,
+            "different active migration"
+        );
+    }
     if let Offline::Client(args) = action {
+        ensure!(!active.try_exists()?, "IPC uses existing MCP registrations");
         return client_registration(src, out, &cfg, args);
     }
     let db = Connection::open_with_flags(p.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -558,6 +596,29 @@ fn offline(src: &Path, out: &Path, action: Offline<'_>) -> Result<()> {
         ),
         "unknown database trust state"
     );
+    if matches!(action, Offline::Enable) {
+        for app in ["codex", "claude", "antigravity", "cursor"] {
+            ensure!(
+                !out.join(format!("mcp-{app}")).try_exists()?,
+                "restore client registration first"
+            );
+        }
+        ensure!(!active.try_exists()?, "already enabled");
+        // Provision the notice journal before exposing the switch. Never silently
+        // re-create it on restart: that could replay already claimed wake-ups.
+        let journal = p.root().join(DB);
+        let fixed = cfg
+            .fixed_mailboxes
+            .iter()
+            .map(|a| format!("{}-{a}", cfg.node_name))
+            .collect::<Vec<_>>();
+        un_agent_link::sqlite::Store::open(journal, fixed.iter().map(String::as_str), crate::now)
+            .map_err(|_| anyhow::anyhow!("cannot provision notification journal"))?;
+        let abs = out.canonicalize()?;
+        let path = abs.to_str().context("non UTF-8 output path")?;
+        write_private(&active, path.as_bytes(), false)?;
+        return Ok(());
+    }
     if !initialized || trust != "healthy" {
         eprintln!(
             "v2 history may be incomplete (initialized={initialized}, trust={trust}); verify separate records and peer receipts"
@@ -591,6 +652,9 @@ fn offline(src: &Path, out: &Path, action: Offline<'_>) -> Result<()> {
         |r| r.get(0),
     )?;
     ensure!(!busy, "resolve v2 work before rollback");
+    if active.try_exists()? {
+        check_held(&p.root().join(DB), "")?;
+    }
     // Closed requests can retain an ambiguous delivery state after expiry. Require
     // exact per-request reconciliation without rewriting history or resending.
     // Even a healthy, recent database can have been recreated or restored from
@@ -608,11 +672,46 @@ fn offline(src: &Path, out: &Path, action: Offline<'_>) -> Result<()> {
             .and_then(|(id, _, _)| RevocationList::load(src, &id))
             .is_ok_and(|r| !r.is_some_and(|l| l.nodes.contains(&cfg.node_name)));
     fs::rename(p.config_path(), dest)?;
+    if active.try_exists()? {
+        fs::remove_file(active)?;
+    }
     println!(
         "{}",
         json!({"retired":cfg.node_name,"v1_credentials_valid":ready,"next":"Check credentials on every node before v1 restart. Renew expired certificates first. Do not replay messages."})
     );
     Ok(())
+}
+
+pub(crate) fn active_profile(src: &Path) -> Result<Option<PathBuf>> {
+    let active = src.join(".v2-active");
+    let meta = match active.symlink_metadata() {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(meta.is_file() && meta.len() <= 32768, "invalid v2 switch");
+    let dir = PathBuf::from(fs::read_to_string(active)?);
+    ensure!(dir.is_absolute(), "invalid v2 switch path");
+    let p = V2ProfileDir::new(dir.join("profile"));
+    let cfg = v2::V2NodeConfig::load(&p.config_path())?;
+    let receipt: Value = serde_json::from_slice(&fs::read(dir.join("migration.json"))?)?;
+    ensure!(
+        receipt["cluster_id_hex"] == cfg.cluster_id_hex
+            && receipt["node_name"] == cfg.node_name
+            && read_cluster_meta(src)?.1 == cfg.node_name,
+        "v2 switch identity mismatch"
+    );
+    for name in ["ca.pem", "node.pem", "authorized.json"] {
+        ensure!(
+            fs::read(src.join(name))? == fs::read(dir.join("v1-backup").join(name))?,
+            "v1 identity changed"
+        );
+    }
+    ensure!(
+        p.root().join(DB).symlink_metadata()?.is_file(),
+        "missing notification journal"
+    );
+    Ok(Some(p.root().to_owned()))
 }
 
 pub fn run(args: &[&str]) -> Result<()> {
@@ -641,8 +740,23 @@ pub fn run(args: &[&str]) -> Result<()> {
     ] {
         ensure!(!src.join(name).try_exists()?, "unfinished v1 operation");
     }
-    if src.join(DB).try_exists()? {
-        check_db(&src.join(DB))?;
+    let (rest, held) = match rest {
+        [xs @ .., "--hold-expired", ids] if matches!(*op, "create" | "join" | "plan") => (xs, *ids),
+        _ => (rest, ""),
+    };
+    if matches!(*op, "create" | "join" | "plan") {
+        ensure!(
+            !src.join(".v2-active").try_exists()?,
+            "already switched to v2"
+        );
+        if src.join(DB).try_exists()? {
+            check_held(&src.join(DB), held)?;
+        } else {
+            ensure!(held.is_empty(), "no database");
+        }
+    }
+    if let ("enable-ipc", [out]) = (*op, rest) {
+        return offline(&src, Path::new(out), Offline::Enable);
     }
     if let ("unresolved", [out]) = (*op, rest) {
         return offline(&src, Path::new(out), Offline::List);
@@ -735,7 +849,7 @@ pub fn run(args: &[&str]) -> Result<()> {
     builder
         .create(out)
         .context("use a new migration directory")?;
-    backup(&src, &out.join("v1-backup"))?;
+    backup(&src, &out.join("v1-backup"), held)?;
     let pending = out.join("pending");
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -756,7 +870,7 @@ pub fn run(args: &[&str]) -> Result<()> {
         .context("migration timed out; do not start any partial profiles")?
     })?;
     let (cfg, _, _) = v2::load_v2_identity_and_store(&pending, now())?;
-    let receipt = json!({"created_at":now(),"node_name":cfg.node_name,"cluster_id_hex":cfg.cluster_id_hex,"agents":cfg.fixed_mailboxes,"next":"Compare cluster IDs on all nodes, then v2 start --dir OUT/profile. Use v2 migrate mcp V1 OUT diff before editing clients. No services, wake hooks or client files changed."});
+    let receipt = json!({"held_expired":held,"created_at":now(),"node_name":cfg.node_name,"cluster_id_hex":cfg.cluster_id_hex,"agents":cfg.fixed_mailboxes,"next":"Compare cluster IDs on all nodes, then v2 start --dir OUT/profile. Use v2 migrate mcp V1 OUT diff before editing clients. No services, wake hooks or client files changed."});
     write_private(
         &out.join("migration.json"),
         &serde_json::to_vec_pretty(&receipt)?,
@@ -1275,6 +1389,52 @@ mod tests {
             &key,
         ])
         .unwrap();
+    }
+
+    #[test]
+    fn migration_expired_notice_hold_is_exact_and_never_replays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let v1 = tmp.path().join("old");
+        let out = tmp.path().join("migration");
+        make(&v1, "oak");
+        let src = v1.to_str().unwrap();
+        let dst = out.to_str().unwrap();
+        let mut store = Store::open(v1.join(DB), ["first", "second"], crate::now).unwrap();
+        let id = store.ask("first", "second", "synthetic", None).unwrap();
+        drop(store);
+        let db = Connection::open(v1.join(DB)).unwrap();
+        db.execute("UPDATE outbox SET state='uncertain'", [])
+            .unwrap();
+        let key = format!("{id}:ask");
+        let create = ["create", src, dst, "--hold-expired", &key];
+        assert!(run(&create).is_err());
+        db.execute("UPDATE consultations SET expires=1", [])
+            .unwrap();
+        drop(db);
+        assert!(run(&["create", src, dst]).is_err());
+        assert!(run(&["create", src, dst, "--hold-expired", &format!("{id}:reply")]).is_err());
+        run(&create).unwrap();
+        run(&["enable-ipc", src, dst]).unwrap();
+        assert!(v1.join(".v2-active").is_file());
+        let profile = active_profile(&v1).unwrap().unwrap();
+        let journal = profile.join(DB);
+        let saved = profile.join("saved");
+        fs::rename(&journal, &saved).unwrap();
+        assert!(active_profile(&v1).is_err());
+        fs::rename(saved, journal).unwrap();
+        assert!(run(&["plan", src]).is_err());
+        run(&["rollback", src, dst, "--history-reviewed"]).unwrap();
+        assert!(!v1.join(".v2-active").exists());
+        for path in [v1, out.join("v1-backup")] {
+            let db = Connection::open(path.join(DB)).unwrap();
+            assert_eq!(
+                db.query_row("SELECT state FROM outbox WHERE request_id=?", [&id], |r| {
+                    r.get::<_, String>(0)
+                })
+                .unwrap(),
+                "uncertain"
+            );
+        }
     }
 
     #[test]

@@ -187,6 +187,10 @@ impl<F: Fn() -> i64> Store<F> {
                 None,
             );
         }
+        let mut value = value;
+        if self.bridge.is_some() {
+            value["protocol"] = json!(2);
+        }
         Ok(value)
     }
 }
