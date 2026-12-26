@@ -647,6 +647,15 @@ pub struct ProfileLock {
     profile_root: PathBuf,
 }
 
+#[cfg(target_os = "linux")]
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        // A concurrent fork may retain a duplicate descriptor until exec.
+        // Release flock at the end of this guard's lifetime even in that window.
+        let _ = self._file.unlock();
+    }
+}
+
 impl ProfileLock {
     /// Root profile directory bound to this exclusive lock.
     pub fn profile_root(&self) -> &Path {
@@ -7025,5 +7034,31 @@ mod readiness_transport_tests {
             now + 1,
         );
         assert!(!readiness.is_ready(&store, &active, now + 1));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod profile_lock_tests {
+    use super::*;
+
+    #[test]
+    fn profile_lock_releases_at_shutdown_even_with_an_inherited_descriptor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = V2ProfileDir::new(tmp.path());
+        let owner = try_acquire_profile_lock(&profile).unwrap();
+        // A concurrent fork keeps the open file description until exec.
+        let duplicate = owner._file.try_clone().unwrap();
+        assert!(matches!(
+            try_acquire_profile_lock(&profile),
+            Err(V2DaemonError::AlreadyRunning(_))
+        ));
+        drop(owner);
+        let next = try_acquire_profile_lock(&profile).unwrap();
+        drop(duplicate);
+        assert!(matches!(
+            try_acquire_profile_lock(&profile),
+            Err(V2DaemonError::AlreadyRunning(_))
+        ));
+        drop(next);
     }
 }
