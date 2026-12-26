@@ -78,6 +78,10 @@ pub(super) const INP_MCP_FILE: Id = 402;
 pub(super) const TBL_MCP_PREVIEW: Id = 403;
 pub(super) const ACT_MCP_APPLY: Id = 404;
 pub(super) const ACT_MCP_REMOVE: Id = 405;
+#[cfg(windows)]
+pub(super) const WAKE_ON: Id = 407;
+#[cfg(windows)]
+pub(super) const WAKE_OFF: Id = 408;
 pub(super) const ACT_COPY_SNIPPET: Id = 406;
 const APP_ROW_BASE: Id = 450;
 
@@ -173,6 +177,8 @@ pub(super) enum Job {
     Resume,
     Unresolved,
     McpApply,
+    #[cfg(windows)]
+    ClaudeWake(bool),
     McpRemove,
     RenewCerts,
     ServiceToggle,
@@ -211,6 +217,8 @@ enum ReplyPayload {
     WaitingConfirm(String),
     Unresolved(Value),
     McpApplied,
+    #[cfg(windows)]
+    ClaudeWake(bool),
     McpRemoved,
     ActivityTick(Option<Value>),
     IntakeToggled(Value),
@@ -1750,6 +1758,28 @@ impl Model {
                 true,
                 can_apply,
             ),
+            #[cfg(windows)]
+            action_ctl(
+                WAKE_ON,
+                if ja {
+                    "Claude 全会話の自動起床を有効化（モデル使用）"
+                } else {
+                    "Enable Claude wake for all chats (uses credits)"
+                },
+                false,
+                self.selected_app == "claude" && can_remove,
+            ),
+            #[cfg(windows)]
+            action_ctl(
+                WAKE_OFF,
+                if ja {
+                    "Claude 全会話の自動起床を解除"
+                } else {
+                    "Disable Claude wake for all chats"
+                },
+                false,
+                self.selected_app == "claude" && !self.busy,
+            ),
             action_ctl(ACT_MCP_REMOVE, self.t("removeMcp"), false, can_remove),
             action_ctl(
                 ACT_COPY_SNIPPET,
@@ -2062,6 +2092,15 @@ impl Model {
             ACT_MCP_REMOVE,
             state::can_remove_mcp(&self.mcp_preview.status, self.busy),
         );
+        #[cfg(windows)]
+        {
+            form.set_enabled(
+                WAKE_ON,
+                self.selected_app == "claude"
+                    && state::can_remove_mcp(&self.mcp_preview.status, self.busy),
+            );
+            form.set_enabled(WAKE_OFF, self.selected_app == "claude" && !self.busy);
+        }
         form.set_enabled(ACT_COPY_SNIPPET, !self.mcp_preview.copy_snippet.is_empty());
     }
 
@@ -2244,6 +2283,16 @@ impl Model {
                 self.mcp_preview = self.compute_mcp_preview();
                 self.info = Some((Severity::Success, self.t("added").into()));
             }
+            #[cfg(windows)]
+            Ok(ReplyPayload::ClaudeWake(enabled)) => {
+                let msg = match (self.lang == Lang::Ja, enabled) {
+                    (true, true) => "自動起床を有効にした。Claude Desktop を再起動してください。",
+                    (true, false) => "自動起床を解除した。Claude Desktop を再起動してください。",
+                    (false, true) => "Wake enabled. Restart Claude Desktop.",
+                    (false, false) => "Wake disabled. Restart Claude Desktop.",
+                };
+                self.info = Some((Severity::Success, msg.into()));
+            }
             Ok(ReplyPayload::McpRemoved) => {
                 self.refresh_mcp_statuses();
                 self.mcp_preview = self.compute_mcp_preview();
@@ -2354,6 +2403,14 @@ fn busy_message(job: Job, lang: Lang) -> &'static str {
                 "端末を承認しています..."
             } else {
                 "Approving device..."
+            }
+        }
+        #[cfg(windows)]
+        Job::ClaudeWake(_) => {
+            if ja {
+                "自動起床の設定中…"
+            } else {
+                "Updating Claude wake…"
             }
         }
         Job::McpApply | Job::McpRemove => {
@@ -2510,6 +2567,10 @@ fn spawn_job(job: Job, m: &mut Model, reply: ReplySender) {
                 .map_err(|e| e.to_string()),
             Job::Unresolved => cluster::fetch_unresolved(&dir)
                 .map(ReplyPayload::Unresolved)
+                .map_err(|e| e.to_string()),
+            #[cfg(windows)]
+            Job::ClaudeWake(on) => mcp_register::desktop_wake(&dir, if on { "on" } else { "off" })
+                .map(ReplyPayload::ClaudeWake)
                 .map_err(|e| e.to_string()),
             Job::McpApply => {
                 if draft.mcp_file.is_empty() {
@@ -2934,6 +2995,21 @@ mod tests {
         let f = m.build_apps_form();
         assert!(!f.enabled(ACT_MCP_APPLY));
         assert!(f.enabled(ACT_MCP_REMOVE));
+        #[cfg(windows)]
+        {
+            let mut form = f;
+            assert!(!form.enabled(WAKE_ON) && !form.enabled(WAKE_OFF));
+            m.selected_app = "claude";
+            mcp_register::change(&dir, "cursor", "remove", &cfg).unwrap();
+            mcp_register::change(&dir, "claude", "apply", &cfg).unwrap();
+            m.sync_apps_form(&mut form);
+            assert!(form.enabled(WAKE_ON) && form.enabled(WAKE_OFF));
+            m.busy = true;
+            m.sync_apps_form(&mut form);
+            assert!(!form.enabled(WAKE_ON) && !form.enabled(WAKE_OFF));
+            m.busy = false;
+            m.selected_app = "cursor";
+        }
 
         // Conflict
         std::fs::write(

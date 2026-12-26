@@ -2035,6 +2035,27 @@ fn cluster_claude_monitor_resume_and_restart() {
         rx.recv_timeout(Duration::from_secs(3)),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout)
     ));
+    // The MCP client and the original reader must both survive a missing IPC
+    // endpoint for longer than a full poll interval. Neither is relaunched.
+    drop(_daemon);
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(monitor.0.try_wait().unwrap().is_none());
+    let _restarted = launch();
+    wait_for_participants(&codex, &["maple-claude"], Duration::from_secs(10));
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let live = current.call_tool(31, "participants", json!({}));
+        assert_eq!(live["self"], a["self"]);
+        if live["delivery"] == "auto" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "reader did not reconnect");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(matches!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
     drop(monitor);
     std::thread::sleep(Duration::from_secs(7));
     assert_eq!(

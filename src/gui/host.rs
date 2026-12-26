@@ -543,6 +543,10 @@ impl App {
                 self.request_redraw();
             }
             Outcome::Activate(ACT_UNRESOLVED) => self.start_job(Job::Unresolved),
+            #[cfg(windows)]
+            Outcome::Activate(super::WAKE_ON) => self.start_job(Job::ClaudeWake(true)),
+            #[cfg(windows)]
+            Outcome::Activate(super::WAKE_OFF) => self.start_job(Job::ClaudeWake(false)),
             Outcome::Activate(ACT_MCP_APPLY) => {
                 if let Some(f) = self.root.field(INP_MCP_FILE) {
                     self.model.mcp_file_path = f.value().to_owned();

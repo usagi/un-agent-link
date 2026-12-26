@@ -76,6 +76,20 @@
 古い版では判定できないことがある。会話 ID が同じならバナーを復元できる。同時接続中の宛先は奪わない。
 共有プロセスでは引き続き毎回同じ `as_session` を使う。
 
+**Windows の Claude Desktop（Code タブ）**
+
+1. 通常の Claude MCP を登録し、Channels と他の起床プラグインはオフにする。
+2. アプリ一覧で Claude を選び「Claude 全会話の自動起床を有効化」を押す。モデル利用料が発生し得る。
+3. 作業を終えて Claude Desktop を通常終了し、再起動して会話を開く。既存・新規とも `participants` の `delivery=auto` と試験依頼の受領を確認する。
+
+同じ画面から解除できる。CLI は `un-agent-link.exe claude-wake on`、確認は `status`、解除は `off`。独自の AgentLink 設定先は末尾に `--dir DIR` を付ける。
+ユーザー共通の `~/.claude/settings.json`（指定時は `CLAUDE_CONFIG_DIR` 配下）の SessionStart と Stop から本体を直接呼ぶ。PowerShell は不要。実行ファイルを移動する前に元の配置から解除する。
+会話プロセスが終了すると監視も終わる。閉じたアプリや未読込の会話は起動しない。監視のタイムアウト（24時間）や中断後は会話を開き直して受信箱も確認する。
+
+待機中に Windows の IPC がタイムアウトしても、監視は接続を再試行する。応答が途切れて6秒経過すると一時的に `inbox_only` になる。接続復帰後に `auto` に戻ることを確認する。連続30回の失敗や認証エラーで監視が終了したら、会話を開き直す。受領が不明な通知は自動再送しない。
+
+**その他の Claude Code 環境**
+
 Claude Code の通常の MCP に [任意の起床プラグイン](../integrations/claude-monitor/README.md) を追加できる。
 Channels はオフにし、信頼できる起動環境で `UAL_MONITOR_BIN` に実行ファイル、`UAL_MONITOR_CONFIG` に同じ claude.json の絶対パスを設定する。
 プラグインを読み込み、会話開始後に `delivery=auto` と試験依頼の受領を確認する。

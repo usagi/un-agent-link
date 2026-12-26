@@ -1,5 +1,19 @@
 #![cfg_attr(all(windows, feature = "gui"), windows_subsystem = "windows")]
 mod adapters;
+#[cfg(windows)]
+mod claude_owner;
+#[cfg(windows)]
+fn claude_settings_dir() -> Result<std::path::PathBuf, String> {
+    let p = env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|h| h.join(".claude")))
+        .ok_or("Claude settings directory unavailable")?;
+    if !p.is_absolute() {
+        return Err("expected absolute Claude settings directory".into());
+    }
+    Ok(p)
+}
 #[cfg(all(feature = "zenoh", any(unix, windows)))]
 mod cluster;
 #[cfg(any(unix, windows))]
@@ -272,6 +286,17 @@ fn run(args: &[&str]) -> Result<(), String> {
     } else {
         args
     };
+    #[cfg(all(windows, feature = "zenoh"))]
+    if let ["claude-wake", op, rest @ ..] = args {
+        let dir = match rest {
+            [] => cluster::default_dir().map_err(|e| e.to_string())?,
+            ["--dir", d] => std::path::PathBuf::from(d),
+            _ => return Err("claude-wake on|off|status [--dir DIR]".into()),
+        };
+        let enabled = mcp_register::desktop_wake(&dir, op).map_err(|e| e.to_string())?;
+        println!("{}", json!({"claude_desktop_wake":enabled}));
+        return Ok(());
+    }
     if let ["v2", rest @ ..] = args {
         return un_agent_link::v2::run_v2_cli(rest);
     }
@@ -350,6 +375,8 @@ un-agent-link artifact send NODE REQUEST_ID FILE [--dir DIR] | artifact list [RE
         );
         #[cfg(all(feature = "gui", target_os = "linux"))]
         println!("un-agent-link --export-desktop NEW_DIR");
+        #[cfg(all(windows, feature = "zenoh"))]
+        println!("un-agent-link claude-wake on|off|status [--dir DIR]");
         println!("un-agent-link v2 init|invite|join|start|doctor|token|mcp|revoke|ca [OPTIONS]");
         println!("{USAGE}");
         println!("un-agent-link --rehearse ({})", i18n::tr("rehearse"));
@@ -589,8 +616,11 @@ fn execute(
         }
     };
     #[cfg(any(unix, windows))]
-    if command == ["claude-monitor"] || command == ["claude-rewake"] {
-        let once = command == ["claude-rewake"];
+    if command == ["claude-monitor"]
+        || command == ["claude-rewake"]
+        || (cfg!(windows) && command == ["claude-desktop-rewake"])
+    {
+        let once = command != ["claude-monitor"];
         use std::io::Write;
         let Backend::Socket(path, key) = &backend else {
             return Err("monitor requires signed IPC".into());
@@ -601,6 +631,15 @@ fn execute(
             .filter(|id| !id.is_nil())
             .ok_or("missing Claude Code session")?
             .to_string();
+        #[cfg(windows)]
+        let owner = if command == ["claude-desktop-rewake"] {
+            let Some(owner) = claude_owner::Owner::find(&thread_id)? else {
+                return Ok(());
+            };
+            Some(owner)
+        } else {
+            None
+        };
         // SessionStart and Stop may overlap. Never run two readers for one session.
         let lock_path = path.with_file_name(format!(".monitor-{thread_id}.lock"));
         let lock = std::fs::File::options()
@@ -609,7 +648,21 @@ fn execute(
             .truncate(false)
             .open(lock_path)
             .map_err(|_| "monitor lock unavailable")?;
-        match lock.try_lock() {
+        let acquired = lock.try_lock();
+        #[cfg(windows)]
+        let acquired = {
+            let mut result = acquired;
+            for _ in 0..3 {
+                if !matches!(result, Err(std::fs::TryLockError::WouldBlock))
+                    || !owner.as_ref().is_some_and(|o| o.alive(100))
+                {
+                    break;
+                }
+                result = lock.try_lock();
+            }
+            result
+        };
+        match acquired {
             Ok(()) => (),
             Err(std::fs::TryLockError::WouldBlock) if once => return Ok(()),
             Err(_) => return Err("monitor already active or lock unavailable".into()),
@@ -628,9 +681,17 @@ fn execute(
         };
         let mut missing = 0;
         loop {
+            #[cfg(windows)]
+            if owner.as_ref().is_some_and(|o| !o.alive(0)) {
+                return Ok(());
+            }
             match monitor(None) {
                 Ok((serde_json::Value::Bool(false), _)) => missing += 1,
                 Ok((value, _)) if !value.is_null() => {
+                    #[cfg(windows)]
+                    if owner.as_ref().is_some_and(|o| !o.alive(0)) {
+                        return Err("Claude closed during notification".into());
+                    }
                     missing = 0;
                     let n: un_agent_link::sqlite::Notice =
                         serde_json::from_value(value).map_err(|_| "invalid notification")?;
@@ -649,11 +710,27 @@ fn execute(
                     }
                 }
                 Ok(_) => missing = 0,
+                // Only poll again before emitting a notice. A lost claim stays
+                // uncertain in SQLite; confirmation errors above are terminal.
+                #[cfg(windows)]
+                Err(e) if claude_owner::transport_failure(&e) => {
+                    if missing >= 29 {
+                        return Err(e);
+                    }
+                    missing += 1;
+                }
                 Err(e) if e == "daemon unavailable" => missing += 1,
                 Err(e) => return Err(e),
             }
             if missing >= 30 {
                 return Err("no unique live Claude session".into());
+            }
+            #[cfg(windows)]
+            if let Some(o) = &owner {
+                if !o.alive(2000) {
+                    return Ok(());
+                }
+                continue;
             }
             std::thread::sleep(Duration::from_secs(2));
         }
@@ -1344,6 +1421,7 @@ fn main() -> ExitCode {
                     _,
                     "mcp"
                         | "mcp-watch"
+                        | "claude-desktop-rewake"
                         | "claude-rewake"
                         | "claude-monitor"
                         | "claude-channel"

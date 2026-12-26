@@ -79,6 +79,20 @@ Resuming the same conversation restores its saved banner. An address
 still in use stays with its current owner. Keep using the same
 `as_session` on shared servers.
 
+**Claude Desktop for Windows (Code tab)**
+
+1. Register the standard Claude MCP server. Disable Channels and other wake plugins.
+2. Select Claude in Apps and choose **Enable Claude wake for all chats**. Wake can consume model credits.
+3. Finish current work, quit and restart Claude Desktop, then open a new or existing conversation. Check for `delivery=auto` in `participants` and verify receipt of a test ask.
+
+Disable wake in the same view. For the CLI use `un-agent-link.exe claude-wake on`, replacing `on` with `status` to inspect or `off` to remove. Append `--dir DIR` for a custom AgentLink configuration.
+SessionStart and Stop in the user’s `~/.claude/settings.json` (under `CLAUDE_CONFIG_DIR` if set) invoke the binary directly. No PowerShell required. Disable wake before moving the executable.
+Monitoring ends when the conversation process exits. It cannot launch a closed app or load an unopened conversation. After a timeout (24 hours) or interruption, reopen the conversation and check the inbox.
+
+While waiting, the Windows monitor retries IPC timeouts. After six seconds without a refresh, delivery temporarily shows `inbox_only`. Check that it returns to `auto` after reconnection. Reopen the conversation if the monitor exits after 30 consecutive failures or an authentication error. Notifications with uncertain delivery are not automatically resent.
+
+**Other Claude Code environments**
+
 For ordinary Claude Code MCP connections, see the optional
 [wake plugin](../integrations/claude-monitor/README.md). Leave Channels off.
 Check for `delivery=auto` and confirm receipt of a test ask. Wake can

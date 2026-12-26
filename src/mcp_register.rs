@@ -6,6 +6,10 @@ use serde_json::{Value, json, value::RawValue};
 use std::{collections::BTreeMap, fs, io::Write, path::Path};
 use toml_edit::DocumentMut;
 
+#[cfg(any(windows, test))]
+mod desktop;
+#[cfg(windows)]
+pub use desktop::desktop_wake;
 const SERVER_NAME: &str = "un-agent-link";
 
 type Fields = BTreeMap<String, Box<RawValue>>;
