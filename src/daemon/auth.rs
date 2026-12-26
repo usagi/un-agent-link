@@ -389,6 +389,15 @@ impl Registry {
         }
     }
 
+    // Cluster sessions derive from the local fixed mailbox. Keep channel
+    // access scoped to live Claude sessions, never the fixed mailbox itself.
+    #[cfg(feature = "zenoh")]
+    pub(super) fn enable_cluster_claude_channel(&mut self, node: &str) {
+        if self.has_fixed(&format!("{node}-claude")) && !self.native_apps.contains("claude") {
+            self.channel_apps.insert("claude".to_owned());
+        }
+    }
+
     pub fn enable_app_channel(&mut self, app: String) -> bool {
         self.apps.contains_key(&app)
             && !self.native_apps.contains(&app)

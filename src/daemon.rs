@@ -358,6 +358,10 @@ pub async fn serve(
             None,
             None,
         );
+        #[cfg(feature = "zenoh")]
+        if crate::mcp_register::read_channel_enabled(dir) {
+            registry.enable_cluster_claude_channel(&node);
+        }
         registry.enable_saved_sessions(dir, &mut store);
     }
     let has_saved = cluster_dir.is_some();

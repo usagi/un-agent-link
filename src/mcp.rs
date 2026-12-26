@@ -1017,6 +1017,32 @@ impl ServerHandler for Server {
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        guard_tool(self.run_tool(request, ctx)).await
+    }
+}
+
+// Keep polling in the request task so cancellation still drops the future.
+// A panic must not escape rmcp's request handler and strand its JSON-RPC id.
+async fn guard_tool<T>(task: impl Future<Output = Result<T, ErrorData>>) -> Result<T, ErrorData> {
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind},
+        task::Poll,
+    };
+    let mut task = std::pin::pin!(task);
+    std::future::poll_fn(|cx| {
+        catch_unwind(AssertUnwindSafe(|| task.as_mut().poll(cx))).unwrap_or_else(|_| {
+            Poll::Ready(Err(ErrorData::internal_error("MCP tool failed", None)))
+        })
+    })
+    .await
+}
+
+impl Server {
+    async fn run_tool(
+        &self,
+        request: CallToolRequestParams,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
         let mut args = request.arguments.unwrap_or_default();
         if let Some(session) = &self.session
             && args.remove("session").as_ref().and_then(Value::as_str) != Some(session.as_str())
@@ -1047,7 +1073,20 @@ impl ServerHandler for Server {
         #[cfg(any(unix, windows))]
         let target_slot = match &self.backend {
             SessionBackend::Dynamic(pool) => {
-                match pool.resolve_slot(as_session.as_deref(), &call, new_session) {
+                // Replacing an unused default can issue synchronous Leave IPC.
+                // On Windows this drives its own named-pipe runtime.
+                let resolver = pool.clone();
+                let op = call.clone();
+                let cancel = ctx.ct.clone();
+                let resolved = tokio::task::spawn_blocking(move || {
+                    if cancel.is_cancelled() {
+                        return Err("cancelled".to_owned());
+                    }
+                    resolver.resolve_slot(as_session.as_deref(), &op, new_session)
+                })
+                .await
+                .map_err(|_| ErrorData::internal_error("session worker failed", None))?;
+                match resolved {
                     Ok(slot) => Some((pool.clone(), slot)),
                     Err(err) => return Ok(failure(&err)),
                 }
@@ -1242,6 +1281,69 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn tool_panic_returns_json_rpc_error_and_next_call_works() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        struct Mock;
+        impl ServerHandler for Mock {
+            async fn call_tool(
+                &self,
+                request: CallToolRequestParams,
+                _ctx: RequestContext<RoleServer>,
+            ) -> Result<CallToolResponse, ErrorData> {
+                guard_tool(async {
+                    tokio::task::yield_now().await;
+                    if request.name == "fault" {
+                        panic!("private panic detail");
+                    }
+                    Ok(CallToolResult::success(vec![]).into())
+                })
+                .await
+            }
+        }
+
+        let (client, server) = tokio::io::duplex(8192);
+        let worker = tokio::spawn(async move {
+            Mock.serve(tokio::io::split(server))
+                .await
+                .unwrap()
+                .waiting()
+                .await
+                .unwrap();
+        });
+        let (reader, mut writer) = tokio::io::split(client);
+        let mut lines = BufReader::new(reader).lines();
+        for msg in [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"fault"}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ok"}}),
+        ] {
+            writer
+                .write_all(format!("{msg}\n").as_bytes())
+                .await
+                .unwrap();
+            if msg.get("id").is_none() {
+                continue;
+            }
+            let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let response: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(response["id"], msg["id"]);
+            if msg["id"] == 2 {
+                assert_eq!(response["error"]["code"], -32603);
+                assert!(!line.contains("private"));
+            } else {
+                assert!(response.get("result").is_some());
+            }
+        }
+        writer.shutdown().await.unwrap();
+        worker.await.unwrap();
+    }
 
     #[cfg(any(unix, windows))]
     #[test]

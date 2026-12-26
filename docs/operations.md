@@ -65,6 +65,10 @@ On Windows, `[notifications.codex]` also supports optional idle desktop wake via
 
 MCP sessions pass their own `thread_id` (UUID) via `announce` (or automatically from `UAL_THREAD_ID`, `CODEX_THREAD_ID`, or `ANTIGRAVITY_CONVERSATION_ID`). CLI fixed mailboxes can bind a local UUID the same way with `announce "Banner" --thread <UUID>`. Thread UUIDs never leave the local machine; remote peers see only `delivery: "auto"` or `"inbox_only"`.
 
+An unbound Codex session can receive messages via `inbox` while showing `inbox_only`. Bind only the current conversation's own UUID. Never copy a thread ID from another session to make the indicator change.
+
+Claude uses ordinary MCP polling by default. For a client that explicitly supports and accepts Claude Channels, set `claude_channel = true` in the existing `[notifications]` section, restart the daemon, regenerate the Claude MCP entry with `un-agent-link mcp print --as claude`, and reload that entry. Check that the command ends in `claude-channel`. Test a dedicated session before relying on wake. A server notification alone cannot confirm that the client started a turn. To revert, restore the previous entry and setting and restart both components.
+
 Banners and local `thread_id` bindings persist locally in `<profile>/saved-sessions.json` across daemon updates and agent app/MCP restarts until explicitly cleared with `announce("")` (MCP) or `announce --clear` (CLI).
 
 When reading a request from the CLI, add `--compact` to omit echoing the long question body both while waiting and once answered:

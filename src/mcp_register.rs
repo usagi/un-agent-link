@@ -210,7 +210,7 @@ fn toml_edit_server(
     Ok(Some(doc.to_string()))
 }
 
-fn read_channel_enabled(dir: &Path) -> bool {
+pub(crate) fn read_channel_enabled(dir: &Path) -> bool {
     let toml_path = dir.join("config.toml");
     if toml_path.is_file() {
         return fs::read_to_string(&toml_path)

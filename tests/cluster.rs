@@ -869,8 +869,12 @@ struct McpClient {
 
 impl McpClient {
     fn spawn(cfg: &Path) -> Self {
+        Self::spawn_mode(cfg, "mcp")
+    }
+
+    fn spawn_mode(cfg: &Path, mode: &str) -> Self {
         let mut child = Command::new(BIN)
-            .args(["--config", cfg.to_str().unwrap(), "mcp"])
+            .args(["--config", cfg.to_str().unwrap(), mode])
             .env_remove("UAL_THREAD_ID")
             .env_remove("CODEX_THREAD_ID")
             .env_remove("ANTIGRAVITY_CONVERSATION_ID")
@@ -1800,4 +1804,125 @@ fn cluster_shared_mcp_multiplexes_conversations_without_collision() {
     assert_eq!(rest_d["self"], addr_d);
     assert_eq!(rest_d["banner"], "Chat D");
     mcp2.close();
+}
+
+#[test]
+fn cluster_claude_channel_requires_opt_in_and_only_pushes_notice() {
+    let _lock = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tempfile::tempdir().unwrap();
+    let node = root.path().join("node");
+    let dir = node.to_str().unwrap();
+    run_json(&[
+        "init",
+        "--dir",
+        dir,
+        "--name",
+        "oak",
+        "--listen",
+        "tls/127.0.0.1:0",
+        "--multicast-interface",
+        LOOPBACK_IFACE,
+    ]);
+    let cfg = node.join("config.toml");
+    let original = std::fs::read_to_string(&cfg).unwrap();
+    let codex = node.join("codex.json");
+    let claude = node.join("claude.json");
+    for enabled in [false, true] {
+        if enabled {
+            std::fs::write(
+                &cfg,
+                original.replace("claude_channel = false", "claude_channel = true"),
+            )
+            .unwrap();
+        }
+        let _daemon = Guard(
+            Command::new(BIN)
+                .args(["start", "--dir", dir])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        wait_for_participants(&codex, &["oak-claude"], Duration::from_secs(10));
+        let rejected = if enabled { &codex } else { &claude };
+        let out = Command::new(BIN)
+            .arg("--config")
+            .arg(rejected)
+            .arg("claude-channel")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&out.stderr).contains("channel unavailable"));
+        if enabled {
+            let mut target = McpClient::spawn_mode(&claude, "claude-channel");
+            let info = target.call_tool(1, "participants", serde_json::json!({}));
+            assert_eq!(info["delivery"], "auto");
+            let mut sender = McpClient::spawn(&codex);
+            let msg = sender.call_tool(
+                1,
+                "ask",
+                serde_json::json!({"to":info["self"],"question":"private-probe"}),
+            );
+            let event = target.lines.recv_timeout(Duration::from_secs(8)).unwrap();
+            assert!(
+                event.contains("notifications/claude/channel")
+                    && event.contains(msg["id"].as_str().unwrap())
+                    && !event.contains("private-probe")
+            );
+            target.close();
+            sender.close();
+        }
+    }
+}
+
+#[test]
+fn cluster_mcp_first_selector_releases_unused_default_without_nested_runtime() {
+    let _lock = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tempfile::tempdir().unwrap();
+    let node = root.path().join("node");
+    let dir = node.to_str().unwrap();
+    run_json(&[
+        "init",
+        "--dir",
+        dir,
+        "--name",
+        "maple",
+        "--listen",
+        "tls/127.0.0.1:0",
+        "--multicast-interface",
+        LOOPBACK_IFACE,
+    ]);
+    let _daemon = Guard(
+        Command::new(BIN)
+            .args(["start", "--dir", dir])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let codex = node.join("codex.json");
+    wait_for_participants(&codex, &["maple-claude"], Duration::from_secs(10));
+    let mut peer = McpClient::spawn(&codex);
+    let to = peer.call_tool(1, "participants", serde_json::json!({}))["self"].clone();
+    for first_ask in [false, true] {
+        let mut mcp = McpClient::spawn(&node.join("claude.json"));
+        let old = mcp.call_tool(1, "participants", serde_json::json!({}))["self"].clone();
+        let uuid = uuid::Uuid::new_v4().to_string();
+        let args = serde_json::json!({"as_session":uuid});
+        if !first_ask {
+            let new = mcp.call_tool(2, "participants", args.clone());
+            assert_ne!(new["self"], old);
+        }
+        let ask =
+            serde_json::json!({"as_session":uuid,"to":to,"question":"probe","retry_key":"probe-1"});
+        let msg = mcp.call_tool(3, "ask", ask.clone());
+        assert_eq!(msg["id"], mcp.call_tool(4, "ask", ask)["id"]);
+        let new = mcp.call_tool(5, "participants", args);
+        let rows = peer.call_tool_rows(6, "inbox", serde_json::json!({}));
+        let matching: Vec<_> = rows.iter().filter(|row| row["id"] == msg["id"]).collect();
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0]["sender"], new["self"]);
+        mcp.close();
+    }
+    peer.close();
 }
