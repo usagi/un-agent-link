@@ -1,0 +1,35 @@
+{
+  "name": "un-agent-link",
+  "description": "Wake the current Claude Code session for its own UN-AgentLink notifications.",
+  "version": "0.1.0",
+  "author": {
+    "name": "UN-AgentLink contributors"
+  },
+  "license": "MIT",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "exec \"$UAL_MONITOR_BIN\" --config \"$UAL_MONITOR_CONFIG\" claude-rewake",
+            "asyncRewake": true,
+            "timeout": 86400
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "exec \"$UAL_MONITOR_BIN\" --config \"$UAL_MONITOR_CONFIG\" claude-rewake",
+            "asyncRewake": true,
+            "timeout": 86400
+          }
+        ]
+      }
+    ]
+  }
+}

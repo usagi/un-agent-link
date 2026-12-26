@@ -90,6 +90,10 @@ pub enum Control {
         #[serde(default)]
         thread_id: Option<String>,
     },
+    ClaudeMonitor {
+        thread_id: String,
+        confirm: Option<un_agent_link::sqlite::Notice>,
+    },
     Renew,
     Leave,
     SetTarget {
@@ -310,8 +314,11 @@ impl Registry {
                     let scope_key = meta.scope_key.clone();
                     let eff_tid = tid.or_else(|| meta.thread_id.clone());
                     let prev_len = data.dynamic.len();
-                    data.dynamic
-                        .retain(|e| !(e.base_actor == base_actor && e.session_id == sess_id));
+                    data.dynamic.retain(|e| {
+                        !(e.base_actor == base_actor
+                            && (e.session_id == sess_id
+                                || (eff_tid.is_some() && e.thread_id == eff_tid)))
+                    });
                     if banner.is_empty() {
                         data.dynamic.len() != prev_len
                     } else {
@@ -432,6 +439,10 @@ impl Registry {
             Operation::Manage(Control::Register { .. }) => {
                 self.apps.get(who).or_else(|| self.fixed.get(who))
             }
+            Operation::Manage(Control::ClaudeMonitor { .. }) => self
+                .fixed
+                .get(who)
+                .filter(|_| who == format!("{}-claude", store.node_name())),
             Operation::Manage(_) => self.live.get(who),
             Operation::Channel(_) if self.channels.contains(who) => self.fixed.get(who),
             Operation::Channel(_) => self.live.get(who).filter(|_| {
@@ -458,6 +469,29 @@ impl Registry {
     ) -> Result<serde_json::Value, String> {
         use serde_json::json;
         match op {
+            Control::ClaudeMonitor { thread_id, confirm } => {
+                if self.channel_apps.contains("claude") || self.channels.contains(who) {
+                    return Err("Claude channel already configured".into());
+                }
+                let tid = normalize_thread_id(Some(&thread_id)).ok_or("invalid monitor session")?;
+                let mut targets = self.live_meta.iter().filter(|(addr, meta)| {
+                    meta.base_actor == who && store.local_target(addr) == Some(&tid)
+                });
+                let Some((addr, _)) = targets.next() else {
+                    return Ok(json!(false));
+                };
+                if targets.next().is_some() {
+                    return Ok(json!(false));
+                }
+                if let Some(n) = confirm {
+                    if n.recipient != *addr || !store.mark_queued(&n).map_err(crate::message)? {
+                        return Err("monitor confirmation uncertain".into());
+                    }
+                    return Ok(json!(true));
+                }
+                store.refresh_monitor(addr);
+                Ok(json!(store.claim_for(addr).map_err(crate::message)?))
+            }
             Control::Register {
                 public,
                 scope_key,
@@ -496,43 +530,48 @@ impl Registry {
                         !store.local_sessions().contains(&cand) && !self.live.contains_key(&cand)
                     };
                     let matched = self.saved.as_ref().and_then(|(_, data)| {
-                        let candidates: Vec<&SavedDynamic> = data
-                            .dynamic
-                            .iter()
-                            .filter(|e| e.base_actor == who && is_free(&e.session_id))
-                            .collect();
-                        if let Some(pid) = preferred_id.as_deref()
-                            && let Some(hit) = candidates.iter().find(|e| e.session_id == pid)
-                        {
-                            return Some((*hit).clone());
-                        }
+                        let candidates = || data.dynamic.iter().filter(|e| e.base_actor == who);
                         if let Some(tid) = req_tid.as_deref()
-                            && let Some(hit) = candidates
-                                .iter()
+                            && let Some(hit) = candidates()
                                 .filter(|e| e.thread_id.as_deref() == Some(tid))
                                 .max_by_key(|e| e.updated_at)
                         {
-                            return Some((*hit).clone());
+                            return Some(hit.clone());
                         }
-                        if let Some(sk) = scope_key.as_deref()
-                            && let Some(hit) = candidates
-                                .iter()
-                                .filter(|e| {
-                                    e.scope_key.as_deref() == Some(sk)
-                                        && (req_tid.is_none()
-                                            || e.thread_id.is_none()
-                                            || e.thread_id == req_tid)
-                                })
-                                .max_by_key(|e| e.updated_at)
+                        if let Some(pid) = preferred_id.as_deref()
+                            && let Some(hit) = candidates().find(|e| {
+                                e.session_id == pid
+                                    && is_free(pid)
+                                    && (req_tid.is_none() || e.thread_id.is_none())
+                            })
                         {
-                            return Some((*hit).clone());
+                            return Some(hit.clone());
+                        }
+                        if let Some(sk) = scope_key.as_deref() {
+                            let mut same_scope = candidates().filter(|e| {
+                                e.scope_key.as_deref() == Some(sk)
+                                    && (req_tid.is_none() || e.thread_id.is_none())
+                            });
+                            if let Some(hit) = same_scope.next()
+                                && same_scope.next().is_none()
+                                && is_free(&hit.session_id)
+                            {
+                                return Some(hit.clone());
+                            }
                         }
                         None
                     });
-                    let chosen = if let Some(ref m) = matched {
+                    let chosen = if let Some(ref m) = matched
+                        && is_free(&m.session_id)
+                    {
                         Some(m.session_id.clone())
                     } else if let Some(pid) = preferred_id.as_deref()
                         && valid_short_id(pid)
+                        && !self.saved.as_ref().is_some_and(|(_, data)| {
+                            data.dynamic
+                                .iter()
+                                .any(|e| e.base_actor == who && e.session_id == pid)
+                        })
                         && is_free(pid)
                     {
                         Some(pid.to_owned())
@@ -584,6 +623,7 @@ impl Registry {
                 let delivery = store.delivery_label(&address);
                 Ok(json!({
                     "address": address,
+                    "daemon_version": env!("CARGO_PKG_VERSION"),
                     "expires": expires,
                     "banner": restored_banner,
                     "thread_id": effective_thread,

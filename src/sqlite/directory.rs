@@ -145,6 +145,7 @@ pub(super) struct Directory {
     local_targets: BTreeMap<String, String>,
     enabled_adapters: BTreeSet<String>,
     channel_sessions: BTreeSet<String>,
+    monitor_until: BTreeMap<String, i64>,
     pub leases: BTreeMap<String, i64>,
     pub nodes: BTreeMap<String, NodeCapabilities>,
     pub progress: BTreeMap<String, ProgressNote>,
@@ -174,6 +175,7 @@ impl<F: Fn() -> i64> Store<F> {
                     self.sessions.remove(s);
                     self.directory.local_targets.remove(s);
                     self.directory.channel_sessions.remove(s);
+                    self.directory.monitor_until.remove(s);
                 }
                 false
             } else {
@@ -228,6 +230,7 @@ impl<F: Fn() -> i64> Store<F> {
         self.directory.deliveries.remove(address);
         self.directory.local_targets.remove(address);
         self.directory.channel_sessions.remove(address);
+        self.directory.monitor_until.remove(address);
         self.local.remove(address);
         self.sessions.remove(address);
         Ok(())
@@ -239,6 +242,12 @@ impl<F: Fn() -> i64> Store<F> {
 
     pub fn enabled_adapters(&self) -> Vec<String> {
         self.directory.enabled_adapters.iter().cloned().collect()
+    }
+
+    pub fn refresh_monitor(&mut self, actor: &str) {
+        self.directory
+            .monitor_until
+            .insert(actor.to_owned(), (self.clock)().saturating_add(6));
     }
 
     pub fn set_channel_session(&mut self, actor: &str, active: bool) {
@@ -253,6 +262,9 @@ impl<F: Fn() -> i64> Store<F> {
     /// This UUID never leaves the local daemon process.
     pub fn set_local_target(&mut self, actor: &str, target: Option<&str>) -> Result<String> {
         self.participants(actor)?;
+        if self.local_target(actor) != target {
+            self.directory.monitor_until.remove(actor);
+        }
         match target {
             None | Some("") => {
                 self.directory.local_targets.remove(actor);
@@ -298,7 +310,13 @@ impl<F: Fn() -> i64> Store<F> {
     /// Non-sensitive delivery mode label (`"auto"` or `"inbox_only"`).
     pub fn delivery_label(&self, address: &str) -> String {
         if self.local.contains(address) {
-            if self.directory.channel_sessions.contains(address) {
+            if self.directory.channel_sessions.contains(address)
+                || self
+                    .directory
+                    .monitor_until
+                    .get(address)
+                    .is_some_and(|until| *until > (self.clock)())
+            {
                 return "auto".to_owned();
             }
             if self.directory.local_targets.contains_key(address) {
@@ -459,6 +477,9 @@ impl<F: Fn() -> i64> Store<F> {
         self.directory
             .channel_sessions
             .retain(|id| local.contains(id));
+        self.directory
+            .monitor_until
+            .retain(|id, _| local.contains(id));
         self.sessions.extend(local.iter().cloned());
         self.local = local;
         Ok(())

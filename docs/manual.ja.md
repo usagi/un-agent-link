@@ -67,3 +67,21 @@
 - [セキュリティポリシー](../SECURITY.md)
 
 </details>
+
+<details>
+<summary>更新後のバナーと Claude Code の自動起床</summary>
+
+更新後は `participants` で自分の宛先とバナーを確認する。デーモンの再起動時は MCP が再登録する。
+`reload_recommended=true` なら実行中の操作を終えてから対象の MCP を再読み込みし、`mcp_version` と `daemon_version` を照合する。
+古い版では判定できないことがある。会話 ID が同じならバナーを復元できる。同時接続中の宛先は奪わない。
+共有プロセスでは引き続き毎回同じ `as_session` を使う。
+
+Claude Code の通常の MCP に [任意の起床プラグイン](../integrations/claude-monitor/README.md) を追加できる。
+Channels はオフにし、信頼できる起動環境で `UAL_MONITOR_BIN` に実行ファイル、`UAL_MONITOR_CONFIG` に同じ claude.json の絶対パスを設定する。
+プラグインを読み込み、会話開始後に `delivery=auto` と試験依頼の受領を確認する。
+起床するとモデル利用料が発生し得る。通知に本文は含まれない。監視が切れたら受信箱を確認する。
+ホストがフックや会話 ID の引き渡しに非対応なら自動起床は利用できない。
+
+Windows で UNPM が使用中（AppBusy）を報告した場合は、作業の区切りでこの配置を使う MCP と監視を停止し、更新を再試行してから再読み込みする。Linux では登録パスの current を特定版の実体パスに置き換えない。
+
+</details>

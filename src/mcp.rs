@@ -49,20 +49,19 @@ impl<R: AsyncRead + Unpin> AsyncRead for Input<R> {
 }
 
 #[cfg(any(unix, windows))]
-fn detect_env_thread_id() -> Option<String> {
-    for key in [
-        "UAL_THREAD_ID",
-        "CODEX_THREAD_ID",
-        "ANTIGRAVITY_CONVERSATION_ID",
-    ] {
-        if let Ok(raw) = std::env::var(key)
-            && let Ok(parsed) = uuid::Uuid::parse_str(raw.trim())
-            && !parsed.is_nil()
-        {
-            return Some(parsed.to_string());
-        }
-    }
-    None
+fn detect_env_thread_id(actor: &str) -> Option<String> {
+    let host_key = if actor.ends_with("-claude") {
+        "CLAUDE_CODE_SESSION_ID"
+    } else if actor.ends_with("-codex") {
+        "CODEX_THREAD_ID"
+    } else if actor.ends_with("-antigravity") {
+        "ANTIGRAVITY_CONVERSATION_ID"
+    } else {
+        "UAL_THREAD_ID"
+    };
+    ["UAL_THREAD_ID", host_key]
+        .into_iter()
+        .find_map(|key| normalize_uuid(&std::env::var(key).ok()?))
 }
 
 #[cfg(any(unix, windows))]
@@ -149,6 +148,7 @@ struct DynamicState {
     key: Option<Arc<Ed25519KeyPair>>,
     banner: Option<String>,
     thread_id: Option<String>,
+    daemon_version: Option<String>,
     announced: bool,
 }
 
@@ -158,6 +158,7 @@ pub(super) struct DynamicSession {
     base_actor: String,
     base_key: Arc<Ed25519KeyPair>,
     scope_key: String,
+    registration: std::sync::Mutex<()>,
     state: std::sync::Mutex<DynamicState>,
 }
 
@@ -196,12 +197,14 @@ impl DynamicSession {
             base_actor,
             base_key,
             scope_key,
+            registration: std::sync::Mutex::new(()),
             state: std::sync::Mutex::new(DynamicState {
                 actor: None,
                 last_session_id: None,
                 key: None,
                 banner: None,
                 thread_id: initial_thread,
+                daemon_version: None,
                 announced: false,
             }),
         }
@@ -229,8 +232,11 @@ impl DynamicSession {
         )
     }
 
-    fn clear_session(&self) {
+    fn clear_session(&self, failed: &Arc<Ed25519KeyPair>) {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.key.as_ref().is_some_and(|key| Arc::ptr_eq(key, failed)) {
+            return;
+        }
         g.actor = None;
         g.key = None;
     }
@@ -255,6 +261,7 @@ impl DynamicSession {
     }
 
     fn ensure_registered(&self) -> Result<(String, Arc<Ed25519KeyPair>), String> {
+        let _guard = self.registration.lock().unwrap_or_else(|e| e.into_inner());
         let (existing_actor, existing_key, saved_banner, saved_thread) = self.current();
         if let (Some(a), Some(k)) = (existing_actor, existing_key) {
             return Ok((a, k));
@@ -306,6 +313,7 @@ impl DynamicSession {
         let restored_thread = data["thread_id"].as_str().and_then(normalize_uuid);
         {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            g.daemon_version = data["daemon_version"].as_str().map(str::to_owned);
             g.actor = Some(actor.clone());
             g.last_session_id = actor.rsplit('/').next().map(str::to_owned);
             g.key = Some(pair.clone());
@@ -345,13 +353,15 @@ impl DynamicSession {
             ) {
                 Ok(_) => return,
                 Err(e) if e == "daemon unavailable" => return,
-                Err(_) => self.clear_session(),
+                Err(e) if e == "session authentication failed" => self.clear_session(&k),
+                Err(_) => return,
             }
         }
         let _ = self.ensure_registered();
     }
 
     fn leave(&self) {
+        let _guard = self.registration.lock().unwrap_or_else(|e| e.into_inner());
         let (actor, key) = {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (g.actor.take(), g.key.take())
@@ -372,7 +382,7 @@ impl DynamicSession {
         let res = crate::daemon::request(&self.sock, &key, &actor, call, start.elapsed());
         let res = match res {
             Err(ref e) if e == "session authentication failed" => {
-                self.clear_session();
+                self.clear_session(&key);
                 let (actor, key) = self.ensure_registered()?;
                 crate::daemon::request(&self.sock, &key, &actor, call, start.elapsed())
             }
@@ -398,7 +408,7 @@ impl DynamicSession {
         let res = crate::daemon::request(&self.sock, &key, &actor, op, Duration::ZERO);
         match res {
             Err(ref e) if e == "session authentication failed" => {
-                self.clear_session();
+                self.clear_session(&key);
                 let (actor, key) = self.ensure_registered()?;
                 crate::daemon::request(&self.sock, &key, &actor, op, Duration::ZERO)
             }
@@ -420,13 +430,18 @@ pub(super) struct DynamicSessionPool {
 impl DynamicSessionPool {
     fn new(sock: PathBuf, base_actor: String, base_key: Ed25519KeyPair) -> Self {
         let base_key = Arc::new(base_key);
-        let default_scope_key = detect_scope_key();
+        let thread = detect_env_thread_id(&base_actor);
+        let default_scope_key = thread
+            .as_ref()
+            .filter(|_| base_actor.ends_with("-claude"))
+            .map(|id| format!("tid:{id}"))
+            .unwrap_or_else(detect_scope_key);
         let default = Arc::new(DynamicSession::with_scope(
             sock.clone(),
             base_actor.clone(),
             base_key.clone(),
             default_scope_key.clone(),
-            detect_env_thread_id(),
+            thread,
         ));
         let mut slots = BTreeMap::new();
         slots.insert("default".to_owned(), default);
@@ -454,7 +469,7 @@ impl DynamicSessionPool {
             self.base_actor.clone(),
             self.base_key.clone(),
             self.default_scope_key.clone(),
-            detect_env_thread_id(),
+            detect_env_thread_id(&self.base_actor),
         ));
         g.insert("default".to_owned(), created.clone());
         created
@@ -643,7 +658,10 @@ impl DynamicSessionPool {
             {
                 sole.clone()
             } else {
-                let sess = self.create_slot(self.default_scope_key.clone(), detect_env_thread_id());
+                let sess = self.create_slot(
+                    self.default_scope_key.clone(),
+                    detect_env_thread_id(&self.base_actor),
+                );
                 g.insert("default".to_owned(), sess.clone());
                 sess
             }
@@ -704,8 +722,18 @@ impl SessionBackend {
             })
             .unwrap_or("inbox_only");
         let managed = pool.managed_summaries();
+        let daemon_version = slot
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .daemon_version
+            .clone();
+        let mcp_version = env!("CARGO_PKG_VERSION");
         let mut out = json!({
             "self": data["self"],
+            "mcp_version": mcp_version,
+            "daemon_version": daemon_version,
+            "reload_recommended": daemon_version.as_deref().map(|v| v != mcp_version),
             "banner": banner,
             "delivery": self_delivery,
             "sessions": sessions,
@@ -1167,7 +1195,7 @@ fn heartbeat_interval() -> Duration {
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .map(|v| v.clamp(1, 30))
-        .unwrap_or(30);
+        .unwrap_or(10);
     Duration::from_secs(secs)
 }
 

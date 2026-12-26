@@ -873,7 +873,11 @@ impl McpClient {
     }
 
     fn spawn_mode(cfg: &Path, mode: &str) -> Self {
+        Self::spawn_session(cfg, mode, "")
+    }
+    fn spawn_session(cfg: &Path, mode: &str, session: &str) -> Self {
         let mut child = Command::new(BIN)
+            .env("CLAUDE_CODE_SESSION_ID", session)
             .args(["--config", cfg.to_str().unwrap(), mode])
             .env_remove("UAL_THREAD_ID")
             .env_remove("CODEX_THREAD_ID")
@@ -1924,5 +1928,159 @@ fn cluster_mcp_first_selector_releases_unused_default_without_nested_runtime() {
         assert_eq!(matching[0]["sender"], new["self"]);
         mcp.close();
     }
+    peer.close();
+}
+
+#[test]
+fn cluster_claude_monitor_resume_and_restart() {
+    let _lock = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tempfile::tempdir().unwrap();
+    let node = root.path().join("node");
+    let dir = node.to_str().unwrap();
+    run_json(&[
+        "init",
+        "--dir",
+        dir,
+        "--name",
+        "maple",
+        "--listen",
+        "tls/127.0.0.1:0",
+        "--multicast-interface",
+        LOOPBACK_IFACE,
+    ]);
+    let launch = || {
+        Guard(
+            Command::new(BIN)
+                .args(["start", "--dir", dir])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let daemon = launch();
+    let codex = node.join("codex.json");
+    wait_for_participants(&codex, &["maple-claude"], Duration::from_secs(10));
+    let mut peer = McpClient::spawn(&codex);
+
+    use serde_json::json;
+    let cfg = node.join("claude.json");
+    let tid = uuid::Uuid::new_v4().to_string();
+    let open = || McpClient::spawn_session(&cfg, "mcp", &tid);
+    let mut first = open();
+    first.call_tool(1, "announce", json!({"banner":"design"}));
+    let a = first.call_tool(2, "participants", json!({}));
+    assert_eq!(
+        a["self"],
+        first.call_tool(3, "participants", json!({"as_session":tid}))["self"]
+    );
+    assert_eq!(a["reload_recommended"], false);
+    let mut overlap = open();
+    let b = overlap.call_tool(1, "participants", json!({}));
+    assert_ne!(a["self"], b["self"]);
+    assert_eq!(b["banner"], "design");
+    overlap.close();
+    first.close();
+    let mut other = McpClient::spawn_session(&cfg, "mcp", &uuid::Uuid::new_v4().to_string());
+    assert!(other.call_tool(1, "participants", json!({}))["banner"].is_null());
+    other.close();
+    let mut current = open();
+    assert_eq!(
+        current.call_tool(1, "participants", json!({}))["self"],
+        a["self"]
+    );
+    drop(daemon);
+    let _daemon = launch();
+    wait_for_participants(&codex, &["maple-claude"], Duration::from_secs(10));
+    let c = current.call_tool(2, "participants", json!({}));
+    assert_eq!(c["banner"], "design");
+    assert_eq!(c["self"], a["self"]);
+    let mut monitor = Guard(
+        Command::new(BIN)
+            .arg("--config")
+            .arg(&cfg)
+            .arg("claude-monitor")
+            .env("CLAUDE_CODE_SESSION_ID", &tid)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let out = monitor.0.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for l in BufReader::new(out).lines().map_while(Result::ok) {
+            if tx.send(l).is_err() {
+                break;
+            }
+        }
+    });
+    let ask = peer.call_tool(
+        2,
+        "ask",
+        json!({"to":a["self"],"question":"private probe","retry_key":"monitor-test"}),
+    );
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(9)).unwrap(),
+        format!(
+            "UN-AgentLink ask {}. Check MCP inbox.",
+            ask["id"].as_str().unwrap()
+        )
+    );
+    assert_eq!(
+        current.call_tool(3, "participants", json!({}))["delivery"],
+        "auto"
+    );
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_secs(3)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ));
+    drop(monitor);
+    std::thread::sleep(Duration::from_secs(7));
+    assert_eq!(
+        current.call_tool(4, "participants", json!({}))["delivery"],
+        "inbox_only"
+    );
+    let ask = peer.call_tool(
+        3,
+        "ask",
+        json!({"to":a["self"],"question":"private","retry_key":"hook-test"}),
+    );
+    let mut hook = Guard(
+        Command::new(BIN)
+            .arg("--config")
+            .arg(&cfg)
+            .arg("claude-rewake")
+            .env("CLAUDE_CODE_SESSION_ID", &tid)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let status = loop {
+        if let Some(status) = hook.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(2));
+    let notices = BufReader::new(hook.0.stdout.take().unwrap())
+        .lines()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(
+        notices,
+        [format!(
+            "UN-AgentLink ask {}. Check MCP inbox.",
+            ask["id"].as_str().unwrap()
+        )]
+    );
+    current.call_tool(5, "announce", json!({"banner":""}));
+    current.close();
+    let mut resumed = open();
+    assert!(resumed.call_tool(1, "participants", json!({}))["banner"].is_null());
+    resumed.close();
     peer.close();
 }

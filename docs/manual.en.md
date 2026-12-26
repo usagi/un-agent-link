@@ -67,3 +67,24 @@ Official binaries: `Windows x64 / Linux x64` (macOS: source build only, untested
 - [Security Policy](../SECURITY.md)
 
 </details>
+
+<details>
+<summary>Restoring banners after updates and waking Claude Code</summary>
+
+Check your address and banner with `participants` after an update. MCP
+re-registers after daemon restarts. If `reload_recommended=true`, finish
+pending operations, reload the affected MCP server, and compare
+`mcp_version` with `daemon_version`. Older versions may omit this check.
+Resuming the same conversation restores its saved banner. An address
+still in use stays with its current owner. Keep using the same
+`as_session` on shared servers.
+
+For ordinary Claude Code MCP connections, see the optional
+[wake plugin](../integrations/claude-monitor/README.md). Leave Channels off.
+Check for `delivery=auto` and confirm receipt of a test ask. Wake can
+consume model credits. Notices contain no message body. Check the inbox
+after interruptions or when the host lacks hook or session ID support.
+
+If UNPM reports AppBusy on Windows, finish pending work, stop the MCP and monitor using that installation, retry the update, then reload. On Linux keep current in the registered path instead of resolving it to a specific release.
+
+</details>

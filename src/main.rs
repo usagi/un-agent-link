@@ -53,7 +53,7 @@ impl Backend {
 }
 
 type Database = Store<fn() -> i64>;
-const USAGE: &str = "un-agent-link --config FILE [--machine NAME --app APP --session UUID] [--role LABEL] list | announce TEXT [--thread UUID]|--clear | notifications [on|off] | ask [--retry-key KEY] TO [TEXT] | inbox | ack ID | diagnose [ID] | recover ID | db-check | operator status|pause|freeze|thaw|resume|unresolved [AFTER] | reply ID [TEXT] | get ID [--wait SECONDS] [--compact] | mcp | daemon | session-keygen | app-keygen | app-run COMMAND [ARG ...]";
+const USAGE: &str = "un-agent-link --config FILE [--machine NAME --app APP --session UUID] [--role LABEL] list | announce TEXT [--thread UUID]|--clear | notifications [on|off] | ask [--retry-key KEY] TO [TEXT] | inbox | ack ID | diagnose [ID] | recover ID | db-check | operator status|pause|freeze|thaw|resume|unresolved [AFTER] | reply ID [TEXT] | get ID [--wait SECONDS] [--compact] | mcp | claude-monitor | claude-rewake | daemon | session-keygen | app-keygen | app-run COMMAND [ARG ...]";
 
 /// Optional compatibility checks in a dedicated client. These fields never
 /// select a signing key and are never forwarded to IPC or directory peers.
@@ -589,6 +589,75 @@ fn execute(
         }
     };
     #[cfg(any(unix, windows))]
+    if command == ["claude-monitor"] || command == ["claude-rewake"] {
+        let once = command == ["claude-rewake"];
+        use std::io::Write;
+        let Backend::Socket(path, key) = &backend else {
+            return Err("monitor requires signed IPC".into());
+        };
+        let thread_id = env::var("CLAUDE_CODE_SESSION_ID")
+            .ok()
+            .and_then(|id| uuid::Uuid::parse_str(&id).ok())
+            .filter(|id| !id.is_nil())
+            .ok_or("missing Claude Code session")?
+            .to_string();
+        // SessionStart and Stop may overlap. Never run two readers for one session.
+        let lock_path = path.with_file_name(format!(".monitor-{thread_id}.lock"));
+        let lock = std::fs::File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)
+            .map_err(|_| "monitor lock unavailable")?;
+        match lock.try_lock() {
+            Ok(()) => (),
+            Err(std::fs::TryLockError::WouldBlock) if once => return Ok(()),
+            Err(_) => return Err("monitor already active or lock unavailable".into()),
+        }
+        let monitor = |confirm| {
+            daemon::request(
+                path,
+                key,
+                &actor,
+                &daemon::auth::Control::ClaudeMonitor {
+                    thread_id: thread_id.clone(),
+                    confirm,
+                },
+                Duration::ZERO,
+            )
+        };
+        let mut missing = 0;
+        loop {
+            match monitor(None) {
+                Ok((serde_json::Value::Bool(false), _)) => missing += 1,
+                Ok((value, _)) if !value.is_null() => {
+                    missing = 0;
+                    let n: un_agent_link::sqlite::Notice =
+                        serde_json::from_value(value).map_err(|_| "invalid notification")?;
+                    let mut stdout = io::stdout().lock();
+                    writeln!(stdout, "{}", adapters::content(&n))
+                        .and_then(|_| stdout.flush())
+                        .map_err(|_| "monitor output uncertain")?;
+                    if monitor(Some(n))?.0 != true {
+                        return Err("monitor confirmation uncertain".into());
+                    }
+                    if once {
+                        // Claude asyncRewake consumes the flushed notice on exit 2.
+                        drop(stdout);
+                        drop(lock);
+                        std::process::exit(2);
+                    }
+                }
+                Ok(_) => missing = 0,
+                Err(e) if e == "daemon unavailable" => missing += 1,
+                Err(e) => return Err(e),
+            }
+            if missing >= 30 {
+                return Err("no unique live Claude session".into());
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
     if command == ["reminder"] {
         use daemon::auth::Channel;
         use std::io::Write;
@@ -1273,7 +1342,14 @@ fn main() -> ExitCode {
                 [
                     "--config",
                     _,
-                    "mcp" | "mcp-watch" | "claude-channel" | "daemon" | "app-run" | "app-keygen",
+                    "mcp"
+                        | "mcp-watch"
+                        | "claude-rewake"
+                        | "claude-monitor"
+                        | "claude-channel"
+                        | "daemon"
+                        | "app-run"
+                        | "app-keygen",
                     ..
                 ] | ["start" | "daemon", ..]
             ) {
