@@ -1894,10 +1894,13 @@ async fn state_sync_over_16_pages_continuation_backoff_and_healthy_only_bootstra
         .unwrap(),
     );
     let clk = Arc::new(AtomicU64::new(NOW));
+    // This test advances individual passes by hand. A periodic pass can otherwise
+    // race the measured cursor on slow builders, even with a frozen protocol clock.
+    let manual_only = Duration::from_secs(24 * 60 * 60);
     let mk_opts = |c: Arc<AtomicU64>| un_agent_link::v2::V2DaemonOptions {
-        info_publish_interval: Duration::from_secs(60),
-        sync_interval: Duration::from_secs(60),
-        maintenance_interval: Duration::from_secs(60),
+        info_publish_interval: manual_only,
+        sync_interval: manual_only,
+        maintenance_interval: manual_only,
         outbox_cfg: OutboxWorkerConfig {
             rpc_timeout: Duration::from_secs(2),
             ..OutboxWorkerConfig::default()
