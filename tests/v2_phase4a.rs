@@ -13,6 +13,7 @@ use rusqlite::Connection;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use un_agent_link::v2::cli_contract::DeliveryIssue;
 use un_agent_link::v2::{
     ArtifactJournalConfig, ArtifactStoreOutcome, AskRetryRequest, ConsultationState,
     DEFAULT_OUTBOX_IN_FLIGHT_LEASE_SECS, DaemonIdentity, DeliveryState, ExternalFloorMarker,
@@ -117,6 +118,104 @@ fn make_runtime(dir: &tempfile::TempDir, sub: &str, id: DaemonIdentity) -> Arc<V
         id,
         ArtifactJournalConfig::new(base.join("artifacts")),
     ))
+}
+
+#[tokio::test]
+async fn reply_waits_for_discovery_replay_capacity_then_arrives_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400).unwrap();
+    let alpha = make_runtime(&dir, "alpha", make_identity(&ca, "alpha", 1));
+    let beta = make_runtime(&dir, "beta", make_identity(&ca, "beta", 2));
+    // One authenticated advertisement fills the scaled-down sender quota.
+    *alpha.replay_cache.lock().unwrap() = un_agent_link_protocol::envelope::ReplayCache::new(1);
+    assert!(alpha.handle_inbound_info_put(&beta.build_info_snapshot_put(NOW).unwrap(), NOW));
+    let bus = InMemoryBus::new(cluster_id());
+    let register = |name| {
+        Arc::new(
+            bus.register_node(
+                node(name),
+                false,
+                &InboundQueuesConfig::default(),
+                PreAuthRateLimitConfig::default(),
+                OutboundSchedulerConfig::default(),
+            )
+            .unwrap(),
+        )
+    };
+    let a = register("alpha");
+    let b = register("beta");
+    let now = Arc::new(AtomicU64::new(NOW));
+    let clock = Arc::new({
+        let now = now.clone();
+        move || now.load(Ordering::Relaxed)
+    });
+    let _wa = spawn_in_memory_workers(a.clone(), alpha.clone(), clock.clone());
+    let _wb = spawn_in_memory_workers(b.clone(), beta.clone(), clock.clone());
+    let id = rid("a1000000000000000000000000000002");
+    alpha
+        .store
+        .lock()
+        .unwrap()
+        .create_local_ask_with_retry(AskRetryRequest {
+            profile: "default",
+            agent: "codex",
+            retry_key: None,
+            request_id: &id,
+            transfer_id: [1; 16],
+            target_node: &node("beta"),
+            from_mailbox_id: &mb("codex"),
+            to_mailbox_id: &mb("claude"),
+            body_utf8: "question",
+            from_banner: None,
+            ttl_secs: 600,
+            now_unix: NOW,
+        })
+        .unwrap();
+    let cfg = OutboxWorkerConfig::default();
+    let ask = process_due_outbox_once(alpha.clone(), a, &cfg, clock.clone()).await;
+    assert_eq!(ask.delivered, 1);
+    let expiry = NOW + Purpose::Info.default_ttl_secs() + un_agent_link_protocol::EXPIRY_GRACE_SECS;
+    let reply_at = expiry - 15;
+    assert!(
+        beta.handle_inbound_info_put(&alpha.build_info_snapshot_put(reply_at).unwrap(), reply_at)
+    );
+    beta.store
+        .lock()
+        .unwrap()
+        .reply_local_consultation(
+            &mb("claude"),
+            &node("alpha"),
+            &id,
+            "answer",
+            [2; 16],
+            reply_at,
+        )
+        .unwrap();
+    for offset in [0, 1, 3, 7, 15, 31] {
+        now.store(reply_at + offset, Ordering::Relaxed);
+        let stats = process_due_outbox_once(beta.clone(), b.clone(), &cfg, clock.clone()).await;
+        if offset == 31 {
+            assert_eq!(stats.delivered, 1);
+        } else {
+            assert_eq!(stats.retried, 1);
+        }
+    }
+    let issues = beta.recent_delivery_issues();
+    assert_eq!(issues.len(), 5);
+    assert!(
+        issues
+            .iter()
+            .all(|e| e.issue == DeliveryIssue::Overloaded && e.kind == "reply")
+    );
+    assert_eq!(alpha.replay_capacity_rejections(), 5);
+    let row = alpha
+        .store
+        .lock()
+        .unwrap()
+        .get_consultation(&node("alpha"), &id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.answer_utf8.as_deref(), Some("answer"));
 }
 
 #[tokio::test]
@@ -493,6 +592,13 @@ async fn outbox_worker_handles_stale_in_flight_reclaim_ack_loss_and_stale_recipi
     )
     .await;
     assert_eq!(s_drop.retried, 1);
+    let recent = alpha_rt.recent_delivery_issues();
+    let issue = recent.last().unwrap();
+    assert_eq!(issue.issue, DeliveryIssue::NoResponder);
+    assert_eq!(issue.attempt, 1);
+    assert_eq!(issue.kind, "ask");
+    let diag = serde_json::to_string(&recent).unwrap();
+    assert!(!diag.contains("drop ack once") && !diag.contains(req2.as_str()));
     assert_eq!(
         alpha_rt
             .store
@@ -595,6 +701,10 @@ async fn outbox_worker_handles_stale_in_flight_reclaim_ack_loss_and_stale_recipi
     )
     .await;
     assert_eq!(s_stale.retried, 1);
+    assert_eq!(
+        alpha_rt.recent_delivery_issues().last().unwrap().issue,
+        DeliveryIssue::StaleRecipientKey
+    );
 
     clock.store(after_grace + 2, Ordering::Relaxed);
     let clk_o = clock.clone();

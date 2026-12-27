@@ -128,6 +128,33 @@ impl From<un_agent_link_zenoh::TransportDiagnostics> for TransportDiagSummary {
     }
 }
 
+/// Local, bounded diagnostics. Never serialize transport error strings or message data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryIssue {
+    Prepare,
+    TrustHold,
+    RecipientUnavailable,
+    NoResponder,
+    QueueWait,
+    RpcTimeout,
+    Draining,
+    Transport,
+    InvalidAck,
+    ArtifactAck,
+    StaleRecipientKey,
+    Overloaded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryAttempt {
+    pub at: u64,
+    pub outbox_id: i64,
+    pub kind: String,
+    pub attempt: u64,
+    pub issue: DeliveryIssue,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorV2Report {
     pub schema_version: u32,
@@ -152,6 +179,10 @@ pub struct DoctorV2Report {
     pub credential_reload_mismatch: bool,
     pub mcp_http_bind: Option<String>,
     pub transport: Option<TransportDiagSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_delivery_issues: Vec<DeliveryAttempt>,
+    #[serde(default)]
+    pub replay_capacity_rejections: u64,
     pub warnings: Vec<String>,
 }
 
@@ -245,6 +276,8 @@ pub fn build_doctor_v2_report(
         credential_reload_mismatch,
         mcp_http_bind: mcp_http_addr.map(|a| a.to_string()),
         transport,
+        recent_delivery_issues: Vec::new(),
+        replay_capacity_rejections: 0,
         warnings,
     }
 }

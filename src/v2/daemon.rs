@@ -2603,6 +2603,8 @@ fn build_live_doctor_report(
             s.floorless_recovery_warning().map(str::to_owned),
         )
     };
+    rep.recent_delivery_issues = runtime.recent_delivery_issues();
+    rep.replay_capacity_rejections = runtime.replay_capacity_rejections();
     if let Some(w) = floorless_warn {
         rep.warnings.push(w);
     }

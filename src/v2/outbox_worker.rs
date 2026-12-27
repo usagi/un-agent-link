@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+use super::cli_contract::{DeliveryAttempt, DeliveryIssue};
 use crate::v2::artifact_journal::ARTIFACT_POST_ANSWER_WINDOW_SECS;
 use crate::v2::mcp_http::OutboundMcpEvent;
 use crate::v2::runtime::V2DaemonRuntime;
@@ -288,6 +289,34 @@ enum PreparedDelivery {
         deadline_unix: u64,
         expected_artifact_sha256: Option<[u8; 32]>,
     },
+}
+
+impl V2DaemonRuntime {
+    fn record_delivery_issue(&self, item: &OutboxItem, at: u64, issue: DeliveryIssue) {
+        let mut recent = self
+            .delivery_issues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if recent.len() >= 32 {
+            recent.pop_front();
+        }
+        recent.push_back(DeliveryAttempt {
+            at,
+            outbox_id: item.id,
+            kind: item.kind.as_str().into(),
+            attempt: item.attempts,
+            issue,
+        });
+    }
+
+    pub fn recent_delivery_issues(&self) -> Vec<DeliveryAttempt> {
+        self.delivery_issues
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
 }
 
 fn compute_backoff_secs(attempt: u64, base_secs: u64, max_secs: u64) -> u64 {
@@ -669,6 +698,7 @@ async fn deliver_single_outbox_item<T: V2OutboundTransport>(
             PreparedDelivery::AlreadyDelivered => return mark_delivered(&runtime, &item, now),
             PreparedDelivery::TerminalFail => return mark_failed(&runtime, &item, now, false),
             PreparedDelivery::RetryLater => {
+                runtime.record_delivery_issue(&item, now, DeliveryIssue::Prepare);
                 return mark_retry_or_fail(&runtime, &item, &cfg, now, None);
             }
             PreparedDelivery::Send {
@@ -690,6 +720,7 @@ async fn deliver_single_outbox_item<T: V2OutboundTransport>(
 
     // Enforce outbound trust-state restrictions right before sealing/sending.
     if !runtime.allows_outbound(key.purpose()) {
+        runtime.record_delivery_issue(&item, now, DeliveryIssue::TrustHold);
         return defer_trust_hold(&runtime, &item, now);
     }
 
@@ -707,6 +738,7 @@ async fn deliver_single_outbox_item<T: V2OutboundTransport>(
         recipient = runtime.verified_recipient(&item.target_node, clock()).ok();
     }
     let Some(recipient) = recipient else {
+        runtime.record_delivery_issue(&item, clock(), DeliveryIssue::RecipientUnavailable);
         return mark_retry_until_deadline(&runtime, &item, &cfg, clock(), deadline_unix, None);
     };
 
@@ -737,7 +769,15 @@ async fn deliver_single_outbox_item<T: V2OutboundTransport>(
         .await
     {
         Ok(bytes) => bytes,
-        Err(_) => {
+        Err(err) => {
+            let issue = match err {
+                TransportError::NoResponder => DeliveryIssue::NoResponder,
+                TransportError::RpcTimeout => DeliveryIssue::RpcTimeout,
+                TransportError::QueueWaitTimeout => DeliveryIssue::QueueWait,
+                TransportError::Draining => DeliveryIssue::Draining,
+                _ => DeliveryIssue::Transport,
+            };
+            runtime.record_delivery_issue(&item, clock(), issue);
             return mark_retry_until_deadline(&runtime, &item, &cfg, clock(), deadline_unix, None);
         }
     };
@@ -757,7 +797,10 @@ async fn deliver_single_outbox_item<T: V2OutboundTransport>(
         .clone();
     let ack = match verify_ack(&raw_ack, &sent_ctx, &ca_cert_der, &revocations, now_after) {
         Ok(a) => a,
-        Err(_) => return mark_retry_or_fail(&runtime, &item, &cfg, now_after, None),
+        Err(_) => {
+            runtime.record_delivery_issue(&item, now_after, DeliveryIssue::InvalidAck);
+            return mark_retry_or_fail(&runtime, &item, &cfg, now_after, None);
+        }
     };
 
     match (ack.status, ack.subcode) {
@@ -766,12 +809,14 @@ async fn deliver_single_outbox_item<T: V2OutboundTransport>(
                 let valid = ArtifactAckDetailV2::decode(&ack.detail_cbor)
                     .is_ok_and(|d| d.sha256 == exp_sha);
                 if !valid {
+                    runtime.record_delivery_issue(&item, now_after, DeliveryIssue::ArtifactAck);
                     return mark_retry_or_fail(&runtime, &item, &cfg, now_after, None);
                 }
             }
             mark_delivered(&runtime, &item, now_after)
         }
         (AckStatus::Rejected, AckSubcode::StaleRecipientKey) => {
+            runtime.record_delivery_issue(&item, now_after, DeliveryIssue::StaleRecipientKey);
             let _ = refresh_peer_info(
                 &runtime,
                 transport.as_ref(),
@@ -783,6 +828,7 @@ async fn deliver_single_outbox_item<T: V2OutboundTransport>(
             mark_retry_until_deadline(&runtime, &item, &cfg, clock(), deadline_unix, Some(1))
         }
         (AckStatus::Overloaded, _) => {
+            runtime.record_delivery_issue(&item, now_after, DeliveryIssue::Overloaded);
             mark_retry_until_deadline(&runtime, &item, &cfg, now_after, deadline_unix, None)
         }
         (AckStatus::Rejected | AckStatus::Invalid | AckStatus::Revoked, _) => {

@@ -405,11 +405,14 @@ pub struct V2DaemonRuntime {
     pub store: Arc<Mutex<V2Store>>,
     pub identity: Arc<RwLock<DaemonIdentity>>,
     pub artifact_cfg: ArtifactJournalConfig,
+    replay_capacity_rejections: AtomicU64,
     pub replay_cache: Arc<Mutex<ReplayCache>>,
     pub sender_limiter: Arc<PostAuthSenderLimiter>,
     pub byte_budget: Arc<InFlightByteBudget>,
     pub peers: Arc<RwLock<PeerDirectory>>,
     pub local_mailboxes: Arc<RwLock<BTreeSet<String>>>,
+    pub(super) delivery_issues:
+        Mutex<std::collections::VecDeque<super::cli_contract::DeliveryAttempt>>,
     pub(crate) ipc_sessions: RwLock<Vec<SessionClaimV2>>,
     pub(super) mcp: RwLock<std::sync::Weak<super::mcp_http::SharedState>>,
     pub(crate) info_changed: Arc<tokio::sync::Notify>,
@@ -421,6 +424,11 @@ pub struct V2DaemonRuntime {
 }
 
 impl V2DaemonRuntime {
+    /// Authenticated inbound queries refused because the replay cache was full.
+    pub fn replay_capacity_rejections(&self) -> u64 {
+        self.replay_capacity_rejections.load(Ordering::Relaxed)
+    }
+
     pub fn new(
         store: V2Store,
         identity: DaemonIdentity,
@@ -447,11 +455,13 @@ impl V2DaemonRuntime {
             store,
             identity: Arc::new(RwLock::new(identity)),
             artifact_cfg,
+            replay_capacity_rejections: AtomicU64::new(0),
             replay_cache: Arc::new(Mutex::new(ReplayCache::new(DEFAULT_REPLAY_PER_SENDER))),
             sender_limiter: Arc::new(sender_limiter),
             byte_budget: Arc::new(byte_budget),
             peers: Arc::new(RwLock::new(PeerDirectory::new())),
             local_mailboxes: Arc::new(RwLock::new(mailboxes)),
+            delivery_issues: Mutex::default(),
             ipc_sessions: RwLock::new(Vec::new()),
             mcp: RwLock::default(),
             info_changed: Arc::new(tokio::sync::Notify::new()),
@@ -1456,6 +1466,10 @@ impl V2DaemonRuntime {
                 }
                 Err(e) => {
                     drop(rc);
+                    if e.error == ProtocolError::ReplayCacheFull {
+                        self.replay_capacity_rejections
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     if let Some((status, subcode)) = e.suggested_ack
                         && expected_purpose.ack_allowed()
                         && self.sender_limiter.allow_overloaded_ack(&sender)

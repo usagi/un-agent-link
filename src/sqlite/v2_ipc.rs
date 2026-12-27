@@ -66,6 +66,20 @@ fn address(node: &str, id: &str) -> String {
         None => format!("{node}-{id}"),
     }
 }
+// Local leases are ordered by address. Advancing only their deadlines is
+// covered by periodic Info publication (30s for a 90s lease). A notification
+// would also trigger a wildcard discovery query for every MCP heartbeat.
+fn needs_announcement(old: &[SessionClaimV2], new: &[SessionClaimV2], now: u64) -> bool {
+    old.len() != new.len()
+        || old.iter().zip(new).any(|(a, b)| {
+            a.mailbox_id != b.mailbox_id
+                || a.banner != b.banner
+                || a.delivery_mode != b.delivery_mode
+                || b.expires_at < a.expires_at
+                || a.expires_at <= now
+        })
+}
+
 fn mailbox(node: &str, addr: &str) -> Result<MailboxId> {
     let id = if let Some((owner, app, key)) = directory::parse_session(addr) {
         if owner != node {
@@ -143,8 +157,10 @@ impl<F: Fn() -> i64> Store<F> {
             });
         }
         let mut current = rt.ipc_sessions.write().map_err(|_| StoreError::Conflict)?;
-        if *current != claims {
-            *current = claims;
+        let announce = needs_announcement(&current, &claims, (self.clock)() as u64);
+        *current = claims;
+        drop(current);
+        if announce {
             rt.info_changed.notify_one();
         }
         Ok(())
@@ -449,6 +465,36 @@ impl<F: Fn() -> i64> Store<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn staggered_heartbeats_do_not_trigger_discovery() {
+        let mut claims = (0..20)
+            .map(|i| SessionClaimV2 {
+                mailbox_id: mailbox("alpha", &format!("~alpha/codex/{i:08x}")).unwrap(),
+                banner: String::new(),
+                delivery_mode: DeliveryMode::Auto,
+                expires_at: 90,
+            })
+            .collect::<Vec<_>>();
+        assert!(needs_announcement(&[], &claims, 0));
+        for i in 0..600 {
+            let old = claims.clone();
+            let now = i / 2 + 1;
+            claims[i as usize % 20].expires_at = now + 90;
+            assert!(!needs_announcement(&old, &claims, now));
+        }
+        let old = claims.clone();
+        assert!(needs_announcement(&old, &claims, 390));
+        assert!(needs_announcement(&old, &claims[1..], 301));
+        claims[0].expires_at -= 1;
+        assert!(needs_announcement(&old, &claims, 301));
+        claims[0].expires_at += 1;
+        claims[0].delivery_mode = DeliveryMode::InboxOnly;
+        assert!(needs_announcement(&old, &claims, 301));
+        claims[0].delivery_mode = DeliveryMode::Auto;
+        claims[0].banner = "ready".into();
+        assert!(needs_announcement(&old, &claims, 301));
+    }
+
     #[test]
     fn same_wire_id_has_stable_distinct_local_routes() {
         let store = Store::open(":memory:", ["here"], || 0).unwrap();

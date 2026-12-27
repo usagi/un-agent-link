@@ -87,6 +87,10 @@ un-agent-link monitor    # Open the desktop Live Mesh Monitor directly
 
 The daemon records a bounded local-only metadata audit log at `<profile>/activity-log.jsonl` (mode `0600` on Unix, never synced over Zenoh, no message bodies or native thread UUIDs) and surfaces `health` (`ok | warning | error | paused | frozen | offline`) and `adapter_issues` directly in `doctor` and the GUI.
 
+For a running v2 daemon, use `un-agent-link v2 doctor --dir DIR --json` on both nodes. The sender's optional `recent_delivery_issues` lists up to 32 failed attempts, including attempts that later succeeded. Entries contain the local outbox row, kind, attempt number, Unix time and category. A missing response (`no_responder`) does not establish whether the recipient accepted a message. Check the existing request before considering another send.
+
+An `overloaded` response can have several causes. Check whether the receiver's `replay_capacity_rejections` increased during the same period. This counter covers authenticated queries from all peers that hit the replay cache limit. Both diagnostics reset at daemon restart and exclude message bodies and transport error text.
+
 ## GUI Themes & Options
 
 The desktop GUI is single-instance per profile directory (re-launching raises and focuses the existing window, and geometry/tab are persisted in `<profile>/gui-window.json`). It defaults to **Moon** (warm twilight purple matching the application icon) and supports instant zero-restart switching between **Moon**, **Light (Day)**, **Dark (Night)**, and **System**.
