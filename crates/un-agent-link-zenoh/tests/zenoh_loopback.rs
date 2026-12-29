@@ -415,6 +415,47 @@ async fn mtls_messaging_verified_wildcard_and_outbound_only() {
     assert!(names.contains(&alpha_keys.name));
     assert!(names.contains(&beta_keys.name));
 
+    // Exercise both directions on one established TLS connection. The reader
+    // can be pending while the writer sends frames spanning several TLS records.
+    let mut echoes = Vec::new();
+    for rx in [alpha_rx.clone(), beta_rx.clone()] {
+        echoes.push(tokio::spawn(async move {
+            for _ in 0..64 {
+                let item = rx.recv_artifact().await.unwrap();
+                let InboundItem::Query(req) = item.item else {
+                    panic!("expected query")
+                };
+                req.reply
+                    .send(un_agent_link_protocol::crypto::sha256(&req.payload).to_vec())
+                    .unwrap();
+            }
+        }));
+    }
+    let mut sends = Vec::new();
+    for (out, target, marker) in [
+        (alpha.outbound(), beta_keys.name.clone(), 0x42),
+        (beta.outbound(), alpha_keys.name.clone(), 0x61),
+    ] {
+        let key = KeyExprV2::artifact(cluster.id, target);
+        sends.push(tokio::spawn(async move {
+            for seq in 0..64 {
+                let mut payload = vec![marker; 32769];
+                payload[0] = seq;
+                let reply = out
+                    .get_unicast(&key, payload.clone(), Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                assert_eq!(reply, un_agent_link_protocol::crypto::sha256(&payload));
+            }
+        }));
+    }
+    for job in sends.into_iter().chain(echoes) {
+        tokio::time::timeout(Duration::from_secs(20), job)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     // get_unicast_verified returns ReplyVerificationFailed when responder replies junk.
     let art_key = KeyExprV2::artifact(cluster.id, alpha_keys.name.clone());
     let ((), verify_err) = tokio::join!(
