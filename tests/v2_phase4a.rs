@@ -8,6 +8,10 @@
 //! - Failed artifact outbox re-enqueue on explicit retry
 //! - Periodic stale artifact reconciliation + orphan `.bin` sweep
 //! - Issuance floor digest inclusion check during `RecoverySyncOnly` recovery
+//!
+//! The four single-pass delivery tests use paused Tokio time. Their lease and retry
+//! clock is explicit, and host scheduling or blocking SQLite work must not consume
+//! the simulated RPC budget. Tests of real worker latency keep wall-clock time.
 
 use rusqlite::Connection;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -443,7 +447,7 @@ async fn outbox_worker_delivers_ask_reply_and_compressed_artifact_end_to_end() {
     ob.abort_all();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn outbox_worker_handles_stale_in_flight_reclaim_ack_loss_and_stale_recipient_key() {
     let dir = tempfile::tempdir().unwrap();
     let ca = generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400).unwrap();
@@ -823,7 +827,7 @@ async fn outbox_worker_handles_stale_in_flight_reclaim_ack_loss_and_stale_recipi
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn outbox_worker_isolates_offline_peer_and_enforces_capacity_limits() {
     let dir = tempfile::tempdir().unwrap();
     let ca = generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400).unwrap();
@@ -1328,7 +1332,7 @@ fn periodic_stale_artifact_reconciliation_and_issuance_floor_recovery() {
     let _ = &mut forged_store_dir;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ask_artifact_ordering_retry_until_deadline_and_immutable_reply_expiry() {
     let dir = tempfile::tempdir().unwrap();
     let ca = generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400).unwrap();
@@ -2087,7 +2091,7 @@ async fn state_sync_over_16_pages_continuation_backoff_and_healthy_only_bootstra
     g_d.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn artifact_direction_symmetry_saved_sessions_key_and_streaming_outbox_refill() {
     let dir = tempfile::tempdir().unwrap();
     let ca = generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400).unwrap();
@@ -2965,4 +2969,31 @@ fn schema_v2_to_v3_migration_and_persistent_recovery_audit() {
         .unwrap();
         assert!(s.floorless_recovery_warning().is_none());
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_delivery_clock_still_times_out_an_unanswered_rpc() {
+    use un_agent_link_zenoh::{KeyExprV2, TransportError};
+
+    let bus = InMemoryBus::new(cluster_id());
+    let register = |name| {
+        bus.register_node(
+            node(name),
+            false,
+            &InboundQueuesConfig::default(),
+            PreAuthRateLimitConfig::default(),
+            OutboundSchedulerConfig::default(),
+        )
+        .unwrap()
+    };
+    let sender = register("alpha");
+    // Keep the queue open without a worker to distinguish timeout from NoResponder.
+    let _receiver = register("beta");
+    let key = KeyExprV2::deliver(cluster_id(), node("beta"));
+    let budget = Duration::from_secs(2);
+    let start = tokio::time::Instant::now();
+    let result = sender.get_unicast(&key, vec![1], budget).await;
+    assert!(matches!(result, Err(TransportError::RpcTimeout)));
+    assert!(start.elapsed() >= budget);
+    assert_eq!(sender.outbound_metrics().rpc_timeouts, 1);
 }
