@@ -397,7 +397,6 @@ async fn outbox_worker_delivers_ask_reply_and_compressed_artifact_end_to_end() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert!(got_ask, "beta should receive ask via outbox worker");
-    assert!(!sse_events.lock().unwrap().is_empty());
 
     // Confirm alpha's ask outbox reached Delivered.
     for _ in 0..30 {
@@ -424,6 +423,18 @@ async fn outbox_worker_delivers_ask_reply_and_compressed_artifact_end_to_end() {
             .delivery_state,
         DeliveryState::Delivered
     );
+
+    // The inbound store lock is released before the SSE callback. Only the
+    // delivery ACK guarantees that the callback has run.
+    {
+        let events = sse_events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        let (agent, msg) = &events[0];
+        assert_eq!(agent, "claude");
+        let event: serde_json::Value = serde_json::from_str(msg).unwrap();
+        assert_eq!(event["event"], "ask");
+        assert_eq!(event["request_id"], req_id.as_str());
+    }
 
     // Enqueue a compressible outbound artifact on alpha and verify delivery to beta.
     let art_bytes = vec![b'Z'; 4096];
