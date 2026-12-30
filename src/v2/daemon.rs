@@ -966,6 +966,9 @@ pub fn init_v2_cluster(
     let issuer_epoch =
         IssuerEpochV2::sign(&ca.keypair, cluster_id, 1, opts.node_name.clone(), now_unix)?;
     store.insert_issuance(iss_ev)?;
+    // This fresh leaf already belongs to the initial epoch. Leaving the
+    // applied epoch at zero would rotate it on the first maintenance tick.
+    store.set_applied_cert_epoch(cert_epoch.cert_epoch)?;
     store.insert_cert_epoch(cert_epoch)?;
     store.promote_active_issuer(issuer_epoch)?;
     store.mark_initialized()?;
@@ -1041,6 +1044,9 @@ pub fn save_enrolled_v2_node(
         enrolled.verified.initial_trust_state(),
     )?;
     store.issuances_mut().observe_leaf(&enrolled.verified.leaf);
+    // Record only the epoch verified during enrollment. A newer epoch
+    // learned during bootstrap must still trigger renewal.
+    store.set_applied_cert_epoch(enrolled.verified.cert_epoch)?;
     drop(store);
 
     let node_key_pem = Zeroizing::new(encode_pem("PRIVATE KEY", &ed_key.to_pkcs8_der()));

@@ -1,6 +1,6 @@
 [package]
 name = "un-agent-link-zenoh"
-version = "2.0.2"
+version = "2.0.3"
 edition = "2024"
 license = "MIT"
 description = "Official Zenoh transport binding for UN-AgentLink Protocol v2"

@@ -1523,6 +1523,17 @@ async fn recovery_sync_only_pauses_outbox_and_recovers_via_known_peers_without_i
 #[cfg(feature = "zenoh")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn zero_manual_seeding_invite_join_sync_and_ask_reply_over_zenoh_mtls() {
+    exercise_fresh_enrollment(1).await;
+}
+
+#[cfg(feature = "zenoh")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn joining_at_later_epoch_preserves_only_the_verified_generation() {
+    exercise_fresh_enrollment(7).await;
+}
+
+#[cfg(feature = "zenoh")]
+async fn exercise_fresh_enrollment(epoch: u64) {
     let dir = tempfile::tempdir().unwrap();
     let alpha_dir = dir.path().join("alpha");
     let beta_dir = dir.path().join("beta");
@@ -1543,6 +1554,16 @@ async fn zero_manual_seeding_invite_join_sync_and_ask_reply_over_zenoh_mtls() {
 
     // Real TCP SPAKE2 invite/join flow with ZERO manual DB seeding on beta.
     let (_a_cfg, a_id, mut a_store) = load_v2_identity_and_store(&alpha_dir, now).unwrap();
+    if epoch > 1 {
+        let signed = un_agent_link_protocol::state::CertEpochV2::sign(
+            a_id.ca_key.as_ref().unwrap(),
+            a_id.cluster_id,
+            epoch,
+            now,
+        )
+        .unwrap();
+        a_store.insert_cert_epoch(signed).unwrap();
+    }
     let invite_id = [0x77u8; 16];
     let code = un_agent_link_protocol::onboarding::normalize_invite_code("123456").unwrap();
     a_store
@@ -1609,6 +1630,27 @@ async fn zero_manual_seeding_invite_join_sync_and_ask_reply_over_zenoh_mtls() {
     un_agent_link::v2::save_enrolled_v2_node(&beta_dir, &enrolled, &beta_ed, &beta_x, b_opts)
         .unwrap();
 
+    if epoch > 1 {
+        assert_eq!(enrolled.verified.cert_epoch, epoch);
+        let (_, issuer, _) = load_v2_identity_and_store(&alpha_dir, now).unwrap();
+        let next = un_agent_link_protocol::state::CertEpochV2::sign(
+            issuer.ca_key.as_ref().unwrap(),
+            issuer.cluster_id,
+            epoch + 1,
+            now,
+        )
+        .unwrap();
+        {
+            let (_, _, mut joined) = load_v2_identity_and_store(&beta_dir, now).unwrap();
+            assert_eq!(joined.applied_cert_epoch(), epoch);
+            joined.insert_cert_epoch(next).unwrap();
+        }
+        let (_, _, reopened) = load_v2_identity_and_store(&beta_dir, now).unwrap();
+        assert_eq!(reopened.latest_cert_epoch().unwrap().cert_epoch, epoch + 1);
+        assert_eq!(reopened.applied_cert_epoch(), epoch);
+        return;
+    }
+
     // Verify known peers persisted automatically without manual seeding.
     assert_eq!(
         un_agent_link::v2::load_known_peers(&V2ProfileDir::new(&beta_dir).known_peers_path()),
@@ -1654,6 +1696,15 @@ async fn zero_manual_seeding_invite_join_sync_and_ask_reply_over_zenoh_mtls() {
         beta_d.runtime().store.lock().unwrap().trust_state(),
         DaemonTrustState::Healthy
     );
+
+    // First maintenance after bootstrap must not replace either fresh leaf.
+    for daemon in [&alpha_d, &beta_d] {
+        assert_eq!(
+            daemon.runtime().store.lock().unwrap().applied_cert_epoch(),
+            1
+        );
+        assert!(!daemon.trigger_auto_renewal_once().await.unwrap());
+    }
 
     let sid_a = init_mcp_session(alpha_mcp_port, "/mcp/claude", tok_a.as_str()).await;
     let sid_b = init_mcp_session(beta_mcp_port, "/mcp/claude", tok_b.as_str()).await;

@@ -1486,6 +1486,8 @@ pub struct EnrollmentExpectation<'a> {
 /// Newly enrolled nodes always enter `DaemonTrustState::BootstrapSyncRequired` (§6.4, §7.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedEnrollment {
+    /// CA-signed certificate epoch accompanying this enrollment.
+    pub cert_epoch: u64,
     pub ca_cert_der: Vec<u8>,
     pub ca_pubkey: [u8; 32],
     pub leaf: VerifiedLeafCert,
@@ -1539,6 +1541,7 @@ pub fn verify_enrolled_bundle(
     bundle.issuer_epoch.verify(&ca_pub, expect.cluster_id)?;
     bundle.cert_epoch.verify(&ca_pub, expect.cluster_id)?;
     Ok(VerifiedEnrollment {
+        cert_epoch: bundle.cert_epoch.cert_epoch,
         ca_cert_der,
         ca_pubkey: ca_pub,
         leaf,
