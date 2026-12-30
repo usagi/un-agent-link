@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Call {
+    Handoff {
+        request: Value,
+    },
     Participants {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_tags: Option<crate::session_tags::SessionTags>,
@@ -329,6 +332,7 @@ impl Call {
         start: Instant,
     ) -> Result<(Value, Duration), StoreError> {
         let (data, ready, wait) = match self {
+            Self::Handoff { .. } => return Err(StoreError::Conflict),
             Self::Notifications { enabled } => (
                 json!({"enabled":store.notifications(actor,*enabled)?}),
                 true,

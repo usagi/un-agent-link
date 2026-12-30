@@ -1168,6 +1168,13 @@ impl ServerHandler for Server {
                     .push(json!("session"));
             }
         } else if self.backend.is_dynamic() {
+            tools.push(tool("handoff","Local work ledger. Use list, show, checkpoint, preview, propose, accept or finish. Pass exact expected from show and a fresh 32-hex command ID for each change. Propose shares the checkpoint with a local recipient. Check its content and destination first. Never include secrets. Acceptance requires operator review before resuming. No inherited authority or reply rights.",
+                json!({"request":{"type":"object","properties":{
+                    "action":{"enum":["list","show","checkpoint","preview","propose","accept","finish"]},
+                    "after":{"type":"string"},"reviewed":{"type":"string","description":"Only after checking the preview, copy reviewed, recipient, expected and to from it."},"command":{"type":"string"},"expected":{"type":"object"},"work":{"type":"string"},
+                    "to":{"type":"string"},"recipient":{"type":"string","description":"Live binding from list.recipients[to]"},
+                    "checkpoint":{"type":"string"},"note":{"type":"object","description":"goal, repository, branch, baseline (full SHA), dirty (boolean), completed, unverified, protected, outstanding, evidence, next. Other fields are strings."}
+                },"required":["action"],"additionalProperties":false}}),&["request"]));
             for item in &mut tools {
                 let schema = Arc::make_mut(&mut item.input_schema);
                 schema.get_mut("properties").unwrap()["as_session"] = json!({

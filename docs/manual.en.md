@@ -131,3 +131,35 @@ If UNPM reports AppBusy on Windows, finish pending work, stop the MCP and monito
 Use `diagnose --to ADDRESS` for delivery availability or `diagnose REQUEST_ID` for a body-free report. Inbox-only recipients do not wake automatically. Reconcile unknown outcomes with the recipient first. Reuse the same key and content for identical retries. To disable sending and accepting optional LAN advertisements, restart the daemon with `UAL_DISABLE_SESSION_TAGS=1`.
 
 </details>
+
+<details>
+<summary>Hand off work between signed stdio MCP sessions on one device</summary>
+
+1. The operator sends `{"action":"init"}` for initial setup only, then `{"action":"list"}` on standard input to `un-agent-link --config DIR/ops operator handoff`, checks the live recipients and creates a task. Tasks with identical names get distinct `work` IDs.
+2. The assignee calls the MCP tool `handoff` with `{"request":{"action":"list"}}`. Save a checkpoint at a stopping point, review the recipient and contents, then propose a transfer. The successor reads the checkpoint and accepts.
+3. The operator reconciles the actual working tree and outstanding activity before confirming. Acceptance alone does not resume work. Reply rights stay with the original recipient. If needed, the requester sends a separate follow-up referencing the old ID.
+
+Send JSON directly to the operator command or nest it under `request` for MCP. On a shared connection pass `as_session` outside that object. For every change, supply a fresh random 32-digit hexadecimal `command` ID. Include the latest `expected` object from `list` for creation or `show` for existing work. Restore a missing ledger before any changes. Reuse identical inputs only for an identical retry. If uncertain, check `show` first.
+
+| Action | Inputs and checks |
+|---|---|
+| Operator `create` | `project`, `title`, assignee address in `owner`, matching binding from list's recipients in `recipient` |
+| `show` | Pass the task ID as `work` to inspect the current state |
+| Owner `checkpoint` | Put the example fields below in `note`. Exclude transcripts, secrets and past approvals |
+| `preview` | Check the note to be shared using `work` and successor address `to`. No delivery occurs |
+| Owner `propose` | Copy `to`, `recipient`, `reviewed` and `expected` from preview. Grants local read access to the successor and freezes owner changes |
+| Successor `accept` | Pass the reviewed note ID as `checkpoint`. Wait for operator confirmation |
+| Operator `confirm` | Supply `checkpoint`, `baseline` and a `reason`. Set `verified` to true only after checking the commit, outstanding changes and termination of external work. If missing, first run operator `reconstruct` with a `note` rebuilt from real evidence and a `reason` |
+| Owner `finish` | Mark the work complete |
+
+```json
+{"goal":"Check rendering","repository":"example","branch":"topic","baseline":"1111111111111111111111111111111111111111","dirty":true,"completed":"implementation","unverified":"hardware","protected":"settings","outstanding":"prior request ID","evidence":"test report","next":"compare changes"}
+```
+
+If the owner is unavailable, the operator runs `preview` and `replace` with the proposal fields plus a `reason`, then confirms separately. Use `cancel` with a reason for a hold. Disconnect, restart or rollback never restores authority based on address reuse. If two independent copies of the ledger have committed divergent decisions, an operator verifies the divergence and records `conflict` on both with the other tip ID in `other_head` and a `reason`. Stop the old authority, reconcile changes, then run `preview`, `resolve` (replacement fields plus other_head) and `confirm` on the retained copy.
+
+Lists return up to 32 entries. Pass `next` as `after` to continue. Operators can check history using `audit` with a `work` ID. Failed history checks block transfers and show only the operator an `integrity_hold` entry. Keep its ID, stop and restore a consistent backup. At 30,720 pages new tasks and ordinary updates stop to leave room for operator actions. The SQLite limit is 32,768 pages. Nothing is purged automatically. At capacity, hold work and archive the ledger while stopped.
+
+Preserve private profile file `work.sqlite3` through rollback. Code running under the same OS account is trusted. This ledger cannot fence external editors or remote filesystems. Share reviewed excerpts across devices by ordinary request only. No automatic transfer of ledger, permissions or chat history occurs.
+
+</details>

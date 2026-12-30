@@ -6,6 +6,7 @@ mod notifications;
 mod tray;
 #[cfg(windows)]
 pub(crate) mod windows;
+mod work;
 #[cfg(unix)]
 use std::{
     fs,
@@ -185,7 +186,23 @@ async fn handle(
             if let Err(e) = registry.authorize(&mut store, &who, &op, &nonce, &data, &sig) {
                 return (Err(e), None);
             }
+            if matches!(
+                &op,
+                auth::Operation::WorkAdmin(_) | auth::Operation::Mail(crate::Call::Handoff { .. })
+            ) && !matches!(store.current_mode().as_deref(), Ok("open"))
+            {
+                return (
+                    Err("handoff unavailable while intake is paused".into()),
+                    None,
+                );
+            }
             match op {
+                auth::Operation::WorkAdmin(op) => {
+                    (registry.handoff(&who, true, op.work_admin), None)
+                }
+                auth::Operation::Mail(crate::Call::Handoff { request }) => {
+                    (registry.handoff(&who, false, request), None)
+                }
                 auth::Operation::Admin(op) => (
                     store
                         .operate(op)

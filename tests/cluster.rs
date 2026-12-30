@@ -2282,3 +2282,123 @@ fn monitor_resume(migrate: bool) {
     resumed.close();
     peer.close();
 }
+
+#[test]
+fn signed_local_handoff_keeps_reply_rights_and_holds_after_restart() {
+    use serde_json::json;
+    let _lock = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = tempfile::tempdir().unwrap();
+    let node = tmp.path().join("node");
+    let dir = node.to_str().unwrap();
+    run_json(&[
+        "init",
+        "--dir",
+        dir,
+        "--name",
+        "maple",
+        "--listen",
+        "tls/127.0.0.1:0",
+        "--multicast-interface",
+        LOOPBACK_IFACE,
+    ]);
+    let launch = || {
+        let d = Guard(
+            Command::new(BIN)
+                .args(["start", "--dir", dir])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        wait_for_participants(
+            &node.join("codex.json"),
+            &["maple-claude"],
+            Duration::from_secs(12),
+        );
+        d
+    };
+    let operator = |command: Value| {
+        let mut child = Command::new(BIN)
+            .arg("--config")
+            .arg(node.join("ops"))
+            .args(["operator", "handoff"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(command.to_string().as_bytes())
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success());
+        serde_json::from_slice::<Value>(&result.stdout).unwrap()
+    };
+    let daemon = launch();
+    let mut old = McpClient::spawn(&node.join("codex.json"));
+    let mut new = McpClient::spawn(&node.join("claude.json"));
+    let a = old.call_tool(1, "participants", json!({}))["self"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let b = new.call_tool(1, "participants", json!({}))["self"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let next = || uuid::Uuid::new_v4().simple().to_string();
+    let mut excess = Command::new(BIN)
+        .arg("--config")
+        .arg(node.join("ops"))
+        .args(["operator", "handoff"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut bytes = json!({"action":"init"}).to_string().into_bytes();
+    bytes.resize(65536, b' ');
+    bytes.push(b' ');
+    excess.stdin.take().unwrap().write_all(&bytes).unwrap();
+    assert!(!excess.wait().unwrap().success());
+    assert!(!node.join("work.sqlite3").exists());
+    let live = operator(json!({"action":"init"}));
+    let created = operator(
+        json!({"action":"create","expected":live["expected"],"owner":a,"recipient":live["recipients"][&a],"project":"project","title":"review","command":next()}),
+    );
+    let w = &created["work"];
+    let original = new.call_tool(2, "ask", json!({"to":a,"question":"original"}));
+    let checkpoint=old.call_tool(2,"handoff",json!({"request":{"action":"checkpoint","command":next(),"expected":created["expected"],"note":{
+        "goal":"review","repository":"fixture","branch":"test","baseline":"a".repeat(40),"dirty":true,"completed":"draft","unverified":"tests","protected":"settings","outstanding":original["id"],"evidence":"report","next":"check"
+    }}}));
+    let v = old.call_tool(
+        30,
+        "handoff",
+        json!({"request":{"action":"preview","work":w,"to":b}}),
+    );
+    assert_eq!(v["note"]["outstanding"], original["id"]);
+    let proposed=old.call_tool(3,"handoff",json!({"request":{"action":"propose","reviewed":v["reviewed"],"command":next(),"expected":checkpoint["expected"],"to":b,"recipient":live["recipients"][&b]}}));
+    let shown = new.call_tool(3, "handoff", json!({"request":{"action":"show","work":w}}));
+    assert_eq!(shown["note"]["outstanding"], original["id"]);
+    let accepted=new.call_tool(4,"handoff",json!({"request":{"action":"accept","command":next(),"expected":proposed["expected"],"checkpoint":shown["checkpoint"]}}));
+    assert_eq!(accepted["phase"], "review");
+    let confirmed = operator(
+        json!({"action":"confirm","verified":true,"reason":"reconciled","baseline":"a".repeat(40),"command":next(),"expected":accepted["expected"],"checkpoint":shown["checkpoint"]}),
+    );
+    assert_eq!(confirmed["owner"], b);
+    new.send(json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"reply","arguments":{"request_id":original["id"],"answer":"wrong"}}}));
+    assert_eq!(new.recv_id(5)["result"]["isError"], true);
+    old.call_tool(
+        4,
+        "reply",
+        json!({"request_id":original["id"],"answer":"correct"}),
+    );
+    drop(old);
+    drop(new);
+    drop(daemon);
+    let _restarted = launch();
+    let held = operator(json!({"action":"show","work":w}));
+    assert_eq!(held["phase"], "recovery_hold");
+    assert_ne!(held["expected"]["epoch"], confirmed["expected"]["epoch"]);
+    assert_eq!(held["note"]["outstanding"], original["id"]);
+}

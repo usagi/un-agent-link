@@ -123,10 +123,17 @@ pub enum Channel {
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
 pub enum Operation {
+    WorkAdmin(WorkAdmin),
     Admin(un_agent_link::sqlite::control::Operator),
     Mail(crate::Call),
     Manage(Control),
     Channel(Channel),
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkAdmin {
+    pub work_admin: serde_json::Value,
 }
 
 const MAX_SAVED_DYNAMIC: usize = 64;
@@ -176,6 +183,7 @@ impl SavedDynamic {
 
 #[derive(Clone)]
 struct LiveMeta {
+    incarnation: String,
     reservation_scope: String,
     base_actor: String,
     scope_key: Option<String>,
@@ -314,6 +322,7 @@ pub struct Registry {
     live: BTreeMap<String, Public>,
     live_meta: BTreeMap<String, LiveMeta>,
     saved: Option<(PathBuf, SavedSessionsFile)>,
+    work_epoch: String,
 }
 
 fn read_registry(path: &Path) -> Result<BTreeMap<String, Public>, String> {
@@ -376,6 +385,7 @@ impl Registry {
             live: BTreeMap::new(),
             live_meta: BTreeMap::new(),
             saved: None,
+            work_epoch: String::new(),
         })
     }
 
@@ -394,6 +404,9 @@ impl Registry {
                 }
             }
         }
+        self.work_epoch = un_agent_link_protocol::identity::to_lower_hex(
+            &challenge().map_err(|_| "random source unavailable")?,
+        );
         self.saved = Some((path, data));
         Ok(())
     }
@@ -569,7 +582,7 @@ impl Registry {
         self.live_meta
             .retain(|s, _| store.local_sessions().contains(s));
         let key = match op {
-            Operation::Admin(_) => self.operators.get(who),
+            Operation::Admin(_) | Operation::WorkAdmin(_) => self.operators.get(who),
             Operation::Manage(Control::Register { .. }) => {
                 self.apps.get(who).or_else(|| self.fixed.get(who))
             }
@@ -593,6 +606,28 @@ impl Registry {
         signature::UnparsedPublicKey::new(&signature::ED25519, key)
             .verify(&signed(nonce, data), sig)
             .map_err(|_| "session authentication failed".into())
+    }
+
+    pub fn handoff(
+        &self,
+        who: &str,
+        admin: bool,
+        request: serde_json::Value,
+    ) -> Result<(serde_json::Value, std::time::Duration), String> {
+        let path = self
+            .saved
+            .as_ref()
+            .ok_or("handoff requires a local profile")?
+            .0
+            .with_file_name("work.sqlite3");
+        let live = self
+            .live_meta
+            .iter()
+            .filter(|(addr, _)| self.live.contains_key(*addr))
+            .map(|(addr, m)| (addr.clone(), m.incarnation.clone()))
+            .collect();
+        super::work::handle(&path, &self.work_epoch, &live, who, admin, request)
+            .map(|v| (v, std::time::Duration::ZERO))
     }
 
     pub fn manage(
@@ -635,6 +670,9 @@ impl Registry {
                 resume_scope,
                 thread_id,
             } => {
+                let incarnation = un_agent_link_protocol::identity::to_lower_hex(
+                    &challenge().map_err(|_| "random source unavailable")?,
+                );
                 if self.native_apps.contains(who)
                     && self.live.keys().any(|s| s.split('/').nth(1) == Some(who))
                 {
@@ -841,6 +879,7 @@ impl Registry {
                 self.live_meta.insert(
                     address.clone(),
                     LiveMeta {
+                        incarnation,
                         reservation_scope: scope.clone(),
                         base_actor: who.to_owned(),
                         scope_key: scope_key.clone(),
@@ -931,6 +970,7 @@ mod channel_tests {
             live: BTreeMap::new(),
             live_meta: BTreeMap::new(),
             saved: None,
+            work_epoch: String::new(),
         };
 
         let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
@@ -968,6 +1008,7 @@ mod channel_tests {
             live: BTreeMap::new(),
             live_meta: BTreeMap::new(),
             saved: None,
+            work_epoch: String::new(),
         };
         let key = Ed25519KeyPair::from_seed_unchecked(&[1; 32]).unwrap();
         let other = Ed25519KeyPair::from_seed_unchecked(&[2; 32]).unwrap();

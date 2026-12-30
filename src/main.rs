@@ -67,7 +67,7 @@ impl Backend {
 }
 
 type Database = Store<fn() -> i64>;
-const USAGE: &str = "un-agent-link --config FILE [--machine NAME --app APP --session UUID] [--role LABEL] list | announce TEXT [--thread UUID]|--clear | notifications [on|off] | ask [--retry-key KEY] TO [TEXT] | inbox | ack ID | diagnose [ID] | recover ID | db-check | operator status|pause|freeze|thaw|resume|unresolved [AFTER] | reply ID [TEXT] | get ID [--wait SECONDS] [--compact] | mcp | claude-monitor | claude-rewake | daemon | session-keygen | app-keygen | app-run COMMAND [ARG ...]";
+const USAGE: &str = "un-agent-link --config FILE [--machine NAME --app APP --session UUID] [--role LABEL] list | announce TEXT [--thread UUID]|--clear | notifications [on|off] | ask [--retry-key KEY] TO [TEXT] | inbox | ack ID | diagnose [ID] | recover ID | db-check | operator status|pause|freeze|thaw|resume|handoff|unresolved [AFTER] | reply ID [TEXT] | get ID [--wait SECONDS] [--compact] | mcp | claude-monitor | claude-rewake | daemon | session-keygen | app-keygen | app-run COMMAND [ARG ...]";
 
 /// Optional compatibility checks in a dedicated client. These fields never
 /// select a signing key and are never forwarded to IPC or directory peers.
@@ -488,6 +488,29 @@ un-agent-link artifact send NODE REQUEST_ID FILE [--dir DIR] | artifact list [RE
         use un_agent_link::sqlite::control::Operator;
         if !config.ipc {
             return Err("operator requires signed IPC".into());
+        }
+        if args == ["handoff"] {
+            let mut raw = Vec::new();
+            io::stdin()
+                .take(65537)
+                .read_to_end(&mut raw)
+                .map_err(|_| "cannot read handoff input")?;
+            if raw.len() > 65536 {
+                return Err("handoff input exceeds 65536 bytes".into());
+            }
+            let request: Value = serde_json::from_slice(&raw)
+                .map_err(|_| "expected a handoff JSON command on stdin")?;
+            let (data, _) = daemon::request(
+                &daemon::socket(path),
+                &daemon::auth::load(path, &config.actor)?,
+                &config.actor,
+                &daemon::auth::WorkAdmin {
+                    work_admin: request,
+                },
+                Duration::ZERO,
+            )?;
+            println!("{data}");
+            return Ok(());
         }
         let op = match args {
             ["status"] => Operator::Status {},

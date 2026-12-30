@@ -128,3 +128,35 @@ Windows で UNPM が使用中（AppBusy）を報告した場合は、作業の�
 `diagnose --to ADDRESS` で確認できる配送状態、`diagnose REQUEST_ID` で本文なしの処理状況を確認する。受信箱のみの相手は自動起床しない。結果不明の場合は受信側と照合し、同じ依頼の再試行には同じキーと本文を使う。管理者はデーモンの環境に `UAL_DISABLE_SESSION_TAGS=1` を設定して再起動すると LAN の追加広告の送受信を停止できる。
 
 </details>
+
+<details>
+<summary>作業の担当を交代する（同じ端末の署名付き stdio MCP）</summary>
+
+1. 管理者が `un-agent-link --config DIR/ops operator handoff` の標準入力に初回のみ `{"action":"init"}`、以後は `{"action":"list"}` を渡す。既存台帳が見つからない場合は初期化せず復元する。接続中の担当を確認し、下の例に沿って作業を作る。同名の仕事でも `work` は異なる。
+2. 担当は MCP の `handoff` に `{"request":{"action":"list"}}` を渡す。区切りでメモを保存し、後任と内容を確認して交代を提案する。後任はメモを確認して引き受ける。
+3. 管理者が作業ツリーと未完了の処理を照合してから確定する。引き受けだけでは作業は再開されない。旧依頼の返信権限は移らない。必要なら依頼者が旧IDを参照して別の依頼を送る。
+
+管理コマンドは JSON を直接、MCP は同じ JSON を `request` の中に入れる。共有接続では `as_session` を外側に付ける。変更のたびに `command` に新しいランダムな32桁の16進数を指定し、作成時も含めて `list`（新規作成用）や `show` などから返った最新の `expected` オブジェクトを丸ごと添える。同じ操作の再試行だけは同じ入力を使う。状況が不明なら先に `show` で照合する。
+
+| 操作 | 渡す項目と確認内容 |
+|---|---|
+| 管理者 `create` | `project`、`title`、`owner` に担当アドレス、`recipient` に list の recipients 内の該当値 |
+| `show` | `work` に作業ID。現在の状態を読む |
+| 担当 `checkpoint` | `note` に下の内容を指定。原文、秘密、過去の許可を含めない |
+| `preview` | `work` と `to` で後任に開示するメモを確認。送信しない |
+| 担当 `propose` | preview の `to`、`recipient`、`reviewed`、`expected` を使用。後任にローカルで閲覧を許し、前任の変更を止める |
+| 後任 `accept` | `checkpoint` に確認したメモのID。管理者の確認待ちになる |
+| 管理者 `confirm` | `checkpoint` と `baseline`、確認した根拠 `reason`。基準コミット、未保存の差分、外部作業の停止を確認できた場合のみ `verified` を true にする。メモがなければ先に管理者が `reconstruct` に実物から復元した `note` と `reason` を渡す |
+| 担当 `finish` | 作業を完了する |
+
+```json
+{"goal":"描画確認","repository":"example","branch":"topic","baseline":"1111111111111111111111111111111111111111","dirty":true,"completed":"実装","unverified":"実機","protected":"設定","outstanding":"旧依頼ID","evidence":"試験記録","next":"差分を照合"}
+```
+
+前任不在時は管理者が `preview` 後に `replace` を使う。提案と同じ確認項目に `reason` を追加し、別途 `confirm` する。保留は `cancel` と `reason`。切断、再起動、旧版復帰後には同じアドレスが再登場しても自動で権限を戻さない。複製した正本で二つの交代が確定したと人が確認した場合は、両方で `conflict` に別の先頭ID `other_head` と `reason` を指定する。旧正本を停止して差分を統合し、残す側で `preview`、`resolve`（replace の項目と other_head）、`confirm` の順に進める。
+
+一覧は最大32件で、続きは `next` を `after` に渡す。管理者は `audit` と作業ID `work` で履歴を検査できる。 履歴不整合を検出した作業は管理者にだけ `integrity_hold` と表示し、交代を禁止する。作業IDを控え、停止して整合するバックアップから復元する。
+
+`work.sqlite3` はプロファイル内の私有ファイル。SQLite の上限は32,768ページ。30,720ページで新規作業と通常の更新を止め、管理操作の余地を残す。自動削除はしない。容量に達した場合は作業を保留し、停止中に台帳を保全する。旧版に戻すときも保全する。同じOSアカウント内のコードは信頼する前提で、外部エディタや他の端末の書き込みを排他しない。他端末には確認済みの抜粋だけを通常の依頼で共有できる。台帳、権限、会話履歴の自動転送はない。
+
+</details>
