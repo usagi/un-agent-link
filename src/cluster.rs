@@ -1658,7 +1658,7 @@ pub fn read_cluster_meta(dir: &Path) -> Result<(String, String, bool)> {
     let id = ca_cn
         .strip_prefix("ual-cluster-")
         .filter(|s| valid_cluster_id(s))
-        .context("ca.pem is not a UN-AgentLink cluster CA")?
+        .context("ca.pem is not a U.N. AgentLink cluster CA")?
         .to_owned();
     let node_bytes = fs::read(dir.join("node.pem"))
         .with_context(|| format!("missing node.pem at {}", dir.display()))?;
@@ -2883,7 +2883,7 @@ pub fn run_top(dir: &Path) -> Result<()> {
         }
         let self_node = snap["self_node"].as_str().unwrap_or("-");
         let mode = snap["mode"].as_str().unwrap_or("-");
-        println!("UN-AgentLink Live Monitor  |  node: {self_node}  |  intake: {mode}");
+        println!("U.N. AgentLink Live Monitor  |  node: {self_node}  |  intake: {mode}");
         println!("{}", "-".repeat(72));
         if let Some(nodes) = snap["nodes"].as_object() {
             println!("ONLINE NODES ({}):", nodes.len());

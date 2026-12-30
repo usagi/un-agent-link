@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 pub fn content(n: &Notice) -> String {
     format!(
-        "UN-AgentLink {} {}. Check MCP {}.",
+        "U.N. AgentLink {} {}. Check MCP {}.",
         n.kind,
         n.request_id,
         if n.kind == "ask" { "inbox" } else { "result" }

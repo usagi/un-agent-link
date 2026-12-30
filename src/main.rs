@@ -373,6 +373,7 @@ fn run(args: &[&str]) -> Result<(), String> {
         return Ok(());
     }
     if args.is_empty() || matches!(args, ["--help"] | ["-h"]) {
+        println!("U.N. AgentLink");
         #[cfg(all(feature = "zenoh", any(unix, windows)))]
         println!(
             "un-agent-link init [--dir DIR] [--name NODE] [--tag TAG ...] [--description TEXT]\n\

@@ -1,4 +1,4 @@
-//! Official Zenoh wire binding for UN-AgentLink Protocol v2 (`docs/zenoh-transport.md`).
+//! Official Zenoh wire binding for U.N. AgentLink Protocol v2 (`docs/zenoh-transport.md`).
 //!
 //! By default this crate compiles with zero Zenoh dependency and provides:
 //! - Strict `ual/v2/c/<cluster_id_hex>/...` key expression builders and parsers

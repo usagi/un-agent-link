@@ -436,7 +436,7 @@ async fn run_dynamic(adapters: Vec<DynamicAdapter>, db: Shared) -> Result<(), St
                 }
             }
         }
-        let targets = with_store(&db, |store| Ok(store.local_target_sessions())).await?;
+        let targets = with_store(&db, |store| store.native_targets()).await?;
         let active_set: BTreeSet<String> = targets.iter().map(|(s, _, _)| s.clone()).collect();
         previous.retain(|k, _| active_set.contains(k));
         next_due.retain(|k, _| active_set.contains(k));

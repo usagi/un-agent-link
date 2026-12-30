@@ -1,4 +1,4 @@
-//! Transport-agnostic UN-AgentLink Protocol v2 reference implementation.
+//! Transport-agnostic U.N. AgentLink Protocol v2 reference implementation.
 //!
 //! Implements the normative rules from `docs/protocol.md`:
 //! - Strict RFC 8949 §4.2 Deterministic CBOR codec

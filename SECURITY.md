@@ -2,7 +2,7 @@
 
 ## Architecture & Trust Boundaries
 
-UN-AgentLink is designed around explicit, minimal trust boundaries:
+U.N. AgentLink is designed around explicit, minimal trust boundaries:
 
 1. **Cluster Transport (Network Boundary)**
    - Every node in a cluster holds an Ed25519 leaf certificate signed by a cluster-private Ed25519 CA (`ca.pem`).
@@ -20,7 +20,7 @@ UN-AgentLink is designed around explicit, minimal trust boundaries:
 
 4. **Plaintext Local Storage & Same-User Scope**
    - Consultations and artifacts inside the profile directory are stored unencrypted.
-   - UN-AgentLink does **not** isolate arbitrary malicious processes running as the same OS user.
+   - U.N. AgentLink does **not** isolate arbitrary malicious processes running as the same OS user.
 
 5. **Prompt-Injection Boundary**
    - Message bodies received from other agents or nodes are untrusted input.
@@ -34,7 +34,7 @@ The current Protocol v1 cluster transport (`1.0.x`) is designed for **trusted LA
 - Enrollment (`invite` / `join` / one-click `approve`), certificate renewal (`ca/renew`), and intra-cluster message endpoints rely on the cluster CA and trusted LAN/member assumptions rather than PAKE, issuance-ledger key binding, or per-sender signed envelopes.
 - Revocation enforcement (`revoked.json`) is cooperative at node name level across peers rather than enforced uniformly on every endpoint against authenticated certificate keys.
 
-Do not expose UN-AgentLink cluster ports directly to untrusted networks. Protocol v2 (planned for a future release) is tracked to introduce PAKE-based enrollment, key-bound certificate renewal, per-sender signed envelopes, and uniform endpoint-wide revocation checks.
+Do not expose U.N. AgentLink cluster ports directly to untrusted networks. Protocol v2 (planned for a future release) is tracked to introduce PAKE-based enrollment, key-bound certificate renewal, per-sender signed envelopes, and uniform endpoint-wide revocation checks.
 
 ## Supported Versions
 

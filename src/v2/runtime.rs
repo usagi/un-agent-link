@@ -495,6 +495,7 @@ pub struct V2DaemonRuntime {
     pub(super) delivery_issues:
         Mutex<std::collections::VecDeque<super::cli_contract::DeliveryAttempt>>,
     pub(crate) ipc_sessions: RwLock<LocalClaims>,
+    pub(crate) standby: RwLock<Vec<(MailboxId, String, u64)>>,
     pub(super) mcp: RwLock<std::sync::Weak<super::mcp_http::SharedState>>,
     pub(crate) info_changed: Arc<tokio::sync::Notify>,
     sync_cycles: Mutex<BTreeMap<NodeName, SyncCycleProgress>>,
@@ -545,6 +546,7 @@ impl V2DaemonRuntime {
             delivery_issues: Mutex::default(),
             hints: Mutex::default(),
             ipc_sessions: RwLock::default(),
+            standby: RwLock::default(),
             mcp: RwLock::default(),
             info_changed: Arc::new(tokio::sync::Notify::new()),
             sync_cycles: Mutex::new(BTreeMap::new()),
@@ -684,6 +686,17 @@ impl V2DaemonRuntime {
         request: &un_agent_link_protocol::identity::RequestId,
         sender: &NodeName,
     ) {
+        // A registered IPC seat is private to its own adapter. Never turn
+        // offline intake into an agent-wide HTTP notification.
+        if self
+            .standby
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|(id, _, _)| id == to)
+        {
+            return;
+        }
         let Some(notify) = self
             .sse_notifier
             .read()
@@ -700,8 +713,7 @@ impl V2DaemonRuntime {
         let kind = match kind {
             DeliverKind::Ask => "ask",
             DeliverKind::Reply => "reply",
-            DeliverKind::Receipt => "receipt",
-            DeliverKind::Extend => return,
+            DeliverKind::Receipt | DeliverKind::Extend => return,
         };
         let msg = serde_json::json!({
             "event": kind,
@@ -740,6 +752,8 @@ impl V2DaemonRuntime {
                 .into_iter()
                 .map(|c| c.mailbox_id.as_str().to_owned()),
         );
+        let standby = self.standby.read().unwrap_or_else(|e| e.into_inner());
+        fixed.extend(standby.iter().map(|(m, _, _)| m.as_str().to_owned()));
         if let Some(mcp) = self.live_mcp() {
             mcp.with_live_mailboxes(fixed, now, apply)
         } else {
@@ -970,6 +984,14 @@ impl V2DaemonRuntime {
         };
         (
             InfoSnapshotV2 {
+                standby: if self.allows_outbound(Purpose::Deliver) {
+                    self.standby
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone()
+                } else {
+                    vec![]
+                },
                 snapshot_generation,
                 snapshot_seq: seq,
                 snapshot_expires_at: now_unix.saturating_add(DEFAULT_INFO_SNAPSHOT_TTL_SECS),

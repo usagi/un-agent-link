@@ -51,7 +51,7 @@ pub(crate) fn export(dir: &str) -> anyhow::Result<()> {
         Ok(s.to_owned())
     };
     let entry = format!(
-        "[Desktop Entry]\nType=Application\nName=UN-AgentLink\nExec=\"{}\" --gui\nIcon={}\nTerminal=false\nCategories=Network;\nStartupWMClass=un-agent-link\n",
+        "[Desktop Entry]\nType=Application\nName=U.N. AgentLink\nExec=\"{}\" --gui\nIcon={}\nTerminal=false\nCategories=Network;\nStartupWMClass=un-agent-link\n",
         path(&exe)?,
         path(&icon)?
     );

@@ -1,9 +1,9 @@
 {
   "name": "un-agent-link",
-  "description": "Wake the current Claude Code session for its own UN-AgentLink notifications.",
+  "description": "Wake the current Claude Code session for its own U.N. AgentLink notifications.",
   "version": "0.1.0",
   "author": {
-    "name": "UN-AgentLink contributors"
+    "name": "U.N. AgentLink contributors"
   },
   "license": "MIT",
   "hooks": {

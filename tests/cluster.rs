@@ -2233,7 +2233,7 @@ fn monitor_resume(migrate: bool) {
     assert_eq!(
         rx.recv_timeout(Duration::from_secs(9)).unwrap(),
         format!(
-            "UN-AgentLink ask {}. Check MCP inbox.",
+            "U.N. AgentLink ask {}. Check MCP inbox.",
             ask["id"].as_str().unwrap()
         )
     );
@@ -2309,7 +2309,7 @@ fn monitor_resume(migrate: bool) {
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(9)).unwrap(),
             format!(
-                "UN-AgentLink ask {}. Check MCP inbox.",
+                "U.N. AgentLink ask {}. Check MCP inbox.",
                 alert["alert"].as_str().unwrap()
             )
         );
@@ -2427,7 +2427,7 @@ fn monitor_resume(migrate: bool) {
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(12)).unwrap(),
             format!(
-                "UN-AgentLink reply {}. Check MCP result.",
+                "U.N. AgentLink reply {}. Check MCP result.",
                 unread["id"].as_str().unwrap()
             )
         );
@@ -2496,7 +2496,7 @@ fn monitor_resume(migrate: bool) {
     assert_eq!(
         notices,
         [format!(
-            "UN-AgentLink ask {}. Check MCP inbox.",
+            "U.N. AgentLink ask {}. Check MCP inbox.",
             ask["id"].as_str().unwrap()
         )]
     );
@@ -2506,6 +2506,30 @@ fn monitor_resume(migrate: bool) {
     assert!(resumed.call_tool(1, "participants", json!({}))["banner"].is_null());
     resumed.close();
     peer.close();
+}
+
+fn handoff_command(node: &std::path::Path, command: Value) -> Option<Value> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(BIN)
+        .arg("--config")
+        .arg(node.join("ops"))
+        .args(["operator", "handoff"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(command.to_string().as_bytes())
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    result
+        .status
+        .success()
+        .then(|| serde_json::from_slice(&result.stdout).unwrap())
 }
 
 #[test]
@@ -2542,25 +2566,7 @@ fn signed_local_handoff_keeps_reply_rights_and_holds_after_restart() {
         );
         d
     };
-    let operator = |command: Value| {
-        let mut child = Command::new(BIN)
-            .arg("--config")
-            .arg(node.join("ops"))
-            .args(["operator", "handoff"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(command.to_string().as_bytes())
-            .unwrap();
-        let result = child.wait_with_output().unwrap();
-        assert!(result.status.success());
-        serde_json::from_slice::<Value>(&result.stdout).unwrap()
-    };
+    let operator = |command: Value| handoff_command(&node, command).unwrap();
     let daemon = launch();
     let mut old = McpClient::spawn(&node.join("codex.json"));
     let mut new = McpClient::spawn(&node.join("claude.json"));
@@ -2626,4 +2632,316 @@ fn signed_local_handoff_keeps_reply_rights_and_holds_after_restart() {
     assert_eq!(held["phase"], "recovery_hold");
     assert_ne!(held["expected"]["epoch"], confirmed["expected"]["epoch"]);
     assert_eq!(held["note"]["outstanding"], original["id"]);
+}
+
+#[test]
+fn migrated_standby_recovers_only_the_registered_conversation() {
+    use serde_json::json;
+    let _lock = CLUSTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let root = tempfile::tempdir().unwrap();
+    let node = root.path().join("node");
+    let dir = node.to_str().unwrap();
+    run_json(&[
+        "init",
+        "--dir",
+        dir,
+        "--name",
+        "maple",
+        "--listen",
+        "tls/127.0.0.1:0",
+        "--multicast-interface",
+        LOOPBACK_IFACE,
+    ]);
+    let output = root.path().join("v2");
+    let out = output.to_str().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    run_json(&["v2", "migrate", "create", dir, out, "--mcp-port", &port]);
+    assert!(
+        Command::new(BIN)
+            .args(["v2", "migrate", "enable-ipc", dir, out])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let cfg = node.join("codex.json");
+    let launch = || {
+        let d = Guard(
+            Command::new(BIN)
+                .args(["start", "--dir", dir])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        wait_for_participants(&cfg, &["maple-claude"], Duration::from_secs(12));
+        d
+    };
+    // Keep a separate stable image as endpoint owner, even during a rebuild.
+    // Log only synthetic adapter invocations.
+    #[cfg(target_os = "linux")]
+    let (log, _owner) = {
+        use std::os::unix::fs::PermissionsExt;
+        let server = std::fs::canonicalize("/bin/sleep").unwrap();
+        let owner = Guard(Command::new(&server).arg("180").spawn().unwrap());
+        let home = root.path().join("test-profile");
+        let exe = root.path().join("notify");
+        let calls = root.path().join("calls");
+        std::fs::create_dir_all(home.join("daemon")).unwrap();
+        std::fs::write(
+            home.join("daemon/test.json"),
+            json!({"pid":owner.0.id(),"csrfToken":"fixture","httpPort":65530}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &exe,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> '{}'
+case "$1" in
+queue) echo "Queued message {} for thread $3." ;;
+send-message) echo "{{\"response\":{{\"sendMessage\":{{\"recipientId\":\"$2\"}}}}}}" ;;
+*) exit 1 ;;
+esac
+"#,
+                calls.display(),
+                uuid::Uuid::from_u128(0x99)
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config = std::fs::OpenOptions::new()
+            .append(true)
+            .open(node.join("config.toml"))
+            .unwrap();
+        for app in ["codex", "antigravity"] {
+            writeln!(config,"\n[notifications.{app}]\nenabled=true\nexecutable={exe:?}\nhome={home:?}\nserver_executable={server:?}").unwrap();
+        }
+        (calls, owner)
+    };
+    let mut daemon = launch();
+    let operator = |command: Value| handoff_command(&node, command).unwrap();
+    let sender = uuid::Uuid::new_v4().to_string();
+    for app in ["codex", "claude", "antigravity"] {
+        let path = node.join(format!("{app}.json"));
+        let tid = uuid::Uuid::new_v4().to_string();
+        let mut receiver = McpClient::spawn(&path);
+        receiver.call_tool(1, "announce", json!({"as_session":tid,"banner":"editor"}));
+        let original =
+            receiver.call_tool(11, "participants", json!({"as_session":tid}))["self"].clone();
+        receiver.close();
+        let plan = || {
+            operator(
+                json!({"action":"standby_plan","native_wake":app=="codex","addresses":[original,"~maple/codex/ffffffff"]}),
+            )
+        };
+        let preview = plan();
+        assert_eq!(preview["ready"], 1, "{preview}");
+        let batch = operator(
+            json!({"action":"standby_apply","native_wake":app=="codex","addresses":preview["addresses"],"plan":preview["plan"]}),
+        );
+        assert_eq!(batch["registered"], 1);
+        assert_eq!(plan()["ready"], 0);
+        let undo = || operator(json!({"action":"standby_undo","batch":batch["batch"]}));
+        assert_eq!(undo()["undone"], 1);
+        assert_eq!(undo()["undone"], 0);
+        let fresh = plan();
+        assert_ne!(fresh["plan"], preview["plan"]);
+        assert!(handoff_command(&node,json!({"action":"standby_apply","native_wake":app=="codex","addresses":preview["addresses"],"plan":preview["plan"]})).is_none());
+        let batch2 = operator(
+            json!({"action":"standby_apply","native_wake":app=="codex","addresses":fresh["addresses"],"plan":fresh["plan"]}),
+        );
+        assert_eq!(batch2["registered"], 1);
+        let mut receiver = McpClient::spawn(&path);
+        let addr =
+            receiver.call_tool(2, "standby", json!({"as_session":tid,"enabled":true}))["address"]
+                .clone();
+        assert_eq!(
+            operator(json!({"action":"standby_undo","batch":batch2["batch"]}))["undone"],
+            0
+        );
+        assert!(
+            addr.as_str()
+                .unwrap()
+                .starts_with(&format!("~maple/{app}/"))
+        );
+        receiver.close();
+        let mut peer = McpClient::spawn(&cfg);
+        let lookup = json!({"as_session":sender});
+        let directory = peer.call_tool(1, "participants", lookup.clone());
+        assert_eq!(directory["standby"][0]["address"], addr, "{directory}");
+        assert_eq!(directory["standby"][0]["reachability"], "sleeping");
+        assert!(
+            !directory["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["address"] == addr)
+        );
+        let args = json!({"as_session":sender,"to":addr,"question":"review","retry_key":app});
+        let mid = peer.call_tool(2, "ask", args.clone())["id"].clone();
+        assert_eq!(peer.call_tool(3, "ask", args.clone())["id"], mid);
+        let result = json!({"as_session":sender,"request_id":mid});
+        assert_eq!(
+            peer.call_tool(10, "result", result.clone())["request_state"],
+            "delivered"
+        );
+        #[cfg(target_os = "linux")]
+        if app == "codex" {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains(mid.as_str().unwrap())
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "opted-in native wake must precede reconnect"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        let expired = peer.call_tool(
+            14,
+            "ask",
+            json!({"as_session":sender,"to":addr,"question":"old","ttl_secs":1}),
+        )["id"]
+            .clone();
+        std::thread::sleep(Duration::from_millis(1100));
+        assert_eq!(
+            peer.call_tool(
+                15,
+                "diagnose",
+                json!({"as_session":sender,"request_id":expired})
+            )["request"]["request_state"],
+            "expired"
+        );
+        peer.close();
+        drop(daemon);
+        daemon = launch();
+        let mut peer = McpClient::spawn(&cfg);
+        assert_eq!(peer.call_tool(1, "ask", args.clone())["id"], mid);
+        let mut receiver = McpClient::spawn(&path);
+        let other = uuid::Uuid::new_v4().to_string();
+        assert!(
+            receiver
+                .call_tool_rows(1, "inbox", json!({"as_session":other}))
+                .is_empty()
+        );
+        assert_eq!(
+            receiver.call_tool(2, "participants", json!({"as_session":tid}))["self"],
+            addr
+        );
+        let monitor = if app == "claude" {
+            let mut m = Guard(
+                Command::new(BIN)
+                    .arg("--config")
+                    .arg(&path)
+                    .arg("claude-monitor")
+                    .env("CLAUDE_CODE_SESSION_ID", &tid)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            let stdout = m.0.stdout.take().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                for l in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    if tx.send(l).is_err() {
+                        break;
+                    }
+                }
+            });
+            assert!(
+                rx.recv_timeout(Duration::from_secs(12))
+                    .unwrap()
+                    .contains(mid.as_str().unwrap())
+            );
+            Some((m, rx))
+        } else {
+            None
+        };
+        #[cfg(target_os = "linux")]
+        if app != "claude" {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let calls = std::fs::read_to_string(&log).unwrap_or_default();
+                if calls
+                    .lines()
+                    .any(|line| line.contains(&tid) && line.contains(mid.as_str().unwrap()))
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "no {app} wake {calls}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        let rows = receiver.call_tool_rows(3, "inbox", json!({"as_session":tid}));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], mid);
+        receiver.call_tool(4, "ack", json!({"request_id":mid,"as_session":tid}));
+        assert_eq!(
+            peer.call_tool(11, "result", result.clone())["request_state"],
+            "acknowledged"
+        );
+        receiver.call_tool(
+            5,
+            "reply",
+            json!({"as_session":tid,"request_id":mid,"answer":"reviewed"}),
+        );
+        assert_eq!(
+            peer.call_tool(2, "result", json!({"as_session":sender,"request_id":mid}))["answer"],
+            "reviewed"
+        );
+        assert_eq!(
+            peer.call_tool(12, "result", result)["request_state"],
+            "answered"
+        );
+        receiver.call_tool(
+            18,
+            "notifications",
+            json!({"as_session":tid,"enabled":false}),
+        );
+        receiver.close();
+        let quiet = peer.call_tool(
+            20,
+            "ask",
+            json!({"as_session":sender,"to":addr,"question":"quiet"}),
+        )["id"]
+            .clone();
+        let mut receiver = McpClient::spawn(&path);
+        let inbox = receiver.call_tool_rows(21, "inbox", json!({"as_session":tid}));
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0]["id"], quiet);
+        std::thread::sleep(Duration::from_millis(2100));
+        if let Some((_m, rx)) = monitor {
+            assert!(rx.try_recv().is_err());
+        }
+        #[cfg(target_os = "linux")]
+        if app != "claude" {
+            let calls = std::fs::read_to_string(&log).unwrap();
+            assert_eq!(calls.lines().filter(|l| l.contains(&tid)).count(), 1);
+            assert!(!calls.contains(&other));
+            assert!(!calls.contains(expired.as_str().unwrap()));
+            assert!(!calls.contains(quiet.as_str().unwrap()));
+        }
+        receiver.call_tool(6, "standby", json!({"as_session":tid,"enabled":false}));
+        receiver.close();
+        assert_eq!(plan()["ready"], 0);
+        assert!(
+            plan()["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["state"] == "withdrawn")
+        );
+        assert!(peer.call_tool(3, "participants", lookup)["standby"].is_null());
+        peer.send(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ask","arguments":{"as_session":sender,"to":addr,"question":"withdrawn"}}}));
+        assert_eq!(peer.recv_id(4)["result"]["isError"], true);
+        peer.close();
+    }
 }

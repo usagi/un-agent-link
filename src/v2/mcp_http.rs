@@ -1861,7 +1861,7 @@ async fn handle_post(
             "result": {
                 "protocolVersion": negotiated_version,
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": "un-agent-link", "version": env!("CARGO_PKG_VERSION") }
+                "serverInfo": { "name": "un-agent-link", "title":"U.N. AgentLink", "version": env!("CARGO_PKG_VERSION") }
             }
         });
         if let Resume::Issue(key, _) = &resume {

@@ -19,7 +19,7 @@ pub fn render_systemd_unit(exe: &Path, dir: &Path) -> String {
     let dir_s = dir.display().to_string().replace('"', "\\\"");
     format!(
         "[Unit]\n\
-Description=UN-AgentLink Daemon\n\
+Description=U.N. AgentLink Daemon\n\
 After=network-online.target\n\
 Wants=network-online.target\n\
 \n\

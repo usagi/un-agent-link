@@ -120,6 +120,11 @@ impl<F: Fn() -> i64> Store<F> {
         )?;
         let tx = self.db.transaction()?;
         tx.execute_batch("
+          CREATE TABLE IF NOT EXISTS attention.standby_native(address TEXT PRIMARY KEY,target TEXT NOT NULL) STRICT;
+          CREATE TABLE IF NOT EXISTS attention.standby_source(address TEXT PRIMARY KEY,revision TEXT NOT NULL,batch TEXT NOT NULL) STRICT;
+          CREATE TABLE IF NOT EXISTS attention.standby(address TEXT PRIMARY KEY,banner TEXT NOT NULL,last_seen INTEGER NOT NULL) STRICT;
+          CREATE TABLE IF NOT EXISTS attention.deferred(id TEXT PRIMARY KEY,actor TEXT NOT NULL,intent TEXT NOT NULL) STRICT;
+          CREATE INDEX IF NOT EXISTS attention.by_recipient ON deferred(actor);
           CREATE TABLE IF NOT EXISTS attention.preferences(actor TEXT, intent TEXT, mode TEXT NOT NULL,PRIMARY KEY(actor,intent)) STRICT;
           CREATE TABLE IF NOT EXISTS attention.tracking(id TEXT PRIMARY KEY,owner TEXT NOT NULL,phase TEXT NOT NULL,next TEXT,changed INTEGER NOT NULL) STRICT;
           CREATE TABLE IF NOT EXISTS attention.jobs(source TEXT,run TEXT,attempt INTEGER NOT NULL,state TEXT NOT NULL,owner TEXT NOT NULL,changed INTEGER NOT NULL,alert TEXT,PRIMARY KEY(source,run)) STRICT;
@@ -184,6 +189,31 @@ impl<F: Fn() -> i64> Store<F> {
         }
         summary(&self.db, None, (self.clock)())
     }
+}
+
+// A sleeping mailbox is readable without a pending external wake. Only a
+// live adapter can promote one unread notice from a batch. Never re-arm a
+// queued, uncertain, fetched, expired or disabled notice.
+pub(super) fn promote(db: &Connection, actor: &str, now: i64) -> Result<()> {
+    if !db
+        .prepare("SELECT 1 FROM attention.deferred WHERE actor=?")?
+        .exists([actor])?
+    {
+        return Ok(());
+    }
+    db.execute(
+        "UPDATE outbox SET state='pending' WHERE kind='ask' AND state='muted'
+      AND request_id=(SELECT c.id FROM attention.deferred d JOIN consultations c ON c.id=d.id
+        JOIN outbox o ON o.request_id=c.id AND o.kind='ask' AND o.state='muted'
+        LEFT JOIN attention.preferences p ON p.actor=d.actor AND p.intent=d.intent
+        WHERE d.actor=?1 AND c.dest=?1 AND c.answer IS NULL AND c.expires>?2
+          AND COALESCE(p.mode,'wake')='wake'
+          AND NOT EXISTS(SELECT 1 FROM muted WHERE recipient=?1)
+        ORDER BY c.expires DESC,c.id LIMIT 1)",
+        params![actor, now],
+    )?;
+    db.execute("DELETE FROM attention.deferred WHERE actor=?", [actor])?;
+    Ok(())
 }
 
 pub(super) fn route(
@@ -520,6 +550,34 @@ mod tests {
     fn event(attempt: u32, state: &str) -> Value {
         json!({"action":"event","source":"ci","run":"42","attempt":attempt,"state":state})
     }
+    #[test]
+    fn deferred_batch_promotes_once_and_never_replays_a_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = open(dir.path());
+        let ids: Vec<_> = (0..3)
+            .map(|_| s.ask("a", "b", "question", None).unwrap())
+            .collect();
+        s.db.execute("UPDATE outbox SET state='muted'", []).unwrap();
+        for id in &ids {
+            s.db.execute(
+                "INSERT INTO attention.deferred VALUES(?,'b','question')",
+                [id],
+            )
+            .unwrap();
+        }
+        s.ack("b", &ids[0]).unwrap();
+        promote(&s.db, "a", 100).unwrap();
+        assert!(s.claim().unwrap().is_none());
+        promote(&s.db, "b", 100).unwrap();
+        let notice = s.claim().unwrap().unwrap();
+        assert_ne!(notice.request_id, ids[0]);
+        drop(s);
+        let mut reopened = open(dir.path());
+        promote(&reopened.db, "b", 100).unwrap();
+        assert!(reopened.claim().unwrap().is_none());
+        assert_eq!(reopened.inbox("b").unwrap().len(), 3);
+    }
+
     #[test]
     fn mode_is_pinned_at_receipt_and_unrelated_traffic_does_not_hide_it() {
         let dir = tempfile::tempdir().unwrap();

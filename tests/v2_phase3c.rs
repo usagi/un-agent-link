@@ -1559,6 +1559,7 @@ fn doctor_warns_on_corrupt_reload_backoff_and_peer_directory_preserves_higher_ce
     let mut peers = un_agent_link::v2::PeerDirectory::new();
     peers.observe_cert(node("beta"), new_der, new_leaf, NOW);
     let snap = un_agent_link_protocol::payloads::InfoSnapshotV2 {
+        standby: vec![],
         snapshot_generation: 1,
         snapshot_seq: 1,
         snapshot_expires_at: NOW + 120,
@@ -1601,6 +1602,7 @@ fn doctor_warns_on_corrupt_reload_backoff_and_peer_directory_preserves_higher_ce
     .unwrap();
     let newer_leaf = verify_leaf_cert(&ca.cert_der, &newer_der, &node("beta"), NOW).unwrap();
     let stale_snap = un_agent_link_protocol::payloads::InfoSnapshotV2 {
+        standby: vec![],
         snapshot_generation: 1,
         snapshot_seq: 1,
         snapshot_expires_at: NOW + 120,
@@ -1992,6 +1994,7 @@ fn peer_directory_accepts_first_zero_generation_snapshot_after_observe_cert() {
         verify_leaf_cert(&ca.cert_der, &peer_id.leaf_cert_der, &node("beta"), NOW).unwrap();
     let revs = un_agent_link_protocol::state::RevocationSet::new();
     let snap = un_agent_link_protocol::payloads::InfoSnapshotV2 {
+        standby: vec![],
         snapshot_generation: 0,
         snapshot_seq: 0,
         snapshot_expires_at: NOW + 120,

@@ -23,12 +23,12 @@ fn eligible(home: &Path, target: Uuid, n: &Notice, now: SystemTime) -> Result<bo
         )?)
     };
     let id = target.to_string();
-    let marker = format!("UN-AgentLink {} {}.", n.kind, n.request_id);
+    let marker = format!("U.N. AgentLink {} {}.", n.kind, n.request_id);
     let first: Option<(i64, bool)> = db("queue_1.sqlite")?
         .query_row(
-            "SELECT created_at_ms,instr(payload_json,?1)>0 FROM queued_items
+            "SELECT created_at_ms,instr(payload_json,?1)>0 OR instr(payload_json,?3)>0 FROM queued_items
          WHERE thread_id=?2 ORDER BY queue_order LIMIT 1",
-            (&marker, &id),
+            (&marker, &id, format!("UN-AgentLink {} {}.", n.kind,n.request_id)),
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -226,7 +226,7 @@ fn only_matching_idle_completed_queue_head_is_eligible() {
     q.execute_batch("CREATE TABLE queued_items(thread_id,queue_order,created_at_ms,payload_json)")
         .unwrap();
     q.execute(
-        "INSERT INTO queued_items VALUES(?,1,50,'UN-AgentLink ask ticket.')",
+        "INSERT INTO queued_items VALUES(?,1,50,'U.N. AgentLink ask ticket.')",
         [target.to_string()],
     )
     .unwrap();

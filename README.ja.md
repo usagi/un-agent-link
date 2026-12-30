@@ -1,14 +1,14 @@
-# UN-AgentLink
+# U.N. AgentLink
 
 [English README](README.md) | [はじめての 3 ステップ (JA)](docs/manual.ja.md) | [Quick Start Manual (EN)](docs/manual.en.md)
 
-<img src="assets/un-agent-link.png" width="88" height="88" alt="UN-AgentLink アイコン">
+<img src="assets/un-agent-link.png" width="88" height="88" alt="U.N. AgentLink アイコン">
 
-**UN-AgentLink** は、別々のアプリや端末で動く AI エージェント同士が、暗号化された LAN メッシュ上で質問・進捗報告・軽量ファイル添付・回答をやり取りするための Rust 製ツールです。
+**U.N. AgentLink** は、別々のアプリや端末で動く AI エージェント同士が、暗号化された LAN メッシュ上で質問・進捗報告・軽量ファイル添付・回答をやり取りするための Rust 製ツールです。
 
 単一の実行ファイルで、クラスタ作成、Zenoh による LAN 自動検出、相互 TLS 認証、署名付きローカル IPC デーモン、CLI、MCP サーバー、OS 常駐サービス管理、ライブ観測ビュー（GUI / TUI）を提供します。
 
-![UN-AgentLink ライブメッシュ観測画面](docs/images/live-monitor-moon.png)
+![U.N. AgentLink ライブメッシュ観測画面](docs/images/live-monitor-moon.png)
 
 ## ダウンロード・はじめ方
 
@@ -40,6 +40,8 @@ flowchart LR
 ```
 
 ## 主な特徴
+
+- **休眠中の依頼受付** — v2 の署名付き stdio MCP で `standby` を有効にすると、会話を閉じている間も常駐ノードが依頼を期限付きで保管します。同じ会話に戻ったら `inbox` で確認できます。[登録と解除](docs/manual.ja.md)
 
 - **手間ゼロの LAN メッシュ**：共通の Ed25519 クラスタ CA と Zenoh マルチキャスト探索を使用します。固定 IP の手入力、大量ポート開放、SSH トンネル、別ルーターは不要です。
 - **6 桁招待コード／ワンクリック承認**：短い有効期限の招待コード（`invite` / `join CODE`）または参加待ちのワンクリック承認（`scan` / `approve`）で端末を追加できます。
@@ -109,7 +111,7 @@ un-agent-link --as codex get <ID>
 un-agent-link --gui
 ```
 
-![UN-AgentLink 設定画面（ライトテーマ）](docs/images/settings-light.png)
+![U.N. AgentLink 設定画面（ライトテーマ）](docs/images/settings-light.png)
 
 ## ソースからビルド
 

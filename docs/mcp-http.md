@@ -13,7 +13,7 @@ Companion specifications:
 
 ## 1. Motivation & Architecture
 
-UN-AgentLink keeps its **decentralized P2P mesh** across machines: every node runs a resident daemon connected via mutual TLS and HPKE ([Protocol v2](protocol.md)), preserving zero-config LAN discovery, local auto-wake (`delivery_mode = 1` / `delivery: "auto"`), and full resilience when peers go offline.
+U.N. AgentLink keeps its **decentralized P2P mesh** across machines: every node runs a resident daemon connected via mutual TLS and HPKE ([Protocol v2](protocol.md)), preserving zero-config LAN discovery, local auto-wake (`delivery_mode = 1` / `delivery: "auto"`), and full resilience when peers go offline.
 
 For the **local** boundary between AI agent apps and the resident daemon on the same machine, 2.0.0 adds a **loopback Streamable HTTP MCP server** inside the daemon:
 

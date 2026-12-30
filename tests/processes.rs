@@ -76,6 +76,7 @@ impl Lab {
             "protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}));
         let info = client.recv(0);
         assert_eq!(info["serverInfo"]["name"], "UN-AgentLink");
+        assert_eq!(info["serverInfo"]["title"], "U.N. AgentLink");
         assert!(info["capabilities"]["tools"].is_object());
         client.info = info;
         client.send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));

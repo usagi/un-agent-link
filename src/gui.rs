@@ -1,4 +1,4 @@
-//! Desktop interface for UN-AgentLink built on `unuit-ui` Workspace, Split, and Table.
+//! Desktop interface for U.N. AgentLink built on `unuit-ui` Workspace, Split, and Table.
 mod host;
 pub(crate) mod icon;
 mod instance;

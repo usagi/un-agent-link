@@ -160,7 +160,7 @@ impl App {
             .map_or((INITIAL_W, INITIAL_H), |g| (g.width, g.height));
         #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut attr = Window::default_attributes()
-            .with_title("UN-AgentLink")
+            .with_title("U.N. AgentLink")
             .with_window_icon(Some(icon::window()?))
             .with_inner_size(LogicalSize::new(init_w, init_h))
             .with_min_inner_size(LogicalSize::new(MIN_W, MIN_H));
@@ -280,7 +280,7 @@ impl App {
         } else {
             c.rect(b, 6., pal.card, 0.);
             c.rect(b, 6., pal.border, 1.);
-            let line = format!("UN-AgentLink · {}", model.health_label());
+            let line = format!("U.N. AgentLink · {}", model.health_label());
             let text_w = (b.w - 24.).max(24.);
             let run = c
                 .prepare(&line, 11., 18., Mode::End(text_w))

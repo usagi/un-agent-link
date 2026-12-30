@@ -1,4 +1,4 @@
-//! Native Windows system tray icon (`Shell_NotifyIconW`) for the UN-AgentLink daemon.
+//! Native Windows system tray icon (`Shell_NotifyIconW`) for the U.N. AgentLink daemon.
 use std::{
     os::windows::process::CommandExt,
     path::PathBuf,
@@ -130,7 +130,7 @@ unsafe extern "system" fn wnd_proc(
                             menu,
                             MF_STRING,
                             ID_QUIT,
-                            lbl("UN-AgentLink を終了", "Quit UN-AgentLink").as_ptr(),
+                            lbl("U.N. AgentLink を終了", "Quit U.N. AgentLink").as_ptr(),
                         );
                         let mut pt = POINT { x: 0, y: 0 };
                         GetCursorPos(&mut pt);
@@ -262,7 +262,7 @@ pub fn start(
             let hwnd = CreateWindowExW(
                 0,
                 class_name.as_ptr(),
-                wide("UN-AgentLink").as_ptr(),
+                wide("U.N. AgentLink").as_ptr(),
                 0,
                 0,
                 0,
@@ -300,7 +300,7 @@ pub fn start(
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.uCallbackMessage = WM_TRAY;
             nid.hIcon = hicon;
-            let tip = wide(&format!("UN-AgentLink ({node})"));
+            let tip = wide(&format!("U.N. AgentLink ({node})"));
             let copy_len = tip.len().min(nid.szTip.len());
             nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
             Shell_NotifyIconW(NIM_ADD, &nid);

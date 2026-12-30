@@ -805,7 +805,7 @@ impl V2InitOptions {
         Self {
             profile: "default".to_owned(),
             node_name,
-            description: "UN-AgentLink v2 node".to_owned(),
+            description: "U.N. AgentLink v2 node".to_owned(),
             tags: Vec::new(),
             fixed_mailboxes: DEFAULT_FIXED_MAILBOXES
                 .iter()

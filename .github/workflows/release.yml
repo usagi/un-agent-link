@@ -92,7 +92,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          ARGS=(--verify-tag --draft --generate-notes)
+          ARGS=(--verify-tag --draft --generate-notes --title "U.N. AgentLink $GITHUB_REF_NAME")
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             ARGS+=(--prerelease)
           fi

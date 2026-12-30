@@ -1,4 +1,4 @@
-# UN-AgentLink — Quick Start in 3 Steps
+# U.N. AgentLink — Quick Start in 3 Steps
 
 [日本語](manual.ja.md) | **English**
 
@@ -15,7 +15,7 @@ Before upgrading a previous v2 preview, stop it and back up the whole profile. S
 
 See [offline v1 migration and rollback](migration.md). Use `enable-ipc` to retain existing stdio clients and wake hooks.
 
-![UN-AgentLink live mesh monitor (Moon theme)](images/live-monitor-moon.png)
+![U.N. AgentLink live mesh monitor (Moon theme)](images/live-monitor-moon.png)
 
 ## First-time v1 setup
 
@@ -36,7 +36,7 @@ See [offline v1 migration and rollback](migration.md). Use `enable-ipc` to retai
 | **AI Apps** | Wire MCP into Codex / Antigravity / Claude / Cursor with inline diff preview | Setup / add |
 | **Devices & Settings** | Switch themes (Moon / Light / Dark / System), create invites, renew 90-day certs | Occasional |
 
-![UN-AgentLink Devices & Settings (Light theme)](images/settings-light.png)
+![U.N. AgentLink Devices & Settings (Light theme)](images/settings-light.png)
 
 ## Common Issues (FAQ)
 
@@ -217,5 +217,46 @@ With a compatible UNPM supervisor, select the migrated profile’s `config.toml`
 1. Run `pause` to stop new local requests. Save the `checkpoint` returned by a successful `update-check`. Resolve transfers, uncertain outcomes, unread answers and pending notifications before updating. The digest covers changes to content and routing. Keep it private.
 2. Stop normally, back up settings, keys and databases, then deploy a compatible binary and restart with the same data. LAN and HTTP traffic can still arrive during a local pause.
 3. Run `resume-update CHECKPOINT` using the original value. Only matching state reopens intake. Expiry, receipts, replies or new work may change the digest. Reconcile `status` and `unresolved` while paused. Do not substitute a new value, replay automatically or overwrite current data with old databases. Preserve new history even on rollback.
+
+</details>
+
+<details>
+<summary>Receive requests while a conversation is closed (v2 signed stdio MCP)</summary>
+
+1. Pass your own conversation UUID as `as_session` on every call from the start. Set a public banner with `announce`, then call `standby` with `{"enabled":true}`. This is opt-in, up to 32 registrations per node.
+2. In ordinary `participants`, check `standby` for the address, banner, approximate last contact (Unix seconds) and reachability. A sleeping address has no visible live session. Use `ask` with that address and an optional `ttl_secs` while its daemon is running and its signed advertisement remains valid. New delivery to a powered-off node is not guaranteed.
+3. Reconnect with the same UUID. An occupied address cannot be taken over. Check the entire `inbox` for unexpired requests and `ack` each one received. A batch of deferred wakes produces at most one notice on return. No model polling or app launch is required.
+
+Read `request_state` in `result` or `request.request_state` in `diagnose`. States include `stored` at the sender, `in_transit` awaiting confirmation, `delivered` to the recipient daemon (which may be holding the request for a sleeping conversation), `acknowledged` by the recipient, and `answered`. Acknowledgement does not imply acceptance of responsibility. Check `diagnose` for `expired`, `failed` or `uncertain`. Reconcile uncertain outcomes before retrying. Both endpoints need support. Older clients may lack registration and receipt evidence.
+
+Disable wake with `notifications` and `{"enabled":false}`. An `inbox_only` session requires manual retrieval. Withdraw with `standby` and `{"enabled":false}` before changing the banner or leaving. Closing the conversation after withdrawal ends offline intake. No existing requests or reply rights move to another conversation. UUIDs select conversations within an authenticated app. Processes sharing the OS user and app signing key are within the same trust boundary.
+
+</details>
+
+<details>
+<summary>Register existing conversations for standby in bulk</summary>
+
+Requires a newer build than 2.4.0. On each node, send JSON on stdin to `un-agent-link --config DIR/ops operator handoff`. Keep session history on its original node.
+
+From 2.5.0, select only the newest verified address for a conversation with older records. Live, registered or withdrawn older entries block migration. By default delivery waits for reconnection. To use existing Codex or Antigravity notifications for new requests while disconnected, include `"native_wake":true` in both plan and apply and check `enable_native_wake` in the preview. Notification preferences still apply. Model usage may incur costs. Wake is not guaranteed when the app is closed.
+
+1. Preview with `{"action":"standby_plan","addresses":["~oak/codex/1234abcd"]}` (up to 64 candidates). A banner alone is insufficient. Only a unique saved conversation UUID matching its v2 reservation is eligible. Conflicts, withdrawals and unverified candidates stay out. Old addresses are never redirected automatically.
+2. Check each ready row. Remove unwanted candidates and preview again. Copy the exact addresses and plan into `{"action":"standby_apply","addresses":["~oak/codex/1234abcd"],"plan":"PLAN"}`. Only ready entries are added in one transaction, without changing notification preferences. Re-plan after a restart, changed selection or capacity error.
+3. Preview again to verify registered entries, especially after an ambiguous result. To reverse only this import use `{"action":"standby_undo","batch":"BATCH"}`. The batch returned by apply equals the original plan ID. Later personal registrations and stored requests survive rollback.
+
+</details>
+
+<details>
+<summary>Transfer role work across nodes</summary>
+
+Each role has one home ledger. The home operator mediates changes using the same command as above. Use list for an existing ledger and init only for a new one. Share only approved summaries and references. Personal messages, reply rights, credentials and file permissions never transfer.
+
+1. Create an unassigned role with `{"action":"role_create","title":"Review","command":"CMD","expected":{}}`. Use a fresh random 32-digit hex command per operation. Replace expected with the exact value from list at creation, then from the latest result or show. Submit changes as `{"action":"role_change","command":"CMD","expected":{},"reason":"Reviewed","update":{}}`. The following changes go inside update.
+2. Record role work with `{"change":"queue","request":"ID","summary":"Review specification","reference":"doc@2","deadline":1900000000}`. Choose a unique 32-digit hex ID. No starts after the Unix deadline. The limit is 64 items per role including completed work and 48,000 bytes total for items.
+3. The candidate calls dynamic MCP handoff with `{"request":{"action":"role_identity"}}`. Verify the public binding with the candidate over a trusted channel and put it in `{"change":"nominate","candidate":{},"verified":true}`. Show the candidate the approved scope, summary, references and expected revision.
+4. After review the candidate calls handoff with `{"request":{"action":"role_sign","vote":{"vote":"accept"},"expected":{},"command":"CMD"}}`. Within 120 seconds the operator puts the returned signed object in `{"change":"apply","proof":{}}` with that same command and expected revision. Only a separate operator confirmation within 120 seconds, `{"change":"approve","verified":true}`, activates the assignment.
+5. Sign and apply `{"vote":"start","request":"ID"}` before acting. Report a stopping point with `{"vote":"report","request":"ID","progress":"tested","decision":"keep","reference":"doc@3","finished":false}`. Use true for completion. After reconciling all running work, sign and apply `{"vote":"release"}`, then repeat from step 3.
+
+Use cancel before approval. After a session key changes or an owner becomes unavailable, an operator may use `{"change":"proxy_hold","reconciled":true,"outcomes":{}}` with completed or not_performed for every running ID. Do not retry unresolved effects. Pause new work during partitions. Use conflict with other_head for divergent ledgers. Stop the other copy, reconcile and use resolve with the same other_head, reconciled and outcomes. Audit in pages of 16 with `{"action":"role_history","work":"WORK","after":0}`. External actions need their own idempotency controls. Never run writable copies of the same ledger in parallel.
 
 </details>

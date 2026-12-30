@@ -1,4 +1,4 @@
-# UN-AgentLink — はじめての 3 ステップ
+# U.N. AgentLink — はじめての 3 ステップ
 
 **日本語** | [English](manual.en.md)
 
@@ -15,7 +15,7 @@
 
 [v1からの自動移行と復帰](migration.md)は停止中に実行する。既存のMCP登録と起床フックを維持する場合は `enable-ipc` を選ぶ。
 
-![UN-AgentLink ライブメッシュ観測画面（月食テーマ）](images/live-monitor-moon.png)
+![U.N. AgentLink ライブメッシュ観測画面（月食テーマ）](images/live-monitor-moon.png)
 
 ## v1 の初回設定
 
@@ -36,7 +36,7 @@
 | **AI アプリ連携** | Codex / Antigravity / Claude / Cursor への MCP 登録（差分プレビュー付き） | 初回・追加時 |
 | **端末と設定** | テーマ切替（月食 / ライト / ダーク / OS）、招待コード発行、90 日証明書の一括更新 | たまに |
 
-![UN-AgentLink 端末と設定画面（ライトテーマ）](images/settings-light.png)
+![U.N. AgentLink 端末と設定画面（ライトテーマ）](images/settings-light.png)
 
 ## よくあるつまずき（FAQ 3 点）
 
@@ -214,5 +214,46 @@ Windows で UNPM が使用中（AppBusy）を報告した場合は、作業の�
 1. `pause` でローカルの新規受付を止め、`update-check` が成功したら返された `checkpoint` を保管する。配送中・成否不明・未読返信・通知待ち等があれば更新せず照合する。確認値には依頼本文や宛先の変更も反映される。出力は非公開で扱う。
 2. 通常停止し、設定・鍵・DB一式を退避する。同じデータを維持して互換版へ更新・再起動する。LAN や HTTP の新規通信は `pause` で止まらない。
 3. `resume-update CHECKPOINT` に更新前の値を渡す。一致した場合だけ受付を再開する。失効・受領・返信・新着などで一致しなければ停止状態で `status` と `unresolved` を照合する。確認値の取り直しや無条件の再送、古い DB の上書きは避ける。復帰時も更新後の履歴を保全する。
+
+</details>
+
+<details>
+<summary>会話を閉じている間も依頼を受け取る（v2 署名付き stdio MCP）</summary>
+
+1. 自分の会話 UUID を最初から毎回 `as_session` に指定し、`announce` で公開用の担当名を設定する。続けて同じ会話から `standby` に `{"enabled":true}` を渡す。既定はオフ。1端末32件まで。
+2. 送信者は通常の `participants` の `standby` で宛先、バナー、最終確認の概算時刻（Unix秒）、現在の状態を確認する。`sleeping` は有効な会話接続が見えない状態。相手の常駐プロセスが稼働し、署名付き広告が有効な間に、その宛先へ通常の `ask` を送る。必要なら `ttl_secs` を指定する。端末自体が長くオフラインの場合は新規の配送を保証しない。
+3. 同じ UUID で再接続すると、使用中の宛先を奪わず、空いていれば元の宛先に復帰する。`inbox` で有効な依頼を回収し、受領した依頼だけ `ack` する。複数の保留通知は復帰時に最大1件にまとめるため、受信箱全体を確認する。アプリの常時起動やモデルの定期呼び出しは不要。
+
+送信者は `result` または `diagnose` の `request.request_state` を確認する（`result` では直下の `request_state`）。`stored` は送信元で保管、`in_transit` は確認待ち、`delivered` は相手端末への配送済み。会話が休眠中でも端末は保管できる。`acknowledged` は会話からの受領確認、`answered` は回答済み。失効は `diagnose` で `expired`、配送失敗は `failed`、成否不明は `uncertain`。不明時は再送前に照合する。受領と引受は別。両端の対応が必要で、旧版に休眠席や受領確認が表示されなくても到達を推測しない。
+
+`notifications` の `{"enabled":false}` は起床を止める。`inbox_only` は自動起床できない。登録解除は `standby` の `{"enabled":false}`。バナー変更前にも解除する。解除後に会話を閉じると休眠中の新規受付も終了する。既存の依頼や返信権は他の会話に移らない。会話 UUID は同じアプリの中で宛先を区別するために使う。同じ OS ユーザーとアプリの署名鍵を共有する悪意あるプロセスは隔離できない。
+
+</details>
+
+<details>
+<summary>管理者が既存の担当を一括で休眠登録する</summary>
+
+2.4.0 では未対応。対応版の各端末で `un-agent-link --config DIR/ops operator handoff` に JSON を標準入力する。既存の設定・台帳は端末外に出さない。
+
+2.5.0以降では、同じ会話の旧記録がある場合、本人確認済みの最新の宛先だけを指定する。旧記録も接続中・登録済み・明示解除済みなら保留する。既定では再接続を待つ。切断中も新規依頼で Codex・Antigravity の既存通知経路を使う場合、計画と適用の両方に `"native_wake":true` を追加し、計画の `enable_native_wake` を確認する。通知設定は維持される。モデル利用料が発生し得る。アプリ終了中の起床は保証されない。
+
+1. `{"action":"standby_plan","addresses":["~oak/codex/1234abcd"]}` で確認する。1回64候補まで。バナーは確認用。保存済みの会話 UUID と v2 の予約が一致するものだけが `ready` になる。旧宛先からの自動転送はない。重複候補、明示解除、本人未確認は保留。間違った候補があれば除いて再計画する。
+2. 対象を確認し、返された `addresses` と `plan` をそのまま `{"action":"standby_apply","addresses":["~oak/codex/1234abcd"],"plan":"PLAN"}` に渡す。更新は ready のみ一括。登録済みや通知設定は変わらない。計画が古い、再起動済み、上限超過の場合は再計画する。
+3. 同じ候補で再確認し `registered` と照合する。成否不明なら再送前に照合する。取り消す場合は `{"action":"standby_undo","batch":"BATCH"}`。BATCH は適用時の batch（元の plan と同じ）。その後本人が再登録した席は残る。保存済み依頼は削除しない。
+
+</details>
+
+<details>
+<summary>役割宛ての仕事を別端末の担当へ引き継ぐ</summary>
+
+役割ごとに正本を1台に置く。上記の管理者コマンドで既存台帳を list し、新規台帳だけ init する。役割の変更は管理者が仲介する。通常の ask や私信の本文、返信権、認証情報、資料の閲覧権限は移らない。共有を承認された要約と参照だけを渡す。
+
+1. `{"action":"role_create","title":"校閲","command":"CMD","expected":{}}` で保留中の役割を作る。CMD は操作ごとに新しい32桁の16進数。expected には作成時は list の値、以後は直近の応答または show の値をそのまま入れる。変更の基本形は `{"action":"role_change","command":"CMD","expected":{},"reason":"確認記録","update":{}}`。以下は update の内容。
+2. `{"change":"queue","request":"ID","summary":"仕様確認","reference":"doc@2","deadline":1900000000}` で役割用の依頼を記録する。ID は一意の32桁の16進数。期限は Unix 秒で、期限後は着手不可。1役割につき完了分込み64件、項目合計48,000バイトまで。
+3. 候補の動的 MCP から handoff に `{"request":{"action":"role_identity"}}` を渡す。管理者は信頼できる経路で本人と照合し、返った公開情報を candidate に入れ `{"change":"nominate","candidate":{},"verified":true}`。後任に範囲・要約・資料参照と expected を提示する。
+4. 後任は確認後 handoff に `{"request":{"action":"role_sign","vote":{"vote":"accept"},"expected":{},"command":"CMD"}}` を渡す。管理者は署名済みの結果を proof に入れ、同じ command と expected で `{"change":"apply","proof":{}}` を120秒以内に実行する。さらに管理者が120秒以内に `{"change":"approve","verified":true}` を確定して初めて担当になる。
+5. 同じ署名・適用手順で `{"vote":"start","request":"ID"}` を確定してから着手。区切りで `{"vote":"report","request":"ID","progress":"試験済み","decision":"維持","reference":"doc@3","finished":false}`。完了なら true。処理中の仕事をすべて照合後、前任が `{"vote":"release"}` を署名し、管理者が適用してから手順3へ戻る。
+
+確定前の取消は `cancel`。切断後に鍵が変わった場合や前任不在時は管理者が `{"change":"proxy_hold","reconciled":true,"outcomes":{}}` で保留へ戻す。処理中の全IDに completed または not_performed の実績が必要。不明なら再実行しない。分断時は新規作業を停止。分岐は `conflict` と other_head で保留し、他方を止めて履歴照合後に `resolve` と同じ other_head、reconciled、outcomes を渡す。監査は `{"action":"role_history","work":"WORK","after":0}` で16件ずつ。外部操作には別途冪等性が必要。正本の複製を並行運用しない。
 
 </details>

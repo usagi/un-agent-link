@@ -143,7 +143,11 @@ impl<F: Fn() -> i64> Store<F> {
     }
     fn notice_current(&mut self, n: &Notice, state: &str, margin: i64) -> Result<bool> {
         self.expire();
-        if !self.local.contains(&n.recipient) {
+        if !self.local.contains(&n.recipient)
+            && !(n.kind == "ask"
+                && self.directory.standby_native.contains_key(&n.recipient)
+                && self.on_standby(&n.recipient))
+        {
             return Ok(false);
         }
         self.write(|db, now| {

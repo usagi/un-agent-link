@@ -160,6 +160,8 @@ pub struct InfoSnapshotV2 {
     pub tags: Vec<String>,
     pub fixed_mailboxes: Vec<MailboxId>,
     pub active_sessions: Vec<SessionClaimV2>,
+    /// Optional durable addresses, never live claims. Last contact is peer-reported.
+    pub standby: Vec<(MailboxId, String, u64)>,
     pub revocation_entry_count: u64,
     pub revocation_set_hash: [u8; 32],
     pub issuance_event_count: u64,
@@ -186,6 +188,19 @@ impl InfoSnapshotV2 {
         }
         if self.fixed_mailboxes.len() > 64 {
             return Err(ProtocolError::SizeLimit("too many fixed mailboxes"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        if self.standby.len() > 32
+            || self.standby.iter().any(|(id, b, t)| {
+                !id.is_leased()
+                    || !seen.insert(id.as_str())
+                    || b.is_empty()
+                    || b.len() > 128
+                    || b.chars().any(char::is_control)
+                    || *t > self.snapshot_expires_at
+            })
+        {
+            return Err(ProtocolError::InvalidPayload("invalid standby directory"));
         }
         if self.active_sessions.len() > 64 {
             return Err(ProtocolError::SizeLimit("too many active sessions"));
@@ -322,6 +337,23 @@ impl InfoMessageV2 {
                 if let Some(n) = s.in_reply_to {
                     entries.push((15, CborValue::Bytes(n.to_vec())));
                 }
+                if !s.standby.is_empty() {
+                    entries.push((
+                        16,
+                        CborValue::Array(
+                            s.standby
+                                .iter()
+                                .map(|(m, b, t)| {
+                                    CborValue::Map(vec![
+                                        (1, CborValue::Text(m.as_str().into())),
+                                        (2, CborValue::Text(b.clone())),
+                                        (3, CborValue::Uint(*t)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ));
+                }
                 encode_map_entries(entries)
             }
         }
@@ -425,7 +457,22 @@ impl InfoMessageV2 {
                             .map_err(|_| ProtocolError::InvalidPayload("bad in_reply_to"))
                     })
                     .transpose()?;
+                let mut standby = Vec::new();
+                if let Some(rows) = map.take(16) {
+                    for row in rows.into_array()? {
+                        if standby.len() >= 32 {
+                            return Err(ProtocolError::SizeLimit("too many standby addresses"));
+                        }
+                        let mut entry = OpenMap::from_value(row)?;
+                        standby.push((
+                            MailboxId::parse(&entry.require(1)?.into_text()?)?,
+                            entry.require(2)?.into_text()?,
+                            entry.require(3)?.as_uint()?,
+                        ));
+                    }
+                }
                 let snap = InfoSnapshotV2 {
+                    standby,
                     snapshot_generation,
                     snapshot_seq,
                     snapshot_expires_at,

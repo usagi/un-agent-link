@@ -35,6 +35,7 @@ impl<F: Fn() -> i64> Store<F> {
         let local = self.local.clone();
         let node = self.directory.node.clone();
         let legacy = self.bridge.is_none();
+        self.queue_ack(actor, id)?;
         self.write(|db, now| {
             let sender: String = db
                 .query_row(
@@ -161,6 +162,11 @@ impl<F: Fn() -> i64> Store<F> {
                 "pending"
             };
             info["request"]["assessment"] = json!(reason);
+            if let Some(id) = id
+                && let Some(state) = self.request_state(actor, id)?
+            {
+                info["request"]["request_state"] = json!(state);
+            }
             info["request"]["recipient_delivery"] = json!(self.recipient_delivery_status(&dest));
         }
         info["version"] = json!(env!("CARGO_PKG_VERSION"));

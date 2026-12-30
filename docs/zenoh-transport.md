@@ -1,4 +1,4 @@
-# UN-AgentLink Zenoh Transport Binding (v2)
+# U.N. AgentLink Zenoh Transport Binding (v2)
 
 **Status:** Draft 3 (`2.0.0-draft.3` — Frozen for Phase 1 Implementation)
 **Scope:** Official Zenoh wire binding (`un-agent-link-zenoh`) for [Protocol v2](protocol.md).

@@ -1,4 +1,4 @@
-# UN-AgentLink Protocol v2 Specification
+# U.N. AgentLink Protocol v2 Specification
 
 **Status:** Draft 3 (`2.0.0-draft.3` — Frozen for Phase 1 Implementation)
 **Scope:** Transport-agnostic wire format, cryptography, identity, multi-admin failover, CRDT revocation, onboarding, two-phase renewal, and consultation payloads for `un-agent-link-protocol`.
@@ -13,7 +13,7 @@ Companion specifications:
 
 ## 1. Overview & Scope
 
-UN-AgentLink Protocol v2 defines a peer-to-peer, end-to-end authenticated and encrypted protocol for coordinating AI agent sessions across machines on a LAN without a central relay server.
+U.N. AgentLink Protocol v2 defines a peer-to-peer, end-to-end authenticated and encrypted protocol for coordinating AI agent sessions across machines on a LAN without a central relay server.
 
 | Layer | Crate | Responsibility |
 |---|---|---|
@@ -42,7 +42,7 @@ UN-AgentLink Protocol v2 defines a peer-to-peer, end-to-end authenticated and en
 
 ### 2.3 Non-Goals & Explicit Limits
 
-- **Same-OS-user isolation**: UN-AgentLink does not isolate arbitrary malicious processes running as the same OS user on the same host (local keys and SQLite storage rely on OS user boundaries).
+- **Same-OS-user isolation**: U.N. AgentLink does not isolate arbitrary malicious processes running as the same OS user on the same host (local keys and SQLite storage rely on OS user boundaries).
 - **Compromised CA private key**: Revoking a CA-capable node (`scope = 1`) does **not** prevent a holder of `ca.key` from signing new identities or higher `IssuerEpochV2` objects. Compromise, theft, or untrusted departure of a CA-capable admin MUST be treated as CA compromise requiring rotation to a new cluster with a new CA and `cluster_id`. CLI and GUI `revoke` flows MUST display an explicit warning when targeting a CA-capable admin.
 - **HPKE Base forward secrecy**: HPKE Mode Base uses each recipient's static leaf X25519 key; compromise of a node's active X25519 secret key exposes stored past ciphertexts encrypted to that key. Implementations MUST zeroize retired X25519 secret keys immediately after their grace window expires (§5.4).
 - **Traffic analysis**: Packet timing and coarse ciphertext sizes between LAN peers are not hidden.
@@ -696,8 +696,23 @@ InfoSnapshotV2 = {
  ? 13: IssuerEpochV2,
  ? 14: CertEpochV2,
  ? 15: Nonce16,              ; in_reply_to (REQUIRED on query replies; FORBIDDEN on put)
+ ? 16: [0*32 {1: MailboxIdV2, 2: tstr .size (1..128), 3: uint}], ; standby
 }
 ```
+
+Key 16 lists opted-in dynamic mailbox IDs, public banners and approximate
+last-contact times in Unix seconds. Each ID must be unique in this list.
+The signed snapshot and its certificate bound the lifetime of this evidence.
+Only key 8 advertises live sessions. A standby entry grants no read, reply or
+administrative rights. A recipient checks its own current registration at
+delivery. Older peers ignore key 16 and cannot infer availability from it.
+
+Signed IPC recipients send a kind 3 receipt on explicit acknowledgement.
+The transfer ID is the first 16 bytes of SHA-256 over the ASCII prefix
+`ual/ack/v2/` followed by the original 16-byte ask transfer ID. One record
+per request generation survives retries and deadline changes. The sender
+checks the authenticated peer, mailbox pair and request before interpreting
+this receipt. A node's transport acknowledgement alone only confirms storage.
 
 #### Optional session labels (2.1)
 

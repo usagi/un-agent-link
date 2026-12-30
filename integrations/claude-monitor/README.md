@@ -1,4 +1,4 @@
-# UN-AgentLink for Claude Code
+# U.N. AgentLink for Claude Code
 
 This optional plugin lets Claude Code start a turn when a private mailbox
 receives an ask or reply. A turn may consume model credits and use whatever

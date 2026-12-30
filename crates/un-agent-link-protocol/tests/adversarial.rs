@@ -1,4 +1,4 @@
-//! Conformance and adversarial tests for UN-AgentLink Protocol v2 (`docs/protocol.md` §9).
+//! Conformance and adversarial tests for U.N. AgentLink Protocol v2 (`docs/protocol.md` §9).
 
 use curve25519_dalek::constants::ED25519_BASEPOINT_TABLE;
 use curve25519_dalek::edwards::CompressedEdwardsY;
@@ -994,6 +994,7 @@ fn state_trust_backup_1000_certs_and_sync_validation() {
 
     // InfoSnapshotV2 symmetry & reply nonce validation.
     let snap = InfoSnapshotV2 {
+        standby: vec![],
         snapshot_generation: 1,
         snapshot_seq: 1,
         snapshot_expires_at: c.now + 120,

@@ -189,6 +189,7 @@ impl SavedDynamic {
 
 #[derive(Clone)]
 struct LiveMeta {
+    role_key: std::sync::Arc<Ed25519KeyPair>,
     incarnation: String,
     reservation_scope: String,
     base_actor: String,
@@ -437,11 +438,204 @@ impl Registry {
         }
     }
 
+    pub fn standby_admin(
+        &self,
+        store: &mut crate::Database,
+        input: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        use serde_json::json;
+        use un_agent_link_protocol::{crypto::sha256, identity::to_lower_hex};
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+        enum Request {
+            #[serde(rename = "standby_plan")]
+            Plan {
+                addresses: Vec<String>,
+                #[serde(default)]
+                native_wake: bool,
+            },
+            #[serde(rename = "standby_apply")]
+            Apply {
+                addresses: Vec<String>,
+                plan: String,
+                #[serde(default)]
+                native_wake: bool,
+            },
+            #[serde(rename = "standby_undo")]
+            Undo { batch: String },
+        }
+        let (mut addresses, apply, native_wake) =
+            match serde_json::from_value(input).map_err(|_| "invalid standby request")? {
+                Request::Plan {
+                    addresses,
+                    native_wake,
+                } => (addresses, None, native_wake),
+                Request::Apply {
+                    addresses,
+                    plan,
+                    native_wake,
+                } => (addresses, Some(plan), native_wake),
+                Request::Undo { batch } => {
+                    let count = store
+                        .standby_batch(&batch, &[], true)
+                        .map_err(crate::message)?;
+                    return Ok(json!({"undone":count,"batch":batch}));
+                }
+            };
+        if addresses.is_empty() || addresses.len() > 64 {
+            return Err("expected 1-64 addresses".into());
+        }
+        addresses.sort();
+        addresses.dedup();
+        let node = store.node_name();
+        let mut rows = Vec::new();
+        let mut entries = Vec::new();
+        let mut bindings = Vec::new();
+        let saved = &self
+            .saved
+            .as_ref()
+            .ok_or("missing session history")?
+            .1
+            .dynamic;
+        let address = |s: &SavedDynamic| {
+            let app = s
+                .base_actor
+                .strip_prefix(&format!("{node}-"))
+                .unwrap_or(&s.base_actor);
+            format!("~{node}/{app}/{}", s.session_id)
+        };
+        for a in &addresses {
+            let mut state = "unverified";
+            let mut banner = None;
+            let mut wake = false;
+            let (revision, batch) = store.standby_revision(a).map_err(crate::message)?;
+            let mut matches = saved.iter().filter(|s| address(s) == *a);
+            if let Some(s) = matches.next()
+                && let Some(tid) = s.thread_id.as_deref()
+            {
+                let scope = format!("tid:{tid}");
+                bindings.push(json!([a, revision, s]));
+                if matches.next().is_some()
+                    || saved.iter().any(|e| {
+                        e.base_actor == s.base_actor
+                            && e.session_id != s.session_id
+                            && e.thread_id.as_deref() == Some(tid)
+                            && (e.updated_at >= s.updated_at
+                                || addresses.contains(&address(e))
+                                || store.on_standby(&address(e))
+                                || self.live.contains_key(&address(e))
+                                || store
+                                    .standby_revision(&address(e))
+                                    .ok()
+                                    .is_none_or(|(_, b)| b == "withdrawn"))
+                    })
+                {
+                    state = "conflict";
+                } else if s.stable_scope() == scope
+                    && s.updated_at > 0
+                    && !s.banner.trim().is_empty()
+                    && store
+                        .owns_ipc_reservation(a, &scope)
+                        .map_err(crate::message)?
+                {
+                    banner = Some(&s.banner);
+                    if store.on_standby(a) {
+                        state = "registered";
+                    } else if batch == "withdrawn" {
+                        state = "withdrawn";
+                    } else if self.live_meta.get(a).is_some_and(|m| {
+                        m.reservation_scope != scope || m.thread_id.as_deref() != Some(tid)
+                    }) {
+                        state = "conflict";
+                    } else {
+                        state = "ready";
+                        wake = native_wake
+                            && un_agent_link::sqlite::directory::parse_session(a).is_some_and(
+                                |(_, app, _)| {
+                                    matches!(app, "codex" | "antigravity")
+                                        && store.enabled_adapters().iter().any(|x| x == app)
+                                },
+                            );
+                        entries.push((
+                            a.clone(),
+                            s.banner.clone(),
+                            s.updated_at as u64,
+                            wake.then(|| tid.to_string()),
+                        ));
+                    }
+                }
+            }
+            rows.push(json!({"address":a,"state":state,"banner":banner,"enable_native_wake":wake}));
+        }
+        let plan = to_lower_hex(&sha256(
+            json!(["standby.v1", self.work_epoch, native_wake, bindings, rows])
+                .to_string()
+                .as_bytes(),
+        ));
+        if let Some(confirm) = apply {
+            if confirm != plan || entries.is_empty() {
+                return Err("stale or empty standby plan; inspect again".into());
+            }
+            let count = store
+                .standby_batch(&plan, &entries, false)
+                .map_err(crate::message)?;
+            return Ok(json!({"batch":plan,"registered":count}));
+        }
+        Ok(json!({"plan":plan,"addresses":addresses,"rows":rows,"ready":entries.len()}))
+    }
+    pub fn standby(
+        &self,
+        store: &mut crate::Database,
+        who: &str,
+        enabled: bool,
+    ) -> Result<serde_json::Value, String> {
+        let banner = if enabled {
+            let meta = self.live_meta.get(who).ok_or("dynamic mailbox required")?;
+            let tid = meta
+                .thread_id
+                .as_deref()
+                .ok_or("conversation UUID required")?;
+            let scope = format!("tid:{tid}");
+            let id = who.rsplit('/').next().ok_or("invalid address")?;
+            let entry = self
+                .saved
+                .iter()
+                .flat_map(|(_, s)| &s.dynamic)
+                .find(|e| {
+                    e.base_actor == meta.base_actor
+                        && e.session_id == id
+                        && e.thread_id.as_deref() == Some(tid)
+                })
+                .ok_or("announce a banner with this UUID first")?;
+            if self.saved.iter().flat_map(|(_, s)| &s.dynamic).any(|e| {
+                e.base_actor == meta.base_actor
+                    && e.session_id != id
+                    && e.thread_id.as_deref() == Some(tid)
+                    && store.pinned_registration(&e.base_actor, &e.session_id)
+            }) {
+                return Err("conversation already registered on another address".into());
+            }
+            if meta.reservation_scope != scope
+                || !store
+                    .owns_ipc_reservation(who, &scope)
+                    .map_err(crate::message)?
+            {
+                return Err("UUID-bound v2 reservation required".into());
+            }
+            Some(entry.banner.as_str())
+        } else {
+            None
+        };
+        store.set_standby(who, banner).map_err(crate::message)?;
+        Ok(serde_json::json!({"address":who,"standby":enabled}))
+    }
+
     pub fn record_announce(
         &mut self,
         who: &str,
         banner: &str,
         current_thread_id: Option<&str>,
+        pinned: impl Fn(&str, &str) -> bool,
     ) -> Result<(), String> {
         let Some((path, current)) = self.saved.as_mut() else {
             return Ok(());
@@ -449,54 +643,56 @@ impl Registry {
         let mut data = current.clone();
         let now = now_unix();
         let tid = normalize_thread_id(current_thread_id);
-        let changed =
-            if let Some((_, _, sess_id)) = un_agent_link::sqlite::directory::parse_session(who) {
-                if let Some(meta) = self.live_meta.get(who) {
-                    let base_actor = meta.base_actor.clone();
-                    let scope_key = meta.scope_key.clone();
-                    let eff_tid = tid.or_else(|| meta.thread_id.clone());
-                    let prev_len = data.dynamic.len();
-                    data.dynamic
-                        .retain(|e| e.base_actor != base_actor || e.session_id != sess_id);
-                    if banner.is_empty() {
-                        data.dynamic.len() != prev_len
-                    } else {
-                        data.dynamic.push(SavedDynamic {
-                            reservation_scope: Some(meta.reservation_scope.clone()),
-                            base_actor,
-                            session_id: sess_id.to_owned(),
-                            banner: banner.to_owned(),
-                            thread_id: eff_tid,
-                            scope_key,
-                            updated_at: now,
-                        });
-                        if data.dynamic.len() > MAX_SAVED_DYNAMIC {
-                            data.dynamic.sort_by_key(|e| e.updated_at);
-                            let overflow = data.dynamic.len() - MAX_SAVED_DYNAMIC;
-                            data.dynamic.drain(0..overflow);
-                        }
-                        true
-                    }
-                } else {
-                    false
-                }
-            } else if self.fixed.contains_key(who) {
+        let changed = if let Some((_, _, sess_id)) =
+            un_agent_link::sqlite::directory::parse_session(who)
+        {
+            if let Some(meta) = self.live_meta.get(who) {
+                let base_actor = meta.base_actor.clone();
+                let scope_key = meta.scope_key.clone();
+                let eff_tid = tid.or_else(|| meta.thread_id.clone());
+                let prev_len = data.dynamic.len();
+                data.dynamic
+                    .retain(|e| e.base_actor != base_actor || e.session_id != sess_id);
                 if banner.is_empty() {
-                    data.fixed.remove(who).is_some()
+                    data.dynamic.len() != prev_len
                 } else {
-                    data.fixed.insert(
-                        who.to_owned(),
-                        SavedFixed {
-                            banner: banner.to_owned(),
-                            thread_id: tid,
-                            updated_at: now,
-                        },
-                    );
+                    data.dynamic.push(SavedDynamic {
+                        reservation_scope: Some(meta.reservation_scope.clone()),
+                        base_actor,
+                        session_id: sess_id.to_owned(),
+                        banner: banner.to_owned(),
+                        thread_id: eff_tid,
+                        scope_key,
+                        updated_at: now,
+                    });
+                    if data.dynamic.len() > MAX_SAVED_DYNAMIC {
+                        data.dynamic
+                            .sort_by_key(|e| (pinned(&e.base_actor, &e.session_id), e.updated_at));
+                        let overflow = data.dynamic.len() - MAX_SAVED_DYNAMIC;
+                        data.dynamic.drain(0..overflow);
+                    }
                     true
                 }
             } else {
                 false
-            };
+            }
+        } else if self.fixed.contains_key(who) {
+            if banner.is_empty() {
+                data.fixed.remove(who).is_some()
+            } else {
+                data.fixed.insert(
+                    who.to_owned(),
+                    SavedFixed {
+                        banner: banner.to_owned(),
+                        thread_id: tid,
+                        updated_at: now,
+                    },
+                );
+                true
+            }
+        } else {
+            false
+        };
         if changed {
             save_sessions_file(path, &data)
                 .map_err(|_| "cannot persist session metadata".to_owned())?;
@@ -622,6 +818,20 @@ impl Registry {
         admin: bool,
         request: serde_json::Value,
     ) -> Result<(serde_json::Value, std::time::Duration), String> {
+        if !admin
+            && matches!(
+                request["action"].as_str(),
+                Some("role_identity" | "role_sign")
+            )
+        {
+            let key = &self
+                .live_meta
+                .get(who)
+                .ok_or("dynamic session required")?
+                .role_key;
+            return super::work::role::sign(who, key, request)
+                .map(|v| (v, std::time::Duration::ZERO));
+        }
         let path = self
             .saved
             .as_ref()
@@ -678,6 +888,12 @@ impl Registry {
                 resume_scope,
                 thread_id,
             } => {
+                let role_key = std::sync::Arc::new(
+                    Ed25519KeyPair::from_seed_unchecked(
+                        &challenge().map_err(|_| "random unavailable")?,
+                    )
+                    .map_err(|_| "invalid role key")?,
+                );
                 let incarnation = un_agent_link_protocol::identity::to_lower_hex(
                     &challenge().map_err(|_| "random source unavailable")?,
                 );
@@ -725,7 +941,12 @@ impl Registry {
                         if let Some(tid) = req_tid.as_deref()
                             && let Some(hit) = candidates()
                                 .filter(|e| e.thread_id.as_deref() == Some(tid))
-                                .max_by_key(|e| e.updated_at)
+                                .max_by_key(|e| {
+                                    (
+                                        store.pinned_registration(&e.base_actor, &e.session_id),
+                                        e.updated_at,
+                                    )
+                                })
                         {
                             return Some(hit.clone());
                         }
@@ -852,6 +1073,12 @@ impl Registry {
                     })
                     .unwrap_or_default();
                 let mut address = address;
+                if store.on_standby(&address)
+                    && (req_tid.as_ref().map(|t| format!("tid:{t}")).as_ref() != Some(&scope)
+                        || restoring.is_some_and(|s| s.thread_id != req_tid))
+                {
+                    return Err("standby identity mismatch".into());
+                }
                 let mut registration = store.register_scoped(&address, &scope, restoring.is_some());
                 if store.uses_v2()
                     && resume_scope.is_none()
@@ -887,6 +1114,7 @@ impl Registry {
                 self.live_meta.insert(
                     address.clone(),
                     LiveMeta {
+                        role_key,
                         incarnation,
                         reservation_scope: scope.clone(),
                         base_actor: who.to_owned(),
@@ -913,7 +1141,12 @@ impl Registry {
                             .map_err(crate::message)?;
                     }
                     if let Some(b) = initial_banner.as_deref() {
-                        self.record_announce(&address, b, effective_thread.as_deref())?;
+                        self.record_announce(
+                            &address,
+                            b,
+                            effective_thread.as_deref(),
+                            |base, id| store.pinned_registration(base, id),
+                        )?;
                     } else if let Some(ref m) = saved_match
                         && let Some(ref tid) = req_tid
                         && m.thread_id.as_deref() != Some(tid.as_str())
@@ -928,6 +1161,14 @@ impl Registry {
                     store.leave(&address).map_err(crate::message)?;
                     return Err(err);
                 }
+                if store.on_standby(&address)
+                    && let Err(e) = store.refresh_ipc()
+                {
+                    self.live.remove(&address);
+                    self.live_meta.remove(&address);
+                    store.leave(&address).map_err(crate::message)?;
+                    return Err(crate::message(e).into());
+                }
                 let delivery = store.delivery_label(&address);
                 Ok(json!({
                     "address": address,
@@ -940,7 +1181,11 @@ impl Registry {
                     "restored": restored_banner.is_some(),
                 }))
             }
-            Control::Renew => Ok(json!({"expires":store.renew(who).map_err(crate::message)?})),
+            Control::Renew => {
+                let expires = store.renew(who).map_err(crate::message)?;
+                store.touch_standby(who).map_err(crate::message)?;
+                Ok(json!({"expires":expires}))
+            }
             Control::Leave => {
                 store.leave(who).map_err(crate::message)?;
                 self.live.remove(who);
@@ -985,10 +1230,11 @@ mod channel_tests {
         let path = tmp.path().join("sessions");
         reg.fixed.insert("oak".into(), [1; 32]);
         reg.saved = Some((path.clone(), SavedSessionsFile::default()));
-        reg.record_announce("oak", "saved", None).unwrap();
+        reg.record_announce("oak", "saved", None, |_, _| false)
+            .unwrap();
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
-        assert!(reg.record_announce("oak", "", None).is_err());
+        assert!(reg.record_announce("oak", "", None, |_, _| false).is_err());
         assert!(
             reg.record_target("oak", Some(&uuid::Uuid::from_u128(1).to_string()))
                 .is_err()

@@ -174,6 +174,7 @@ fn build_info_envelope(cluster: &TestCluster, sender: &TestNode) -> Vec<u8> {
     let rev = RevocationSet::new();
     let iss = IssuanceSet::new();
     let snap = InfoSnapshotV2 {
+        standby: vec![],
         snapshot_generation: 1,
         snapshot_seq: 1,
         snapshot_expires_at: NOW + 120,

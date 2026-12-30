@@ -284,7 +284,7 @@ pub fn print_snippet(dir: &Path, agent: &str, toml: bool) -> Result<String> {
     }
 }
 
-/// Preview, apply, or remove the UN-AgentLink MCP server entry in a client settings file.
+/// Preview, apply, or remove the U.N. AgentLink MCP server entry in a client settings file.
 pub fn change(dir: &Path, app: &str, op: &str, file: &Path) -> Result<Value> {
     ensure!(
         crate::cluster::valid_node_name(app)

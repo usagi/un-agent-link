@@ -138,6 +138,8 @@ pub struct NodeCapabilities {
 
 #[derive(Default)]
 pub(super) struct Directory {
+    pub(super) standby_native: BTreeMap<String, String>,
+    pub standby: BTreeMap<String, (String, u64)>,
     pub node: Option<String>,
     pub owners: BTreeMap<String, String>,
     pub(super) session_tags: BTreeMap<String, crate::session_tags::SessionTags>,
@@ -273,6 +275,15 @@ impl<F: Fn() -> i64> Store<F> {
     /// This UUID never leaves the local daemon process.
     pub fn set_local_target(&mut self, actor: &str, target: Option<&str>) -> Result<String> {
         self.participants(actor)?;
+        if self.on_standby(actor)
+            && target.is_none_or(|t| {
+                !self
+                    .owns_ipc_reservation(actor, &format!("tid:{t}"))
+                    .unwrap_or(false)
+            })
+        {
+            return Err(StoreError::Conflict);
+        }
         if self.local_target(actor) != target {
             self.directory.monitor_until.remove(actor);
         }
@@ -332,16 +343,38 @@ impl<F: Fn() -> i64> Store<F> {
         self.directory
             .local_targets
             .iter()
+            .filter(|(addr, _)| self.local.contains(*addr))
             .filter_map(|(addr, tid)| {
-                if !self.local.contains(addr) {
-                    return None;
-                }
                 let app = parse_session(addr)
                     .map(|(_, a, _)| a)
                     .or_else(|| addr.strip_prefix(&prefix))?;
                 Some((addr.clone(), app.to_owned(), tid.clone()))
             })
             .collect()
+    }
+
+    /// A single read for all disconnected targets. No per-seat write polling.
+    pub fn native_targets(&mut self) -> Result<Vec<(String, String, String)>> {
+        let mut targets = self.local_target_sessions();
+        if self.directory.standby_native.is_empty() {
+            return Ok(targets);
+        }
+        let mut q = self.db.prepare_cached(
+            "SELECT actor FROM attention.deferred UNION
+            SELECT c.dest FROM outbox o JOIN consultations c ON c.id=o.request_id
+            WHERE o.kind='ask' AND o.state='pending' AND c.expires>? AND c.answer IS NULL",
+        )?;
+        for addr in q.query_map([(self.clock)()], |row| row.get::<_, String>(0))? {
+            let addr = addr?;
+            if !self.local.contains(&addr)
+                && self.on_standby(&addr)
+                && let Some(tid) = self.directory.standby_native.get(&addr)
+                && let Some((_, app, _)) = parse_session(&addr)
+            {
+                targets.push((addr.clone(), app.to_owned(), tid.clone()));
+            }
+        }
+        Ok(targets)
     }
 
     /// Non-sensitive delivery mode label (`"auto"` or `"inbox_only"`).
@@ -379,7 +412,12 @@ impl<F: Fn() -> i64> Store<F> {
     pub fn recipient_delivery_status(&mut self, address: &str) -> String {
         self.expire();
         if !self.sessions.contains(address) {
-            return "offline".to_owned();
+            return if self.on_standby(address) {
+                "sleeping"
+            } else {
+                "offline"
+            }
+            .to_owned();
         }
         if self.local.contains(address) {
             let muted = self
@@ -400,6 +438,16 @@ impl<F: Fn() -> i64> Store<F> {
     /// Set or clear a public banner/role for the authenticated mailbox or session.
     pub fn announce(&mut self, actor: &str, banner: &str) -> Result<Option<String>> {
         self.participants(actor)?;
+        if self
+            .directory
+            .standby
+            .get(actor)
+            .is_some_and(|(b, _)| b != banner)
+        {
+            return Err(StoreError::Exchange(
+                "disable standby before changing or clearing its banner",
+            ));
+        }
         if banner.is_empty() {
             self.directory.roles.remove(actor);
             if !actor.starts_with('~') {

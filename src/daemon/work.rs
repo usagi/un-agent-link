@@ -1,4 +1,5 @@
 //! Local work assignments. A handoff never grants mailbox or filesystem access.
+pub(super) mod role;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -68,6 +69,17 @@ impl Checkpoint {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    RoleCreate {
+        title: String,
+    },
+    RoleChange {
+        update: Box<role::Change>,
+        reason: String,
+    },
+    RoleHistory {
+        work: String,
+        after: i64,
+    },
     List {
         after: Option<String>,
     },
@@ -128,7 +140,10 @@ impl Action {
     fn admin(&self) -> bool {
         matches!(
             self,
-            Self::Init
+            Self::RoleCreate { .. }
+                | Self::RoleChange { .. }
+                | Self::RoleHistory { .. }
+                | Self::Init
                 | Self::Audit { .. }
                 | Self::Reconstruct { .. }
                 | Self::Create { .. }
@@ -141,6 +156,7 @@ impl Action {
     }
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 struct Binding {
     address: String,
     incarnation: String,
@@ -173,6 +189,8 @@ enum Phase {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Task {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role: Option<role::Role>,
     work: String,
     project: String,
     title: String,
@@ -192,7 +210,8 @@ impl Task {
         !self.owner.active(live) || self.successor.as_ref().is_some_and(|s| !s.active(live))
     }
     fn visible(&self, who: &str, live: &Live) -> bool {
-        !self.held(live)
+        self.role.is_none()
+            && !self.held(live)
             && !matches!(self.phase, Phase::Conflict | Phase::Hold | Phase::Finished)
             && (self.owner.address == who
                 || self.successor.as_ref().is_some_and(|b| b.address == who))
@@ -202,7 +221,17 @@ impl Task {
             "head":self.head,"parent":self.parent,"phase":self.phase,"last_owner":self.owner.address,
             "proposed":self.successor.as_ref().map(|s|&s.address),"checkpoint":self.checkpoint,"other_head":self.other_head,
             "automatic_resume":false});
-        if self.held(live) && !matches!(self.phase, Phase::Conflict | Phase::Finished | Phase::Hold)
+        if let Some(role) = &self.role {
+            v["role_work"] = json!(true);
+            if details {
+                v["role"] = json!(role);
+                v["candidate"] = json!(self.successor);
+                v["binding"] = json!(self.owner);
+            }
+        }
+        if self.role.is_none()
+            && self.held(live)
+            && !matches!(self.phase, Phase::Conflict | Phase::Finished | Phase::Hold)
         {
             v["phase"] = json!("recovery_hold");
         }
@@ -489,6 +518,27 @@ pub(super) fn handle(
         v["expected"] = json!({"ledger":ledger,"epoch":epoch,"work":task.work,"head":task.head,"generation":task.generation});
         v
     };
+    if let Action::RoleHistory { work, after } = &action {
+        audit(&db, work)?;
+        if latest(&db, work)?.role.is_none() {
+            return Err(DENIED.into());
+        }
+        let mut stmt=db.prepare("SELECT generation,author,command,record FROM events WHERE work=? AND generation>? ORDER BY generation LIMIT 16").map_err(|_|HOLD)?;
+        let mut rows = stmt.query(params![work, after]).map_err(|_| HOLD)?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next().map_err(|_| HOLD)? {
+            let t: Task = serde_json::from_str(&row.get::<_, String>(3).map_err(|_| HOLD)?)
+                .map_err(|_| HOLD)?;
+            let role = t.role.ok_or(HOLD)?;
+            result.push(json!({
+                "head":t.head,"parent":t.parent,"generation":t.generation,"phase":t.phase,
+                "reason":t.reason,"author":row.get::<_,String>(1).map_err(|_|HOLD)?,
+                "command":row.get::<_,String>(2).map_err(|_|HOLD)?,
+                "actor":role.actor,"owner":t.owner,"candidate":t.successor,"at":role.at
+            }));
+        }
+        return Ok(json!(result));
+    }
     if let Action::Audit { work } = &action {
         if audit(&db, work).is_err() {
             return quarantine(db, work);
@@ -595,7 +645,11 @@ pub(super) fn handle(
     }
     // Reserve space for operator interventions before SQLite reaches its hard limit.
     let soft_pages = if cfg!(test) { 256 } else { 30720 };
-    if (!admin || matches!(action, Action::Create { .. }))
+    if (!admin
+        || matches!(
+            action,
+            Action::Create { .. } | Action::RoleCreate { .. } | Action::RoleChange { .. }
+        ))
         && db
             .query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))
             .map_err(|_| STORAGE)?
@@ -616,7 +670,30 @@ pub(super) fn handle(
         return Err("refresh the local recipient binding before sharing".into());
     }
     let head = id()?;
-    let task = if let Action::Create {
+    let task = if let Action::RoleCreate { title } = action {
+        if !text(&title) || expected != json!({"ledger":ledger,"epoch":epoch}) {
+            return Err(STALE.into());
+        }
+        Task {
+            work: id()?,
+            role: Some(role::Role::new()?),
+            project: "role".into(),
+            title,
+            generation: 1,
+            head,
+            parent: None,
+            phase: Phase::Hold,
+            owner: Binding {
+                address: String::new(),
+                incarnation: String::new(),
+            },
+            successor: None,
+            other_head: None,
+            checkpoint: None,
+            note: None,
+            reason: None,
+        }
+    } else if let Action::Create {
         project,
         title,
         owner,
@@ -626,6 +703,7 @@ pub(super) fn handle(
             return Err("expected project and title for a new task".into());
         }
         Task {
+            role: None,
             work: id()?,
             project,
             title,
@@ -656,7 +734,13 @@ pub(super) fn handle(
         if !matches!(action, Action::Checkpoint { .. }) && audit(&db, &task.work).is_err() {
             return quarantine(db, &task.work);
         }
-        task.advance(action, who, live, &head)?;
+        if let Action::RoleChange { update, reason } = action {
+            task.role_change(*update, reason, head, &expected, command)?;
+        } else if task.role.is_some() {
+            return Err(DENIED.into());
+        } else {
+            task.advance(action, who, live, &head)?;
+        }
         task
     };
     let record = serde_json::to_string(&task).map_err(|_| HOLD)?;

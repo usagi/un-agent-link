@@ -132,7 +132,7 @@ netFirst	Create here or join through one admin.	新規作成か、管理端末�
 netMember	Only administrators can approve changes.	変更の承認には管理権限が必要です。
 suspended	Network suspended	ネットワーク停止中
 netConflict	Check conflicting history or revocation.	履歴の分岐・端末の失効を確認してください。
-trialTitle	UN-AgentLink · Local trial	UN-AgentLink・ローカル試用
+trialTitle	U.N. AgentLink · Local trial	U.N. AgentLink・ローカル試用
 trialLocked	Trial profile only. Create or join a network.	試用専用です。ネットワークの作成・参加ができます。
 tui	Manage a profile in a terminal	端末でプロファイルを管理
 tuiFallback	Display unavailable. Switching to terminal mode.	画面を開けないため端末モードに切り替えます。
@@ -189,7 +189,7 @@ certSaved	Certificate updated.	通信証明書を更新しました。
 certHint	Stop the service before changing settings.	設定変更の前に常駐を停止してください。
 certAuto	Automatic renewal	自動更新
 certChange	1 Edit · 2 Default · 3 Unlimited · 0 Back	1 変更　2 標準に戻す　3 無期限　0 戻る
-clusterTitle	UN-AgentLink	UN-AgentLink
+clusterTitle	U.N. AgentLink	U.N. AgentLink
 clusterSub	Connect AI agents across your LAN with Zenoh	LAN 内の AI エージェントを Zenoh で自動接続
 clusterCreate	[v1] Create new network	[v1] 新しいネットワークを作成
 clusterJoinCode	6-digit invite code (e.g. 482-917)	6桁の招待コード（例: 482-917）

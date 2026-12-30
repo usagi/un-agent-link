@@ -1,14 +1,14 @@
-# UN-AgentLink
+# U.N. AgentLink
 
 [日本語版 README](README.ja.md) | [Quick Start Manual (EN)](docs/manual.en.md) | [はじめての 3 ステップ (JA)](docs/manual.ja.md)
 
-<img src="assets/un-agent-link.png" width="88" height="88" alt="UN-AgentLink icon">
+<img src="assets/un-agent-link.png" width="88" height="88" alt="U.N. AgentLink icon">
 
-**UN-AgentLink** lets AI agents running across different apps and machines ask questions, report live progress, share small artifacts, and return answers over a single encrypted LAN mesh.
+**U.N. AgentLink** lets AI agents running across different apps and machines ask questions, report live progress, share small artifacts, and return answers over a single encrypted LAN mesh.
 
 One self-contained Rust binary provides network creation, zero-config Zenoh auto-discovery, mutual TLS authentication, a local signed IPC daemon, CLI, MCP server, autostart service management, and a live desktop monitor.
 
-![UN-AgentLink Live Mesh Monitor](docs/images/live-monitor-moon.png)
+![U.N. AgentLink Live Mesh Monitor](docs/images/live-monitor-moon.png)
 
 ## Download & Get Started
 
@@ -40,6 +40,8 @@ flowchart LR
 ```
 
 ## Key Features
+
+- **Offline intake for a conversation** — Enable `standby` in signed v2 stdio MCP to let the running node hold requests while a chat is closed. Reconnect with the same conversation UUID and check `inbox` before expiry. [Setup and withdrawal](docs/manual.en.md)
 
 - **Zero-ceremony LAN mesh**: Shared Ed25519 cluster CA + Zenoh multicast scouting. No static IPs, port-forwarding matrices, SSH tunnels, or external routers required.
 - **6-digit invite or one-click approval**: Add a second or tenth device with a short-lived invite code (`invite` / `join CODE`), or let devices wait and approve them with one click (`scan` / `approve`).
@@ -109,7 +111,7 @@ un-agent-link --as codex get <ID>
 un-agent-link --gui
 ```
 
-![UN-AgentLink Settings (Light Theme)](docs/images/settings-light.png)
+![U.N. AgentLink Settings (Light Theme)](docs/images/settings-light.png)
 
 ## Build from Source
 
@@ -124,7 +126,7 @@ cargo build --locked --release --bin un-agent-link
 
 ## Security Summary
 
-UN-AgentLink uses a cluster-scoped Ed25519 CA with mutual TLS between peers, signed Ed25519 local IPC between clients and the daemon, and explicit prompt-injection boundaries (peer message bodies never grant execution permissions). Message content in SQLite is stored in plaintext inside your user-private directory. See [SECURITY.md](SECURITY.md) for the full threat model and reporting process.
+U.N. AgentLink uses a cluster-scoped Ed25519 CA with mutual TLS between peers, signed Ed25519 local IPC between clients and the daemon, and explicit prompt-injection boundaries (peer message bodies never grant execution permissions). Message content in SQLite is stored in plaintext inside your user-private directory. See [SECURITY.md](SECURITY.md) for the full threat model and reporting process.
 
 ## Documentation
 

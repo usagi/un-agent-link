@@ -226,7 +226,7 @@ impl<F: Fn() -> i64> Store<F> {
                 s.address == dest && crate::session_tags::selection(&serde_json::json!(s)) == token
             })
         });
-        if !self.sessions.contains(dest) {
+        if !self.sessions.contains(dest) && !self.on_standby(dest) {
             return Err(Error::UnknownSession.into());
         }
         if sender == dest {
@@ -464,8 +464,13 @@ impl<F: Fn() -> i64> Store<F> {
 
     pub fn notifications(&mut self, actor: &str, enabled: Option<bool>) -> Result<bool> {
         self.participants(actor)?;
+        let standby = self.on_standby(actor);
         self.write(|db, _| {
             if let Some(on) = enabled {
+                if !on && standby {
+                    db.execute("DELETE FROM attention.deferred WHERE actor=?",[actor])?;
+                    db.execute("UPDATE outbox SET state='muted' WHERE kind='ask' AND state='pending' AND request_id IN (SELECT id FROM consultations WHERE dest=?)",[actor])?;
+                }
                 db.execute(
                     if on {
                         "DELETE FROM muted WHERE recipient=?"
@@ -483,12 +488,12 @@ impl<F: Fn() -> i64> Store<F> {
 
     /// Reserve once. A crash after commit leaves the outcome uncertain, never pending.
     pub fn claim(&mut self) -> Result<Option<Notice>> {
-        self.claim_matching(None, |_| true)
+        self.claim_matching(None, false, |_| true)
     }
 
     /// Select only this adapter's mailbox inside the reservation transaction.
     pub fn claim_for(&mut self, recipient: &str) -> Result<Option<Notice>> {
-        self.claim_matching(Some(recipient), |_| true)
+        self.claim_matching(Some(recipient), false, |_| true)
     }
 
     /// Give an active MCP client time to acknowledge before a native wake.
@@ -499,7 +504,7 @@ impl<F: Fn() -> i64> Store<F> {
         previous: Option<&Notice>,
     ) -> Result<(Option<Notice>, bool)> {
         let mut reserved = false;
-        let next = self.claim_matching(Some(recipient), |head| {
+        let next = self.claim_matching(Some(recipient), true, |head| {
             reserved = Some(head) == previous;
             reserved
         })?;
@@ -509,8 +514,15 @@ impl<F: Fn() -> i64> Store<F> {
     fn claim_matching(
         &mut self,
         recipient: Option<&str>,
+        native: bool,
         reserve: impl FnOnce(&Notice) -> bool,
     ) -> Result<Option<Notice>> {
+        let sleeping = native
+            && recipient.is_some_and(|a| {
+                !self.local.contains(a)
+                    && self.directory.standby_native.contains_key(a)
+                    && self.on_standby(a)
+            });
         let lease = recipient.filter(|r| r.starts_with('~')).map(|r| {
             if self.local.contains(r) {
                 self.directory.leases.get(r).copied().unwrap_or(0)
@@ -522,19 +534,22 @@ impl<F: Fn() -> i64> Store<F> {
         // itself so a read during the grace period leaves no uncertain send.
         let dynamic = recipient.filter(|r| r.starts_with('~'));
         let mut grace = dynamic.and_then(|r| self.reply_grace.remove(r));
+        let standby = dynamic.filter(|a| self.on_standby(a));
         let result=self.write(|db, now| {
-            if lease.is_some_and(|expires|expires<=now) {return Ok(None);}
+            if !sleeping && lease.is_some_and(|expires|expires<=now) {return Ok(None);}
             if control::mode(db)?=="frozen" {return Ok(None);}
+            if sleeping && control::mode(db)?!="open" {return Ok(None);}
+            if let Some(actor)=standby {attention::promote(db,actor,now)?;}
             let next = db
                 .query_row(
                     "SELECT o.request_id,o.kind,
                 CASE o.kind WHEN 'ask' THEN c.dest ELSE c.sender END
                 FROM outbox o JOIN consultations c ON c.id=o.request_id
-                WHERE o.state='pending' AND c.expires>?1
+                WHERE o.state='pending' AND c.expires>?1 AND (NOT ?3 OR o.kind='ask')
                 AND NOT EXISTS (SELECT 1 FROM muted m WHERE m.recipient=CASE o.kind WHEN 'ask' THEN c.dest ELSE c.sender END)
                 AND (?2 IS NULL OR (CASE o.kind WHEN 'ask' THEN c.dest ELSE c.sender END)=?2)
                 ORDER BY o.rowid LIMIT 1",
-                    params![now, recipient],
+                    params![now, recipient,sleeping],
                     |r| {
                         Ok(Notice {
                             request_id: r.get(0)?,

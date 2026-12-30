@@ -94,7 +94,7 @@ When `[hooks] on_incoming` is configured, each **newly accepted** `ask` or `repl
 
 Each dynamic MCP session or fixed CLI mailbox may bind its own local conversation/thread UUID via `announce(banner=..., thread_id=...)` / `announce TEXT --thread UUID` (or automatically from `UAL_THREAD_ID`, `CODEX_THREAD_ID`, or `ANTIGRAVITY_CONVERSATION_ID`). The UUID is kept strictly on the local machine (in memory and `<profile>/saved-sessions.json`, mode `0600`) and never leaves the machine or travels over Zenoh.
 
-When `[notifications.codex]` or `[notifications.antigravity]` is configured in `config.toml`, the daemon advertises only the non-sensitive delivery flag (`"auto"` vs `"inbox_only"`) in `participants` and `diagnose`, and pushes payload-free wake notices (`UN-AgentLink ask <id>. Check MCP inbox.`) to idle bound sessions after a brief grace period.
+When `[notifications.codex]` or `[notifications.antigravity]` is configured in `config.toml`, the daemon advertises only the non-sensitive delivery flag (`"auto"` vs `"inbox_only"`) in `participants` and `diagnose`, and pushes payload-free wake notices (`U.N. AgentLink ask <id>. Check MCP inbox.`) to idle bound sessions after a brief grace period.
 
 ## Shared-MCP Multiplexing
 
@@ -109,7 +109,8 @@ Clients such as Codex spawn one MCP process per session, so each conversation au
 | Tool | Purpose |
 |---|---|
 | `announce` | Set, update, or clear this session's public banner/title (max 120 chars, persisted locally until cleared) and optional local-only `thread_id` (UUID) for auto-wake notifications |
-| `participants` | List active sessions across the cluster (with `delivery`: `auto` \| `inbox_only`) and static mailboxes |
+| `standby` | Opt a UUID-bound v2 signed IPC mailbox into offline intake or withdraw consent. Issue `announce` first. |
+| `participants` | Report opted-in addresses in a separate `standby` array. List active sessions across the cluster (with `delivery`: `auto` \| `inbox_only`) and static mailboxes |
 | `ask` | Send a question to another session or mailbox (supports `retry_key`) |
 | `inbox` | List unanswered questions without acknowledging them |
 | `ack` | Acknowledge receipt of a question |
@@ -120,5 +121,7 @@ Clients such as Codex spawn one MCP process per session, so each conversation au
 | `recover` | Reschedule an unconfirmed outgoing transfer by ID |
 
 Tool descriptions explicitly mark incoming message bodies as untrusted peer content that never grants permissions.
+
+The IPC bridge keeps standby registration and deferred notice IDs in the local attention database. The v2 consultation is authoritative. On return, a live adapter may claim at most one eligible notice per deferred batch. A muted or expired item cannot activate an adapter. Standby intake skips external hooks and agent-wide SSE. Receipt traffic never initiates a wake.
 
 Incoming command hooks are best effort. At most four commands run at once with 64 waiting slots. The IPC bridge stages up to 1,024 additional payload-free events. Overflow is recorded in adapter diagnostics. Shutdown can discard waiting hooks. These events are never replayed on startup. The inbox and reply records remain authoritative.

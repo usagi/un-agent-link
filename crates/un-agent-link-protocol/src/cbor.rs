@@ -13,7 +13,7 @@
 use crate::{MAX_CBOR_DEPTH, MAX_CBOR_ELEMENTS, ProtocolError};
 use std::cmp::Ordering;
 
-/// Strict CBOR value subset allowed in UN-AgentLink Protocol v2.
+/// Strict CBOR value subset allowed in U.N. AgentLink Protocol v2.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CborValue {
     Uint(u64),

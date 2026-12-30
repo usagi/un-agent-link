@@ -204,6 +204,18 @@ async fn handle(
                         .map_err(|e| message(e).to_owned()),
                     None,
                 ),
+                auth::Operation::WorkAdmin(op)
+                    if op.work_admin["action"]
+                        .as_str()
+                        .is_some_and(|a| a.starts_with("standby_")) =>
+                {
+                    (
+                        registry
+                            .standby_admin(&mut store, op.work_admin)
+                            .map(|v| (v, Duration::ZERO)),
+                        None,
+                    )
+                }
                 auth::Operation::WorkAdmin(op) => {
                     (registry.handoff(&who, true, op.work_admin), None)
                 }
@@ -215,6 +227,12 @@ async fn handle(
                         .operate(op)
                         .map(|v| (v, Duration::ZERO))
                         .map_err(|e| message(e).to_owned()),
+                    None,
+                ),
+                auth::Operation::Mail(crate::Call::Standby { enabled }) => (
+                    registry
+                        .standby(&mut store, &who, enabled)
+                        .map(|v| (v, Duration::ZERO)),
                     None,
                 ),
                 auth::Operation::Mail(call) => {
@@ -244,9 +262,12 @@ async fn handle(
                     if let Some((banner, undo)) = change {
                         if res.is_err() {
                             undo(&mut store);
-                        } else if let Err(e) =
-                            registry.record_announce(&who, banner, store.local_target(&who))
-                        {
+                        } else if let Err(e) = registry.record_announce(
+                            &who,
+                            banner,
+                            store.local_target(&who),
+                            |base, id| store.pinned_registration(base, id),
+                        ) {
                             undo(&mut store);
                             return (Err(e), None);
                         }

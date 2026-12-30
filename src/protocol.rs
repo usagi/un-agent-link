@@ -15,6 +15,9 @@ pub enum Call {
     ArtifactGet(Value),
     #[serde(rename = "progress_get")]
     ProgressGet(Value),
+    Standby {
+        enabled: bool,
+    },
     Extend {
         request_id: String,
         until: u64,
@@ -433,7 +436,7 @@ impl Call {
             }
             Self::ProgressGet(args) => (store.exchange_v2(actor, "progress_get", args)?, true, 0),
             Self::Attention { request } => (store.attention(actor, request.clone())?, true, 0),
-            Self::Handoff { .. } => return Err(StoreError::Conflict),
+            Self::Standby { .. } | Self::Handoff { .. } => return Err(StoreError::Conflict),
             Self::Notifications { enabled } => (
                 json!({"enabled":store.notifications(actor,*enabled)?}),
                 true,
@@ -472,6 +475,10 @@ impl Call {
                 };
                 let registered = json!(store.participants(actor)?);
                 let mut out = json!({"self":actor,"registered":registered,"recent":recent,"notifications":modes});
+                let standby = store.standby_rows();
+                if !standby.is_empty() {
+                    out["standby"] = json!(standby);
+                }
                 let nodes = store.cluster_nodes();
                 if !nodes.is_empty() {
                     out["nodes"] = json!(nodes);
@@ -547,7 +554,9 @@ impl Call {
                     selection.as_deref(),
                     *ttl_secs,
                 )?;
-                let transport = if !store.local_sessions().contains(to) {
+                let transport = if !store.local_sessions().contains(to)
+                    && crate::sqlite::directory::owner(to) != Some(store.node_name())
+                {
                     "zenoh"
                 } else {
                     "inbox"
@@ -581,7 +590,7 @@ impl Call {
             } => {
                 let record = store.result(actor, request_id)?;
                 let ready = record.answer.is_some();
-                let payload = if *compact {
+                let mut payload = if *compact {
                     let recipient_delivery = store.recipient_delivery_status(&record.dest);
                     let mut out = json!({
                         "id": record.question.id,
@@ -606,6 +615,9 @@ impl Call {
                 } else {
                     json!(record)
                 };
+                if let Some(state) = store.request_state(actor, request_id)? {
+                    payload["request_state"] = json!(state);
+                }
                 (payload, ready, *wait_seconds)
             }
         };

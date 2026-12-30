@@ -147,9 +147,255 @@ impl<F: Fn() -> i64> Store<F> {
         );
         drop(identity);
         self.bridge = Some(rt);
+        if self.attention {
+            let mut stmt = self
+                .db
+                .prepare("SELECT address,banner,last_seen FROM attention.standby")?;
+            for row in stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    (r.get::<_, String>(1)?, r.get::<_, u64>(2)?),
+                ))
+            })? {
+                let (addr, entry) = row?;
+                if directory::owner(&addr) != Some(self.node_name())
+                    || !directory::valid_role(&entry.0)
+                    || self.directory.standby.len() >= 32
+                {
+                    return Err(StoreError::Corrupt);
+                }
+                self.directory.standby.insert(addr, entry);
+            }
+            let mut query = self
+                .db
+                .prepare("SELECT address,target FROM attention.standby_native")?;
+            for row in
+                query.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            {
+                let (addr, tid) = row?;
+                if !self.on_standby(&addr)
+                    || !self.owns_ipc_reservation(&addr, &format!("tid:{tid}"))?
+                {
+                    return Err(StoreError::Corrupt);
+                }
+                self.directory.standby_native.insert(addr, tid);
+            }
+            self.publish_standby(true)?;
+        }
         Ok(())
     }
 
+    fn publish_standby(&self, announce: bool) -> Result<()> {
+        let rt = self.bridge.as_ref().ok_or(Error::Unavailable)?;
+        let entries = self
+            .directory
+            .standby
+            .iter()
+            .filter(|(a, _)| directory::owner(a) == Some(self.node_name()))
+            .map(|(a, (b, t))| {
+                Ok((
+                    mailbox(self.node_name(), a)?,
+                    b[..b.floor_char_boundary(128)].to_owned(),
+                    *t,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        *rt.standby.write().map_err(|_| StoreError::Conflict)? = entries;
+        if announce {
+            rt.info_changed.notify_one();
+        }
+        Ok(())
+    }
+
+    pub fn pinned_registration(&self, base: &str, id: &str) -> bool {
+        let node = self.node_name();
+        let app = base.strip_prefix(&format!("{node}-")).unwrap_or(base);
+        self.on_standby(&format!("~{node}/{app}/{id}"))
+    }
+
+    pub fn on_standby(&self, address: &str) -> bool {
+        self.directory.standby.contains_key(address)
+    }
+
+    // Persistent provenance prevents a stale bulk undo from revoking a later opt-in.
+    pub fn standby_revision(&self, address: &str) -> Result<(String, String)> {
+        if !self.attention || !self.uses_v2() {
+            return Err(Error::Unavailable.into());
+        }
+        Ok(self
+            .db
+            .query_row(
+                "SELECT revision,batch FROM attention.standby_source WHERE address=?",
+                [address],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    pub fn standby_batch(
+        &mut self,
+        batch: &str,
+        entries: &[(String, String, u64, Option<String>)],
+        undo: bool,
+    ) -> Result<usize> {
+        if !self.attention
+            || !self.uses_v2()
+            || self.current_mode()? != "open"
+            || batch.len() != 64
+            || !batch.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(StoreError::Conflict);
+        }
+        let node = self.node_name().to_owned();
+        let rev = to_lower_hex(&random_bytes::<16>().map_err(|_| StoreError::Conflict)?);
+        let tx = self.db.transaction()?;
+        let mut changes = Vec::new();
+        if undo {
+            let mut stmt =
+                tx.prepare("SELECT address FROM attention.standby_source WHERE batch=?")?;
+            for row in stmt.query_map([batch], |r| r.get::<_, String>(0))? {
+                changes.push((row?, String::new(), 0, None));
+            }
+            drop(stmt);
+            for (a, _, _, _) in &changes {
+                tx.execute("DELETE FROM attention.standby_native WHERE address=?", [a])?;
+                tx.execute("DELETE FROM attention.standby WHERE address=?", [a])?;
+                tx.execute("DELETE FROM attention.deferred WHERE actor=?", [a])?;
+                tx.execute(
+                    "UPDATE attention.standby_source SET revision=?,batch='' WHERE address=?",
+                    params![rev, a],
+                )?;
+            }
+        } else {
+            let count: usize =
+                tx.query_row("SELECT count(*) FROM attention.standby", [], |r| r.get(0))?;
+            if count + entries.len() > 32 {
+                return Err(StoreError::Conflict);
+            }
+            for (a, b, t, target) in entries {
+                if let Some(tid) = target {
+                    tx.execute(
+                        "INSERT INTO attention.standby_native VALUES(?,?)",
+                        params![a, tid],
+                    )?;
+                }
+                if directory::owner(a) != Some(&node) || !directory::valid_role(b) {
+                    return Err(StoreError::Conflict);
+                }
+                tx.execute(
+                    "INSERT INTO attention.standby VALUES(?,?,?)",
+                    params![a, b, t],
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO attention.standby_source VALUES(?,?,?)",
+                    params![a, rev, batch],
+                )?;
+            }
+            changes.extend_from_slice(entries);
+        }
+        tx.commit()?;
+        let count = changes.len();
+        for (a, b, t, target) in changes {
+            if let Some(tid) = target {
+                self.directory.standby_native.insert(a.clone(), tid);
+            }
+            if undo {
+                self.directory.standby.remove(&a);
+                self.directory.standby_native.remove(&a);
+            } else {
+                self.directory.standby.insert(a, (b, t));
+            }
+        }
+        self.publish_standby(true)?;
+        Ok(count)
+    }
+    pub fn set_standby(&mut self, address: &str, banner: Option<&str>) -> Result<()> {
+        if !self.attention
+            || !self.uses_v2()
+            || !self.local.contains(address)
+            || directory::owner(address) != Some(self.node_name())
+            || self.current_mode()? != "open"
+        {
+            return Err(Error::Unavailable.into());
+        }
+        let rev = to_lower_hex(&random_bytes::<16>().map_err(|_| StoreError::Conflict)?);
+        if let Some(b) = banner {
+            if !directory::valid_role(b)
+                || (!self.on_standby(address)
+                    && self
+                        .directory
+                        .standby
+                        .keys()
+                        .filter(|a| directory::owner(a) == Some(self.node_name()))
+                        .count()
+                        >= 32)
+            {
+                return Err(StoreError::Conflict);
+            }
+            let now = (self.clock)() as u64;
+            let tx = self.db.transaction()?;
+            tx.execute(
+                "INSERT OR REPLACE INTO attention.standby_source VALUES(?,?,'manual')",
+                params![address, rev],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO attention.standby VALUES(?,?,?)",
+                params![address, b, now],
+            )?;
+            tx.commit()?;
+            self.directory
+                .standby
+                .insert(address.into(), (b.into(), now));
+        } else {
+            let tx = self.db.transaction()?;
+            tx.execute(
+                "INSERT OR REPLACE INTO attention.standby_source VALUES(?,?,'withdrawn')",
+                params![address, rev],
+            )?;
+            tx.execute(
+                "DELETE FROM attention.standby_native WHERE address=?",
+                [address],
+            )?;
+            tx.execute("DELETE FROM attention.standby WHERE address=?", [address])?;
+            tx.execute("DELETE FROM attention.deferred WHERE actor=?", [address])?;
+            tx.commit()?;
+            self.directory.standby.remove(address);
+            self.directory.standby_native.remove(address);
+        }
+        self.publish_standby(true)
+    }
+    pub fn touch_standby(&mut self, address: &str) -> Result<()> {
+        // Persist at most once per minute. Ordinary heartbeats must not
+        // trigger a wildcard discovery query or a full directory broadcast.
+        let now = (self.clock)() as u64;
+        if self
+            .directory
+            .standby
+            .get(address)
+            .is_some_and(|(_, t)| now >= t.saturating_add(60))
+            && self.current_mode()? == "open"
+        {
+            self.db.execute(
+                "UPDATE attention.standby SET last_seen=? WHERE address=?",
+                params![now, address],
+            )?;
+            if let Some((_, t)) = self.directory.standby.get_mut(address) {
+                *t = now;
+            }
+            self.publish_standby(false)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn standby_rows(&self) -> Vec<serde_json::Value> {
+        let now = (self.clock)();
+        self.directory.standby.iter().map(|(address,(banner,seen))| {
+            let live=self.directory.leases.get(address).is_some_and(|end|*end>now);
+            let reachability=if live {self.delivery_label(address)}else{"sleeping".to_owned()};
+            serde_json::json!({"address":address,"banner":banner,"last_seen":seen,"reachability":reachability})
+        }).collect()
+    }
     pub fn publish_ipc(&mut self) -> Result<()> {
         let Some(rt) = self.bridge.clone() else {
             return Ok(());
@@ -242,7 +488,17 @@ impl<F: Fn() -> i64> Store<F> {
         let now = (self.clock)() as u64;
         let mut stale = self.cluster_nodes();
         stale.remove(self.node_name());
+        let local_node = self.node_name().to_owned();
+        self.directory
+            .standby
+            .retain(|a, _| directory::owner(a) == Some(&local_node));
         for (node, snap, labels) in rt.verified_snapshots(now) {
+            for (id, b, t) in snap.standby {
+                let addr = address(node.as_str(), id.as_str());
+                if directory::owner(&addr) == Some(node.as_str()) && node.as_str() != local_node {
+                    self.directory.standby.insert(addr, (b, t));
+                }
+            }
             let n = node.as_str();
             let boxes = snap
                 .fixed_mailboxes
@@ -295,7 +551,7 @@ impl<F: Fn() -> i64> Store<F> {
         self.project(&rt)
     }
 
-    // Mirror live IPC records only. An already claimed notice is never reset,
+    // Mirror live and registered sleeping mailboxes. An already claimed notice is never reset,
     // including after an unclean shutdown or a replayed request.
     fn project(&mut self, rt: &V2DaemonRuntime) -> Result<()> {
         let now = (self.clock)();
@@ -320,7 +576,8 @@ impl<F: Fn() -> i64> Store<F> {
             let target: String = r.get(2)?;
             let sender = address(&asker, &r.get::<_, String>(3)?);
             let dest = address(&target, &r.get::<_, String>(4)?);
-            let inbound = target == local && self.local.contains(&dest);
+            let live = self.local.contains(&dest);
+            let inbound = target == local && (live || self.directory.standby.contains_key(&dest));
             let outbound = asker == local && self.local.contains(&sender);
             if !inbound && !outbound {
                 continue;
@@ -371,12 +628,21 @@ impl<F: Fn() -> i64> Store<F> {
                 let wake = !self.attention
                     || inserted == 0
                     || attention::route(&tx, &dest, &body, &id, expires, now)?;
-                if inserted > 0 && wake {
+                if inserted > 0 && !live && wake {
+                    tx.execute("DELETE FROM attention.deferred WHERE NOT EXISTS
+                       (SELECT 1 FROM consultations WHERE id=deferred.id AND expires>? AND answer IS NULL)",[now])?;
+                    tx.execute(
+                        "INSERT INTO attention.deferred SELECT ?1,?2,?3
+                      WHERE NOT EXISTS(SELECT 1 FROM muted WHERE recipient=?2)",
+                        params![id, dest, attention::Intent::classify(&body).label()],
+                    )?;
+                }
+                if inserted > 0 && live && wake {
                     enqueue(("ask", id.clone(), sender, dest));
                 }
                 tx.execute(
                     "INSERT OR IGNORE INTO outbox(request_id,kind,state) VALUES(?,'ask',?)",
-                    params![id, if wake { "pending" } else { "muted" }],
+                    params![id, if live && wake { "pending" } else { "muted" }],
                 )?;
             }
         }
@@ -503,6 +769,112 @@ impl<F: Fn() -> i64> Store<F> {
             mailbox(self.node_name(), actor)?,
             c.ask_transfer_id,
         ))
+    }
+
+    // A node-level delivery is not an agent acknowledgement. Bind receipts
+    // to this ask generation, independently of changes to its deadline.
+    fn ack_id(generation: &[u8; 16]) -> [u8; 16] {
+        let mut bytes = b"ual/ack/v2/".to_vec();
+        bytes.extend_from_slice(generation);
+        sha256(&bytes)[..16].try_into().expect("digest prefix")
+    }
+    pub(super) fn queue_ack(&self, actor: &str, id: &str) -> Result<()> {
+        let Some(rt) = &self.bridge else {
+            return Ok(());
+        };
+        let Some((sender, expires)) = self
+            .db
+            .query_row(
+                "SELECT sender,expires FROM consultations
+             WHERE id=? AND dest=? AND expires>? AND answer IS NULL AND sender!='@job'",
+                params![id, actor, (self.clock)()],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()?
+        else {
+            return Ok(());
+        };
+        let (asker, req, worker, generation) = self.projection_scope(actor, id)?;
+        if asker.as_str() == self.node_name() {
+            return Ok(());
+        }
+        let tid = Self::ack_id(&generation);
+        let payload = serde_json::json!({
+            "from_mailbox_id":worker.as_str(),
+            "to_mailbox_id":mailbox(asker.as_str(),&sender)?.as_str(),
+            "body_utf8":"",
+            "consultation_expires_at":expires
+        })
+        .to_string();
+        let mut db = rt.store.lock().map_err(|_| StoreError::Conflict)?;
+        let tx = db
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists = tx
+            .prepare(
+                "SELECT 1 FROM outbox WHERE kind='receipt'
+            AND transfer_id=? AND asker_node=? AND request_id=?",
+            )?
+            .exists(params![tid.as_slice(), asker.as_str(), req.as_str()])?;
+        if !exists {
+            crate::v2::store::check_outbox_capacity_tx(&tx, payload.len() as u64)
+                .map_err(|_| StoreError::Exchange("receipt outbox unavailable"))?;
+            tx.execute(
+                "INSERT INTO outbox(kind,target_node,asker_node,request_id,transfer_id,
+                    payload_json,state,attempts,next_attempt_at,created_at,updated_at)
+                 VALUES('receipt',?1,?1,?2,?3,?4,'pending',0,?5,?5,?5)",
+                params![
+                    asker.as_str(),
+                    req.as_str(),
+                    tid.as_slice(),
+                    payload,
+                    (self.clock)()
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    pub(crate) fn request_state(&self, actor: &str, id: &str) -> Result<Option<&'static str>> {
+        use crate::v2::store::DeliveryState;
+        let Some(rt) = &self.bridge else {
+            return Ok(None);
+        };
+        let Some((answered,expired,fetched))=self.db.query_row(
+            "SELECT answer IS NOT NULL,expires<=?,
+                EXISTS(SELECT 1 FROM outbox WHERE request_id=c.id AND kind='ask' AND state='fetched')
+             FROM consultations c WHERE id=? AND sender=?",
+             params![(self.clock)(),id,actor],
+             |r|Ok((r.get::<_,bool>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?))
+        ).optional()? else{return Ok(None)};
+        if answered {
+            return Ok(Some("answered"));
+        }
+        if expired {
+            return Ok(Some("expired"));
+        }
+        let (asker, req, _, generation) = self.projection_scope(actor, id)?;
+        let db = rt.store.lock().map_err(|_| StoreError::Conflict)?;
+        let c = db
+            .get_consultation(&asker, &req)
+            .map_err(|_| StoreError::Conflict)?
+            .ok_or(Error::Unavailable)?;
+        let ack = if c.target_node == asker {
+            fetched
+        } else {
+            db.db.prepare("SELECT 1 FROM transfer_dedup WHERE kind=3 AND sender_node=? AND transfer_id=? AND asker_node=? AND request_id=?")?.exists(params![c.target_node.as_str(),Self::ack_id(&generation).as_slice(),asker.as_str(),req.as_str()])?
+        };
+        Ok(Some(if ack {
+            "acknowledged"
+        } else {
+            match c.delivery_state {
+                DeliveryState::Queued => "stored",
+                DeliveryState::AwaitingAck => "in_transit",
+                DeliveryState::Delivered => "delivered",
+                DeliveryState::Uncertain => "uncertain",
+                DeliveryState::Failed => "failed",
+            }
+        }))
     }
 
     pub(crate) fn extend(

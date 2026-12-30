@@ -1,4 +1,4 @@
-//! Errors and decision types produced by UN-AgentLink Protocol v2 encoding, crypto, and validation checks.
+//! Errors and decision types produced by U.N. AgentLink Protocol v2 encoding, crypto, and validation checks.
 
 use crate::envelope::{CachedOutcome, OpenedEnvelope};
 use crate::identity::{ClusterId, NodeName};

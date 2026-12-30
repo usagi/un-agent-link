@@ -1,6 +1,6 @@
 # Network & Certificate Management
 
-UN-AgentLink uses a single cluster-scoped Ed25519 Certificate Authority (`ca.pem`) combined with Zenoh mutual TLS and multicast scouting. No central router, static IP table, or SSH tunnel is needed on a typical LAN.
+U.N. AgentLink uses a single cluster-scoped Ed25519 Certificate Authority (`ca.pem`) combined with Zenoh mutual TLS and multicast scouting. No central router, static IP table, or SSH tunnel is needed on a typical LAN.
 
 ## Auto-Discovery (Default LAN Mode)
 
