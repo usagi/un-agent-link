@@ -207,6 +207,7 @@ impl<F: Fn() -> i64> Store<F> {
             return Err(StoreError::Conflict);
         }
         self.reserve_ipc(address, scope, saved)?;
+        self.clear_watches(address)?;
         let expires = (self.clock)().saturating_add(LEASE_SECONDS);
         self.directory.leases.insert(address.into(), expires);
         self.local.insert(address.into());
@@ -814,8 +815,8 @@ impl<F: Fn() -> i64> Store<F> {
             )
             .map_err(|_| StoreError::Rule(crate::Error::Unavailable))?;
         let now = (self.clock)();
-        if self.bridge.is_some() && !self.local.contains(&sender) {
-            return Err(crate::Error::Unavailable.into());
+        if self.bridge.is_some() {
+            self.progress_v2(actor, request_id, msg, percent)?;
         }
         let note = ProgressNote {
             message: msg.to_owned(),
@@ -826,7 +827,7 @@ impl<F: Fn() -> i64> Store<F> {
             .progress
             .insert(request_id.to_owned(), note.clone());
         self.push_activity(request_id, actor, &sender, "progress", percent);
-        if !self.local.contains(&sender) {
+        if self.bridge.is_none() && !self.local.contains(&sender) {
             self.directory.pending_progress.push(ProgressUpdate {
                 request_id: request_id.to_owned(),
                 from: actor.to_owned(),

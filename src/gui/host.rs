@@ -941,6 +941,8 @@ mod tests {
                 }
             ],
             "adapter_issues": [],
+            "attention":{"jobs":[{"source":"ci","run":"12","attempt":2,"state":"success","owner":"~workstation/codex/a1b2c3d4","at":1700000116}],
+             "tracking":[{"phase":"waiting_decision","id":"demo-req-02","owner":"~laptop/claude/e5f60718","at":1700000117}]},
             "recent_log": [
                 {
                     "at": 1_700_000_100,

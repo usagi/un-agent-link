@@ -2191,6 +2191,35 @@ fn monitor_resume(migrate: bool) {
     ));
     let args = json!({"to":a["self"],"question":"private probe","retry_key":"monitor-test","selection":selection});
     let ask = peer.call_tool(2, "ask", args.clone());
+    if migrate {
+        let rid = &ask["id"];
+        current.call_tool(
+            40,
+            "progress",
+            json!({"request_id":rid,"percent":45,"message":"reviewing"}),
+        );
+        assert_eq!(
+            peer.call_tool(41, "progress_get", json!({"request_id":rid}))["percent"],
+            45
+        );
+        let upload = json!({"request_id":rid,"safe_filename":"notes.txt","content_utf8":"abc"});
+        assert_eq!(
+            current.call_tool(42, "artifact_send", upload.clone())["status"],
+            "committed"
+        );
+        assert_eq!(
+            current.call_tool(43, "artifact_send", upload)["status"],
+            "duplicate"
+        );
+        let meta = peer.call_tool(44, "artifact_list", json!({"request_id":rid}));
+        assert_eq!(meta["artifacts"].as_array().unwrap().len(), 1);
+        let portion = peer.call_tool(
+            45,
+            "artifact_get",
+            json!({"request_id":rid,"safe_filename":"notes.txt","offset":1,"max_bytes":1}),
+        );
+        assert_eq!(portion["content_base64"], "Yg==");
+    }
     current.call_tool(
         101,
         "announce",
@@ -2212,6 +2241,80 @@ fn monitor_resume(migrate: bool) {
         rx.recv_timeout(Duration::from_secs(3)),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout)
     ));
+    if migrate {
+        let attention = |c: &mut McpClient, id, request: Value| {
+            c.call_tool(id, "attention", json!({"request":request}))
+        };
+        for (index, intent, mode) in [
+            (50, "share", "record"),
+            (51, "decision", "display"),
+            (52, "task", "digest"),
+        ] {
+            attention(
+                &mut current,
+                index,
+                json!({"action":"set","intent":intent,"mode":mode}),
+            );
+            let msg = peer.call_tool(
+                index,
+                "ask",
+                json!({"to":a["self"],"question":"fixture","intent":intent}),
+            );
+            let update = attention(
+                &mut current,
+                index + 10,
+                json!({"action":"update","phase":"waiting_external","request_id":msg["id"]}),
+            );
+            assert_eq!(update["reply_sent"], false);
+        }
+        let summary = attention(&mut current, 75, json!({"action":"summary"}));
+        assert_eq!(summary["display"].as_array().unwrap().len(), 1);
+        assert_eq!(summary["digest"]["task"], 1);
+        assert_eq!(summary["tracking"].as_array().unwrap().len(), 3);
+        let token = attention(
+            &mut current,
+            76,
+            json!({"action":"watch","source":"ci","run":"52","wake_on_failure":true}),
+        );
+        let ingest = |v: Value| {
+            run_with_stdin(
+                &[
+                    "--config",
+                    node.join("ops").to_str().unwrap(),
+                    "operator",
+                    if v["action"] == "bind" {
+                        "job-bind"
+                    } else {
+                        "job-event"
+                    },
+                ],
+                &v.to_string(),
+            )
+        };
+        ingest(
+            json!({"action":"bind","source":"ci","run":"52","owner":a["self"],"watch":token["watch"]}),
+        );
+        let event = |attempt: u32, state: &str| {
+            ingest(
+                json!({"action":"event","source":"ci","run":"52","attempt":attempt,"state":state}),
+            )
+        };
+        assert!(event(1, "success")["alert"].is_null());
+        let alert = event(2, "failure");
+        assert_eq!(event(2, "failure")["ignored"], true);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(9)).unwrap(),
+            format!(
+                "UN-AgentLink ask {}. Check MCP inbox.",
+                alert["alert"].as_str().unwrap()
+            )
+        );
+        current.call_tool(77, "ack", json!({"request_id":alert["alert"]}));
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+    }
     // The MCP client and the original reader must both survive a missing IPC
     // endpoint for longer than a full poll interval. Neither is relaunched.
     drop(_daemon);

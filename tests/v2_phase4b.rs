@@ -568,6 +568,45 @@ async fn two_node_v2_daemon_mcp_http_end_to_end_ask_reply_artifact_and_sse() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["body"], "hello via full v2 daemon");
 
+    let hint = json!({"asker_node":"alpha","request_id":req_id,"message":"checking","percent":23});
+    let rejected = call_tool(
+        alpha_port,
+        "/mcp/codex",
+        observer.as_str(),
+        &observer_sid,
+        "progress_send",
+        hint.clone(),
+    )
+    .await;
+    assert_eq!(rejected["isError"], true);
+    let sent = call_tool(
+        beta_port,
+        "/mcp/claude",
+        tok_b.as_str(),
+        &sid_b,
+        "progress_send",
+        hint.clone(),
+    )
+    .await;
+    assert_eq!(sent["structuredContent"]["seq"], 1, "{sent}");
+    let mut seen = false;
+    for _ in 0..60 {
+        let update = call_tool(
+            alpha_port,
+            "/mcp/codex",
+            observer.as_str(),
+            &observer_sid,
+            "progress",
+            json!({"request_id":req_id}),
+        )
+        .await;
+        if update["structuredContent"]["percent"] == 23 {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(seen, "remote progress missing");
     // Beta replies via MCP -> alpha observes exact answer via MCP result.
     let reply_res = call_tool(
         beta_port,
@@ -602,9 +641,23 @@ async fn two_node_v2_daemon_mcp_http_end_to_end_ask_reply_artifact_and_sse() {
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     assert!(answered, "alpha should receive beta's reply via MCP result");
+    assert_eq!(
+        call_tool(
+            beta_port,
+            "/mcp/claude",
+            tok_b.as_str(),
+            &sid_b,
+            "progress_send",
+            hint
+        )
+        .await["isError"],
+        true
+    );
 
     // Alpha sends artifact via MCP -> beta lists and fetches exact bytes via MCP.
-    let sample_data = "v2-daemon-artifact-content";
+    let sample_data = "v2-daemon-artifact-content".repeat(2000);
+    let oversized = send_post(alpha_port, "/mcp/codex", observer.as_str(), Some(&observer_sid), &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"participants","arguments":{"padding":"x".repeat(65536)}}})).await;
+    assert_eq!(oversized.status, 413);
     let b64 = un_agent_link::v2::encode_pem("TMP", sample_data.as_bytes())
         .lines()
         .filter(|l| !l.starts_with("-----"))
@@ -650,7 +703,7 @@ async fn two_node_v2_daemon_mcp_http_end_to_end_ask_reply_artifact_and_sse() {
                     "request_id": req_id,
                     "safe_filename": "note.txt",
                     "offset": 0,
-                    "length": 1024
+                    "max_bytes": 65536
                 }),
             )
             .await;

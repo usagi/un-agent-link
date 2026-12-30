@@ -160,3 +160,41 @@ Windows で UNPM が使用中（AppBusy）を報告した場合は、作業の�
 `work.sqlite3` はプロファイル内の私有ファイル。SQLite の上限は32,768ページ。30,720ページで新規作業と通常の更新を止め、管理操作の余地を残す。自動削除はしない。容量に達した場合は作業を保留し、停止中に台帳を保全する。旧版に戻すときも保全する。同じOSアカウント内のコードは信頼する前提で、外部エディタや他の端末の書き込みを排他しない。他端末には確認済みの抜粋だけを通常の依頼で共有できる。台帳、権限、会話履歴の自動転送はない。
 
 </details>
+
+<details>
+<summary>通知をまとめる、作業を引き受ける、CIの失敗だけで起こす（2.3）</summary>
+
+1. v2 に移行した端末で、動的 stdio MCP の受信者が `attention` に `{"request":{"action":"set","intent":"share","mode":"digest"}}` を渡す。共有接続では外側に自分の `as_session` を添える。
+2. 送信者が stdio の `ask` に任意の `intent` を添える。共有は `share`、質問は `question`、作業は `task`、判断依頼は `decision`。指定すると本文の先頭に `[UAL:share]` などの行が見える。ラベルは送信者の自己申告で権限を与えない。ラベルなしは質問として扱う。
+3. 受信者は `attention` の `{"request":{"action":"summary"}}` または Live Monitor のログで確認する。画面を閉じてもデーモンは動作する。以後の JSON 例は MCP では `request` の中に入れる。
+
+| 設定 | 設定後に届いた依頼 |
+|---|---|
+| `record` | 受信箱に記録 |
+| `display` | 受信箱と未受領一覧（最新100件、続きがあれば `display_has_more`） |
+| `digest` | 未受領件数を種類別に集計。モデルによる定期巡回なし |
+| `wake` | 既定。既存の通知許可・ミュート・起床手段に従う |
+
+対象はこの端末の署名付き IPC 宛ての新規依頼。既存の返信通知、HTTP SSE、旧版の動作は変わらない。`ack` は受領のみ。引受は `{"action":"update","request_id":"ID","phase":"accepted"}`。以後は `waiting_external`、`waiting_decision`、`completed`（確定）を使う。`next` に次の候補アドレスを記録できる。権限移行も返信も行わない。実際の交代には handoff、回答には reply を使う。状態はローカルで直近32件を表示する。
+
+**外部ジョブ**　受信者が `{"action":"watch","source":"ci","run":"42","wake_on_failure":true}` で購読し、返った watch と自分のアドレスを管理者が確認する。以下はそれぞれ管理者 CLI の標準入力に渡す JSON 例。
+
+- `un-agent-link --config DIR/ops operator job-bind` に `{"action":"bind","source":"ci","run":"42","owner":"~node/agent/id","watch":"WATCH"}`
+- `un-agent-link --config DIR/ops operator job-event` に `{"action":"event","source":"ci","run":"42","attempt":1,"state":"failure"}`
+
+信頼するローカルの連携処理だけが実行元と実行IDを照合し、状態を `running`、`success`、`failure`、`cancelled` に変換して渡す。外部に管理鍵を渡さない。再実行は attempt を増やす。同じ失敗の再入力では起床予約を増やさない。未許可・ミュート・通知不能時は起床を保証しない。`@job` の失敗通知は15分以内に ack し、返信や自動再実行はしない。成功は表示のみ。`unwatch` に source と run を渡して解除する。担当変更前に既に送信中の通知を照合する。再接続・再起動後は再購読と再設定が必要。
+
+購読は担当ごとに64件。ジョブ履歴は65,536組、作業状態は16,384件まで。上限で新規登録を止める。DBを消して再試行しない。管理者は operator activity の attention.job_capacity で残量を確認できる。使い終えた実行元に限り、入力を停止し、通知を照合し、購読を全解除して記録を保全した後、`operator job-retire` に `{"action":"retire","source":"ci-old","confirm":"ci-old"}` を渡すとその実行元の履歴を削除する。実行元の名前は永久に再利用できない。復帰前にジョブ入力を止め、v2 プロファイルの `attention.sqlite3` と通知DBを停止中に一緒に保全する。旧版では新規依頼に分類設定が効かないため、必要なら先にミュートする。
+
+</details>
+
+<details>
+<summary>進捗と成果物を連携する（2.3）</summary>
+
+- 動的 stdio MCP は `progress` で送信、`progress_get` で照会。HTTP MCP は `progress_send` で送信、`progress` で照会。引数は request_id、送信時に message と任意の percent（0～100）。HTTP で別端末から届いた依頼には asker_node も指定する。受信担当から未回答の依頼に最大64回、512 UTF-8バイト以内。進捗は配送保証なし。期限を延ばさず、受領や回答の証拠にならない。
+- HTTP の `progress_send` は `result.content[0].text` に連番 `seq` と `delivery_state` が `best_effort` の JSON を返す。回答後や期限切れで `isError: true` と平文 `open consultation not found` が返ったら進捗送信を終了する。
+- 両経路とも `artifact_list` でメタ情報を確認し、`artifact_get` に request_id、safe_filename、offset、max_bytes（1～65536）を指定する。content_base64 を復号し、全体の SHA-256 を検証する。受け取った内容は信頼しない。
+- `artifact_send` は request_id、safe_filename、content_utf8 または content_base64 を渡す。stdio は引数の JSON 100,000バイト以内（生データ64 KiB程度を推奨）、自動ファイル出力なし。HTTP は生データ最大2 MiB、ファイル出力は管理者が許可した先だけ。
+- 署名付き CLI は `--config FILE` の後に `attention`、`progress-get ID`、`artifact-list ID`、`artifact-get ID NAME OFFSET LENGTH`、`artifact-send ID NAME`（標準入力にBase64）を指定する。成功時は標準出力に JSON 1件、エラー時は非ゼロ終了。進捗なしは progress が null、一覧は artifacts、範囲取得は offset・returned_bytes・total_bytes・eof を確認する。
+
+</details>

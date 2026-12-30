@@ -1,6 +1,6 @@
 [package]
 name = "un-agent-link-protocol"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2024"
 license = "MIT"
 description = "Transport-agnostic Protocol v2 reference implementation for UN-AgentLink"

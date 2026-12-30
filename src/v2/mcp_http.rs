@@ -11,7 +11,7 @@
 
 use crate::session_tags::SessionTags;
 use crate::v2::artifact_journal::{
-    ArtifactJournalConfig, ArtifactStoreOutcome, stage_and_commit_artifact_with_outbox_shared,
+    ArtifactJournalConfig, ArtifactStoreOutcome, commit_for_transfer,
 };
 use crate::v2::runtime::V2DaemonRuntime;
 use crate::v2::saved_sessions::{MAX_SLOT_HINT_LEN, MAX_THREAD_ID_LEN, SavedSessionsStore};
@@ -1192,7 +1192,14 @@ async fn handle_connection(mut stream: TcpStream, shared: Arc<SharedState>) -> i
         }
     };
 
-    // Reject Transfer-Encoding & enforce Content-Length <= 64 KiB before auth/body read.
+    // The larger envelope covers a base64 artifact. Require a bound session
+    // before reading it and restrict the parsed tool before dispatch.
+    let wire_limit =
+        if head.method == "POST" && header_values(&head.headers, "mcp-session-id").len() == 1 {
+            MAX_HTTP_BODY_BYTES + MAX_ARTIFACT_RAW_BYTES.div_ceil(3) * 4
+        } else {
+            MAX_HTTP_BODY_BYTES
+        };
     if !header_values(&head.headers, "transfer-encoding").is_empty() {
         return write_http_json(
             &mut stream,
@@ -1227,14 +1234,14 @@ async fn handle_connection(mut stream: TcpStream, shared: Arc<SharedState>) -> i
                 .await;
             }
             match raw.parse::<usize>() {
-                Ok(n) if n <= MAX_HTTP_BODY_BYTES => n,
+                Ok(n) if n <= wire_limit => n,
                 Ok(_) => {
                     return write_http_json(
                         &mut stream,
                         413,
                         "Payload Too Large",
                         &[],
-                        &json!({"error": "request body exceeds 64 KiB"}),
+                        &json!({"error": "request body exceeds allowed limit"}),
                     )
                     .await;
                 }
@@ -1435,6 +1442,44 @@ async fn handle_connection(mut stream: TcpStream, shared: Arc<SharedState>) -> i
                 false
             };
 
+            let _upload;
+            if content_length > MAX_HTTP_BODY_BYTES {
+                static LARGE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+                let bound = session_id.is_some_and(|sid| {
+                    shared
+                        .sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .sessions
+                        .get(sid)
+                        .is_some_and(|s| {
+                            s.token_id == auth.token_id
+                                && s.agent == auth.agent
+                                && s.endpoint == endpoint
+                        })
+                });
+                if !bound {
+                    return write_http_json(
+                        &mut stream,
+                        404,
+                        "Not Found",
+                        &[],
+                        &json!({"error":"session not found"}),
+                    )
+                    .await;
+                }
+                let Ok(permit) = LARGE.try_acquire() else {
+                    return write_http_json(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        &[],
+                        &json!({"error":"upload busy"}),
+                    )
+                    .await;
+                };
+                _upload = permit;
+            }
             let body_deadline = Instant::now() + read_timeout;
             let mut body = head.body_prefix;
             if body.len() > content_length {
@@ -1660,6 +1705,19 @@ async fn handle_post(
         }
     };
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    if body.len() > MAX_HTTP_BODY_BYTES
+        && (method != "tools/call"
+            || req.pointer("/params/name").and_then(Value::as_str) != Some("artifact_send"))
+    {
+        return write_http_json(
+            &mut stream,
+            413,
+            "Payload Too Large",
+            &[],
+            &json!({"error":"ordinary request exceeds 64 KiB"}),
+        )
+        .await;
+    }
     let id = req.get("id").cloned();
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
@@ -2036,6 +2094,14 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name":"progress_send",
+            "description":"Report best-effort progress as the recipient. Use asker_node for remote requests. No extension or wake. Up to 64 updates.",
+            "inputSchema":{"type":"object","required":["request_id","message"],"properties":{
+                "message":{"type":"string","description":"1 to 512 UTF-8 bytes"},"percent":{"type":"integer","minimum":0,"maximum":100},
+                "request_id":{"type":"string"},"asker_node":{"type":"string"},"as_session":{"type":"string"},"thread_id":{"type":"string"}
+            }}
+        },
+        {
             "name": "progress",
             "description": "Query progress for a consultation",
             "inputSchema": {
@@ -2156,6 +2222,7 @@ fn dispatch_tool(
         "inbox" => tool_inbox(shared, sid, args, now),
         "reply" => tool_reply(shared, sid, args, now),
         "result" => tool_result(shared, sid, args, now),
+        "progress_send" => tool_progress_send(shared, sid, args, now),
         "progress" => tool_progress(shared, sid, args, now),
         "artifact_list" => tool_artifact_list(shared, sid, args),
         "artifact_send" => tool_artifact_send(shared, sid, args, now),
@@ -2813,6 +2880,103 @@ fn tool_result(shared: &SharedState, sid: &str, args: &Value, now: u64) -> Value
     }
 }
 
+struct Exchange<'a> {
+    generation: Option<[u8; 16]>,
+    store: &'a Arc<Mutex<V2Store>>,
+    mailbox: &'a MailboxId,
+    artifact_config: &'a ArtifactJournalConfig,
+    export: Option<&'a Path>,
+    outbound: bool,
+}
+impl SharedState {
+    fn exchange<'a>(&'a self, mailbox: &'a MailboxId) -> Exchange<'a> {
+        Exchange {
+            generation: None,
+            store: &self.store,
+            mailbox,
+            artifact_config: &self.cfg.artifact_config,
+            export: self.cfg.allowed_export_dir.as_deref(),
+            outbound: self.outbound_tx.is_some(),
+        }
+    }
+}
+
+pub(crate) fn ipc_exchange(
+    rt: &V2DaemonRuntime,
+    mailbox: &MailboxId,
+    generation: [u8; 16],
+    op: &str,
+    args: &Value,
+    now: u64,
+) -> Value {
+    let exchange = Exchange {
+        generation: Some(generation),
+        store: &rt.store,
+        mailbox,
+        artifact_config: &rt.artifact_cfg,
+        export: None,
+        outbound: true,
+    };
+    match op {
+        "artifact_list" => exchange_artifact_list(exchange, args),
+        "artifact_get" => exchange_artifact_get(exchange, args),
+        "artifact_send" => exchange_artifact_send(exchange, args, now),
+        "progress_get" => exchange_progress(exchange, args, now),
+        _ => tool_err("unsupported operation"),
+    }
+}
+
+fn tool_progress_send(shared: &SharedState, sid: &str, args: &Value, now: u64) -> Value {
+    let slot = {
+        let reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        match resolve_slot(&reg, sid, args) {
+            Ok(s) => s,
+            Err(e) => return tool_err(e),
+        }
+    };
+    let Some(rt) = &shared.runtime else {
+        return tool_err("live transport unavailable");
+    };
+    let Some(id) = args["request_id"]
+        .as_str()
+        .and_then(|v| RequestId::parse(v).ok())
+    else {
+        return tool_err("invalid request_id");
+    };
+    let asker = match args.get("asker_node") {
+        None => shared
+            .store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .local_node()
+            .clone(),
+        Some(v) => match v.as_str().and_then(|v| NodeName::parse(v).ok()) {
+            Some(n) => n,
+            None => return tool_err("invalid asker_node"),
+        },
+    };
+    let percent = match args.get("percent") {
+        None => None,
+        Some(v) => match v.as_u64() {
+            Some(p) => Some(p),
+            None => return tool_err("invalid percent"),
+        },
+    };
+    match rt.report_hint(
+        &slot.mailbox_id,
+        &asker,
+        (&id, None),
+        args["message"].as_str().unwrap_or_default(),
+        percent,
+        now,
+    ) {
+        Ok(seq) => {
+            tool_ok(json!({"request_id":id.as_str(),"seq":seq,"delivery_state":"best_effort"}))
+        }
+        Err(e) => tool_err(e),
+    }
+}
+
 fn tool_progress(shared: &SharedState, sid: &str, args: &Value, now: u64) -> Value {
     let slot = {
         let reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -2821,13 +2985,16 @@ fn tool_progress(shared: &SharedState, sid: &str, args: &Value, now: u64) -> Val
             Err(e) => return tool_err(e),
         }
     };
+    exchange_progress(shared.exchange(&slot.mailbox_id), args, now)
+}
+fn exchange_progress(exchange: Exchange<'_>, args: &Value, now: u64) -> Value {
     let Some(rid_s) = args.get("request_id").and_then(Value::as_str) else {
         return tool_err("request_id is required");
     };
     let Ok(request_id) = RequestId::parse(rid_s) else {
         return tool_err("invalid request_id");
     };
-    let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+    let store = exchange.store.lock().unwrap_or_else(|e| e.into_inner());
     let local_node = store.local_node().clone();
     let asker = match args.get("asker_node").and_then(Value::as_str) {
         Some(a) => match NodeName::parse(a) {
@@ -2837,7 +3004,10 @@ fn tool_progress(shared: &SharedState, sid: &str, args: &Value, now: u64) -> Val
         None => local_node.clone(),
     };
     match store.get_consultation(&asker, &request_id) {
-        Ok(Some(c)) if consultation_owned_by_slot(&c, &local_node, &slot.mailbox_id) => {
+        Ok(Some(c))
+            if exchange.generation.is_none_or(|g| g == c.ask_transfer_id)
+                && consultation_owned_by_slot(&c, &local_node, exchange.mailbox) =>
+        {
             if c.effective_state(now) != ConsultationState::Open {
                 return tool_ok(json!({ "request_id": request_id.as_str(), "progress": null }));
             }
@@ -2875,13 +3045,16 @@ fn tool_artifact_list(shared: &SharedState, sid: &str, args: &Value) -> Value {
             Err(e) => return tool_err(e),
         }
     };
+    exchange_artifact_list(shared.exchange(&slot.mailbox_id), args)
+}
+fn exchange_artifact_list(exchange: Exchange<'_>, args: &Value) -> Value {
     let Some(rid_s) = args.get("request_id").and_then(Value::as_str) else {
         return tool_err("request_id is required");
     };
     let Ok(request_id) = RequestId::parse(rid_s) else {
         return tool_err("invalid request_id");
     };
-    let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+    let store = exchange.store.lock().unwrap_or_else(|e| e.into_inner());
     let local_node = store.local_node().clone();
     let asker = match args.get("asker_node").and_then(Value::as_str) {
         Some(a) => match NodeName::parse(a) {
@@ -2891,7 +3064,9 @@ fn tool_artifact_list(shared: &SharedState, sid: &str, args: &Value) -> Value {
         None => local_node.clone(),
     };
     match store.get_consultation(&asker, &request_id) {
-        Ok(Some(c)) if consultation_owned_by_slot(&c, &local_node, &slot.mailbox_id) => {}
+        Ok(Some(c))
+            if exchange.generation.is_none_or(|g| g == c.ask_transfer_id)
+                && consultation_owned_by_slot(&c, &local_node, exchange.mailbox) => {}
         Ok(_) => return tool_err("consultation not found"),
         Err(e) => return tool_err(&e.to_string()),
     }
@@ -2924,6 +3099,9 @@ fn tool_artifact_send(shared: &SharedState, sid: &str, args: &Value, now: u64) -
             Err(e) => return tool_err(e),
         }
     };
+    exchange_artifact_send(shared.exchange(&slot.mailbox_id), args, now)
+}
+fn exchange_artifact_send(exchange: Exchange<'_>, args: &Value, now: u64) -> Value {
     let Some(rid_s) = args.get("request_id").and_then(Value::as_str) else {
         return tool_err("request_id is required");
     };
@@ -2955,8 +3133,8 @@ fn tool_artifact_send(shared: &SharedState, sid: &str, args: &Value, now: u64) -
         sha256: sha256(&content),
         content,
     };
-    let (local_node, asker, peer_target) = {
-        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+    let (local_node, asker, peer_target, generation) = {
+        let store = exchange.store.lock().unwrap_or_else(|e| e.into_inner());
         let local_node = store.local_node().clone();
         let asker = match args.get("asker_node").and_then(Value::as_str) {
             Some(a) => match NodeName::parse(a) {
@@ -2965,32 +3143,39 @@ fn tool_artifact_send(shared: &SharedState, sid: &str, args: &Value, now: u64) -
             },
             None => local_node.clone(),
         };
-        let peer_target = match store.get_consultation(&asker, &request_id) {
-            Ok(Some(c)) if consultation_owned_by_slot(&c, &local_node, &slot.mailbox_id) => {
-                if c.asker_node == local_node {
-                    c.target_node
-                } else {
-                    c.asker_node
-                }
+        let (peer_target, generation) = match store.get_consultation(&asker, &request_id) {
+            Ok(Some(c))
+                if exchange.generation.is_none_or(|g| g == c.ask_transfer_id)
+                    && consultation_owned_by_slot(&c, &local_node, exchange.mailbox) =>
+            {
+                (
+                    if c.asker_node == local_node {
+                        c.target_node
+                    } else {
+                        c.asker_node
+                    },
+                    c.ask_transfer_id,
+                )
             }
             Ok(_) => return tool_err("consultation not found"),
             Err(e) => return tool_err(&e.to_string()),
         };
-        (local_node, asker, peer_target)
+        (local_node, asker, peer_target, generation)
     };
     let artifact_len = artifact.content.len();
     let outbound_target = (peer_target != local_node).then_some(&peer_target);
-    match stage_and_commit_artifact_with_outbox_shared(
-        &shared.store,
-        &shared.cfg.artifact_config,
+    match commit_for_transfer(
+        exchange.store,
+        exchange.artifact_config,
         &local_node,
         &asker,
         &artifact,
         outbound_target,
         now,
+        Some(generation),
     ) {
         Ok(ArtifactStoreOutcome::Committed(detail)) => {
-            let delivery_state = if shared.outbound_tx.is_some() {
+            let delivery_state = if exchange.outbound {
                 "queued"
             } else {
                 "queued_local"
@@ -3022,6 +3207,9 @@ fn tool_artifact_get(shared: &SharedState, sid: &str, args: &Value) -> Value {
             Err(e) => return tool_err(e),
         }
     };
+    exchange_artifact_get(shared.exchange(&slot.mailbox_id), args)
+}
+fn exchange_artifact_get(exchange: Exchange<'_>, args: &Value) -> Value {
     let Some(rid_s) = args.get("request_id").and_then(Value::as_str) else {
         return tool_err("request_id is required");
     };
@@ -3048,7 +3236,7 @@ fn tool_artifact_get(shared: &SharedState, sid: &str, args: &Value) -> Value {
     };
 
     let meta = {
-        let store = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+        let store = exchange.store.lock().unwrap_or_else(|e| e.into_inner());
         let local_node = store.local_node().clone();
         let asker = match args.get("asker_node").and_then(Value::as_str) {
             Some(a) => match NodeName::parse(a) {
@@ -3058,7 +3246,9 @@ fn tool_artifact_get(shared: &SharedState, sid: &str, args: &Value) -> Value {
             None => local_node.clone(),
         };
         match store.get_consultation(&asker, &request_id) {
-            Ok(Some(c)) if consultation_owned_by_slot(&c, &local_node, &slot.mailbox_id) => {}
+            Ok(Some(c))
+                if exchange.generation.is_none_or(|g| g == c.ask_transfer_id)
+                    && consultation_owned_by_slot(&c, &local_node, exchange.mailbox) => {}
             Ok(_) => return tool_err("consultation not found"),
             Err(e) => return tool_err(&e.to_string()),
         }
@@ -3068,7 +3258,7 @@ fn tool_artifact_get(shared: &SharedState, sid: &str, args: &Value) -> Value {
             Err(e) => return tool_err(&e.to_string()),
         }
     };
-    let artifact_path = shared.cfg.artifact_config.root_dir.join(&meta.opaque_name);
+    let artifact_path = exchange.artifact_config.root_dir.join(&meta.opaque_name);
     let Ok(link_meta) = fs::symlink_metadata(&artifact_path) else {
         return tool_err("artifact file missing");
     };
@@ -3105,7 +3295,7 @@ fn tool_artifact_get(shared: &SharedState, sid: &str, args: &Value) -> Value {
         let Ok(export_name) = SafeFilename::parse(export_name_raw) else {
             return tool_err("invalid export_filename");
         };
-        let Some(ref export_dir) = shared.cfg.allowed_export_dir else {
+        let Some(export_dir) = exchange.export else {
             return tool_err("artifact export is disabled (allowed_export_dir not configured)");
         };
         let overwrite = args

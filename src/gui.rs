@@ -1131,6 +1131,146 @@ impl Model {
             }
         }
 
+        if let Some(attention) = self.activity.as_ref().and_then(|a| a.get("attention")) {
+            if let Some(summary) = attention["digest"].as_object() {
+                for (intent, n) in summary {
+                    let count = n.as_u64().unwrap_or(0);
+                    let label = if ja {
+                        match intent.as_str() {
+                            "share" => "共有",
+                            "decision" => "判断依頼",
+                            "task" => "作業",
+                            _ => "質問",
+                        }
+                    } else {
+                        intent
+                    };
+                    let title = if ja {
+                        format!("{label} · 未受領 {count} 件")
+                    } else {
+                        format!("{label} · {count} unacknowledged")
+                    };
+                    push_if(LogRow {
+                        id: stable_row_id(&format!("digest:{intent}"), &mut used),
+                        level: "INFO".into(),
+                        time_str: String::new(),
+                        category: if ja { "まとめ" } else { "Digest" }.into(),
+                        summary: title.clone(),
+                        detail: title,
+                        app: None,
+                        request_id: None,
+                        count: Some(count),
+                        pinned: false,
+                    });
+                }
+            }
+            if attention["display_has_more"] == true {
+                let title = if ja {
+                    "最新100件を表示中。続きは受信箱へ"
+                } else {
+                    "Showing the latest 100. Check inbox for more."
+                }
+                .to_owned();
+                push_if(LogRow {
+                    id: stable_row_id("more-notices", &mut used),
+                    level: "INFO".into(),
+                    time_str: String::new(),
+                    category: "Inbox".into(),
+                    summary: title.clone(),
+                    detail: title,
+                    app: None,
+                    request_id: None,
+                    count: None,
+                    pinned: false,
+                });
+            }
+            if let Some(rows) = attention["display"].as_array() {
+                for item in rows {
+                    let Some(id) = item["id"].as_str() else {
+                        continue;
+                    };
+                    let text = format!(
+                        "{} → {}",
+                        item["intent"].as_str().unwrap_or(""),
+                        item["owner"].as_str().unwrap_or("")
+                    );
+                    push_if(LogRow {
+                        id: stable_row_id(&format!("display:{id}"), &mut used),
+                        level: "INFO".into(),
+                        time_str: String::new(),
+                        category: if ja { "受信" } else { "Inbox" }.into(),
+                        summary: text.clone(),
+                        detail: text,
+                        app: None,
+                        request_id: Some(id.into()),
+                        count: None,
+                        pinned: false,
+                    });
+                }
+            }
+            for kind in ["jobs", "tracking"] {
+                let Some(rows) = attention[kind].as_array() else {
+                    continue;
+                };
+                for item in rows {
+                    let field = |key: &str| item[key].as_str().unwrap_or("");
+                    let job = kind == "jobs";
+                    let state = field(if job { "state" } else { "phase" });
+                    let label = match (ja, state) {
+                        (true, "running") => "実行中",
+                        (true, "success") => "成功",
+                        (true, "failure") => "失敗",
+                        (true, "cancelled") => "中止",
+                        (true, "accepted") => "引受済み",
+                        (true, "waiting_external") => "外部待ち",
+                        (true, "waiting_decision") => "判断待ち",
+                        (true, "completed") => "完了",
+                        (false, "waiting_external") => "Waiting for external work",
+                        (false, "waiting_decision") => "Waiting for decision",
+                        _ => state,
+                    };
+                    let name = if job {
+                        format!(
+                            "{} / {} #{}",
+                            field("source"),
+                            field("run"),
+                            item["attempt"]
+                        )
+                    } else {
+                        field("id").to_owned()
+                    };
+                    let summary = format!("{label} · {name}");
+                    let mut detail = format!("{summary} · {}", field("owner"));
+                    if let Some(next) = item["next"].as_str() {
+                        detail.push_str(&format!(" → {next}"));
+                    }
+                    if let Some(status) = item["notification"].as_str() {
+                        detail.push_str(&format!(" · {status}"));
+                    }
+                    push_if(LogRow {
+                        id: stable_row_id(&format!("{kind}:{name}"), &mut used),
+                        level: if state == "failure" { "WARN" } else { "INFO" }.into(),
+                        time_str: format_time_hms(item["at"].as_i64().unwrap_or_default()),
+                        category: if job {
+                            "CI"
+                        } else if ja {
+                            "担当"
+                        } else {
+                            "Work"
+                        }
+                        .into(),
+                        summary,
+                        detail,
+                        app: None,
+                        request_id: item[if job { "alert" } else { "id" }]
+                            .as_str()
+                            .map(str::to_owned),
+                        count: None,
+                        pinned: false,
+                    });
+                }
+            }
+        }
         let recent_log = self
             .activity
             .as_ref()

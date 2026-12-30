@@ -564,11 +564,40 @@ pub fn stage_and_commit_artifact_with_outbox_shared(
     outbound_target: Option<&NodeName>,
     now_unix: u64,
 ) -> Result<ArtifactStoreOutcome, V2StoreError> {
+    commit_for_transfer(
+        store,
+        cfg,
+        sender_node,
+        asker_node,
+        artifact,
+        outbound_target,
+        now_unix,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn commit_for_transfer(
+    store: &Mutex<V2Store>,
+    cfg: &ArtifactJournalConfig,
+    sender_node: &NodeName,
+    asker_node: &NodeName,
+    artifact: &ArtifactV2,
+    outbound_target: Option<&NodeName>,
+    now_unix: u64,
+    generation: Option<[u8; 16]>,
+) -> Result<ArtifactStoreOutcome, V2StoreError> {
     artifact.validate()?;
     ensure_safe_root_dir(&cfg.root_dir)?;
 
     let (opaque_name, temp_name) = {
         let mut s = store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(expected) = generation
+            && s.get_consultation(asker_node, &artifact.request_id)?
+                .is_none_or(|c| c.ask_transfer_id != expected)
+        {
+            return Err(V2StoreError::UnauthorizedOrClosed);
+        }
         match reserve_artifact_row(
             &mut s,
             cfg,

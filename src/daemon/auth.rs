@@ -123,6 +123,7 @@ pub enum Channel {
 #[derive(serde::Deserialize)]
 #[serde(untagged)]
 pub enum Operation {
+    Job(Job),
     WorkAdmin(WorkAdmin),
     Admin(un_agent_link::sqlite::control::Operator),
     Mail(crate::Call),
@@ -130,6 +131,11 @@ pub enum Operation {
     Channel(Channel),
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Job {
+    pub job: serde_json::Value,
+}
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkAdmin {
@@ -582,7 +588,9 @@ impl Registry {
         self.live_meta
             .retain(|s, _| store.local_sessions().contains(s));
         let key = match op {
-            Operation::Admin(_) | Operation::WorkAdmin(_) => self.operators.get(who),
+            Operation::Job(_) | Operation::Admin(_) | Operation::WorkAdmin(_) => {
+                self.operators.get(who)
+            }
             Operation::Manage(Control::Register { .. }) => {
                 self.apps.get(who).or_else(|| self.fixed.get(who))
             }
@@ -653,7 +661,7 @@ impl Registry {
                     return Ok(json!(false));
                 }
                 if let Some(n) = confirm {
-                    if n.recipient != *addr || !store.mark_queued(&n).map_err(crate::message)? {
+                    if n.recipient != *addr || !store.confirm_monitor(&n).map_err(crate::message)? {
                         return Err("monitor confirmation uncertain".into());
                     }
                     return Ok(json!(true));

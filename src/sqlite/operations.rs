@@ -49,6 +49,12 @@ impl<F: Fn() -> i64> Store<F> {
                  WHERE request_id=? AND kind='ask' AND state!='fetched'",
                 [id],
             )?;
+            if sender == "@job" {
+                db.execute(
+                    "UPDATE consultations SET answer='received' WHERE id=? AND answer IS NULL",
+                    [id],
+                )?;
+            }
             // A departed local lease must never turn into a network route.
             if legacy
                 && changed == 1

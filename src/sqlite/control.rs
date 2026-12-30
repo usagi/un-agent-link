@@ -149,6 +149,7 @@ impl<F: Fn() -> i64> Store<F> {
             return Ok(json!({
                            "self_node": self_node,
                            "mode": status["mode"],
+            "attention":self.attention_snapshot()?,
             "mode_scope": if self.bridge.is_some() {"local_ipc"} else {"node"},
                            "as_of": status["as_of"],
                            "health": health.as_str(),

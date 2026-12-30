@@ -8,6 +8,7 @@ pub mod cli;
 pub mod cli_contract;
 pub mod daemon;
 pub mod floor;
+mod live_progress;
 pub mod mcp_dialects;
 pub mod mcp_http;
 pub mod onboarding;

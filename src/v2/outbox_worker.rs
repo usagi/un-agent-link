@@ -926,7 +926,54 @@ pub async fn process_due_outbox_once<T: V2OutboundTransport>(
     stats
 }
 
-/// Spawn the background durable outbox delivery worker.
+/// Send a best-effort hint only for a still-open, matching generation.
+async fn send_hint<T: V2OutboundTransport>(
+    rt: Arc<V2DaemonRuntime>,
+    transport: Arc<T>,
+    hint: super::live_progress::Hint,
+    now: u64,
+    timeout: Duration,
+) {
+    if !rt.allows_outbound(Purpose::Progress) {
+        return;
+    }
+    let Ok(peer) = rt.verified_recipient(&hint.target, now) else {
+        return;
+    };
+    {
+        let s = rt.store.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(Some(c)) = s.get_consultation(&hint.target, &hint.progress.request_id) else {
+            return;
+        };
+        if c.ask_transfer_id != hint.generation || c.effective_state(now) != ConsultationState::Open
+        {
+            return;
+        }
+    }
+    let (key, sealed) = {
+        let id = rt.identity.read().unwrap_or_else(|e| e.into_inner());
+        let Ok(sealed) = seal_envelope(SealEnvelopeParams {
+            cluster_id: id.cluster_id,
+            sender_node: &id.local_node,
+            sender_cert_der: &id.leaf_cert_der,
+            sender_key: &id.ed25519_key,
+            target: EnvelopeTarget::Encrypted(&peer),
+            allow_artifact_compression: false,
+            issued_at: now,
+            ttl_secs: Purpose::Progress.default_ttl_secs(),
+            nonce: None,
+            payload: &PayloadV2::Progress(hint.progress),
+        }) else {
+            return;
+        };
+        (KeyExprV2::progress(id.cluster_id, hint.target), sealed)
+    };
+    // A hint never drives a delivery transition. Ignore the remote response.
+    let _ = transport
+        .get_unicast(key, sealed.encoded, timeout.min(Duration::from_secs(2)))
+        .await;
+}
+
 /// Calls `reset_in_flight_outbox_on_startup` once on startup before polling.
 pub fn spawn_outbox_worker<T: V2OutboundTransport>(
     runtime: Arc<V2DaemonRuntime>,
@@ -940,6 +987,29 @@ pub fn spawn_outbox_worker<T: V2OutboundTransport>(
     let db_errors = Arc::new(AtomicU64::new(0));
     let mut tasks = Vec::new();
 
+    {
+        let (tx, mut rx) = mpsc::channel(128);
+        *runtime.hints.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        let mut stop = shutdown_tx.subscribe();
+        let rt = runtime.clone();
+        let transport = transport.clone();
+        let clock = clock.clone();
+        let timeout = cfg.rpc_timeout;
+        tasks.push(tokio::spawn(async move {
+            let mut calls = JoinSet::new();
+            loop {
+                let hint = tokio::select! {
+                    _=stop.changed()=>break,
+                    _=calls.join_next(),if !calls.is_empty()=>continue,
+                    h=rx.recv(),if calls.len()<8=>match h{Some(h)=>h,None=>break}
+                };
+                let rt = rt.clone();
+                let transport = transport.clone();
+                let now = clock();
+                calls.spawn(async move { send_hint(rt, transport, hint, now, timeout).await });
+            }
+        }));
+    }
     if let Some(mut rx) = outbound_rx {
         let n = notify.clone();
         let mut srx = shutdown_tx.subscribe();

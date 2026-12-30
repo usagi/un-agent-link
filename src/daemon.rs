@@ -197,6 +197,13 @@ async fn handle(
                 );
             }
             match op {
+                auth::Operation::Job(job) => (
+                    store
+                        .job(job.job)
+                        .map(|v| (v, Duration::ZERO))
+                        .map_err(|e| message(e).to_owned()),
+                    None,
+                ),
                 auth::Operation::WorkAdmin(op) => {
                     (registry.handoff(&who, true, op.work_admin), None)
                 }
@@ -440,6 +447,7 @@ pub async fn serve(
     // Finish local validation before opening v2 network workers.
     #[cfg(feature = "zenoh")]
     let v2 = if let Some(dir) = profile.as_deref() {
+        db.lock().unwrap().enable_attention(dir).map_err(message)?;
         let handle = un_agent_link::v2::daemon::start_v2_with_ipc(
             dir,
             Default::default(),

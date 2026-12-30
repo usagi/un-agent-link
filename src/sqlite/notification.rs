@@ -77,6 +77,22 @@ impl<F: Fn() -> i64> Store<F> {
         self.finish_notice(notice, "queued")
     }
 
+    /// A fast client may acknowledge after the monitor flush but before
+    /// confirmation. Keep the stronger receipt without claiming a second wake.
+    pub fn confirm_monitor(&mut self, notice: &Notice) -> Result<bool> {
+        if self.mark_queued(notice)? {
+            return Ok(true);
+        }
+        Ok(self
+            .db
+            .prepare(
+                "SELECT 1 FROM outbox o JOIN consultations c ON c.id=o.request_id
+            WHERE o.request_id=? AND o.kind=? AND o.state='fetched'
+            AND CASE o.kind WHEN 'ask' THEN c.dest ELSE c.sender END=?",
+            )?
+            .exists(params![notice.request_id, notice.kind, notice.recipient])?)
+    }
+
     fn finish_notice(&mut self, notice: &Notice, state: &str) -> Result<bool> {
         self.write(|db, _| {
             Ok(db.execute(

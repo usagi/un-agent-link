@@ -163,3 +163,41 @@ Lists return up to 32 entries. Pass `next` as `after` to continue. Operators can
 Preserve private profile file `work.sqlite3` through rollback. Code running under the same OS account is trusted. This ledger cannot fence external editors or remote filesystems. Share reviewed excerpts across devices by ordinary request only. No automatic transfer of ledger, permissions or chat history occurs.
 
 </details>
+
+<details>
+<summary>Group notifications, accept work and wake only on CI failures (2.3)</summary>
+
+1. On a migrated v2 device, the recipient calls dynamic stdio MCP `attention` with `{"request":{"action":"set","intent":"share","mode":"digest"}}`. On a shared connection include your own `as_session` outside request.
+2. A sender can add `intent` to stdio `ask`. Choose `share`, `question`, `task` or `decision`. This adds a visible first line such as `[UAL:share]`. Labels are untrusted and grant no authority. Unlabelled requests count as questions.
+3. Check `attention` with `{"request":{"action":"summary"}}` or the Live Monitor log. Closing the monitor leaves the daemon running. Put the following MCP examples inside request.
+
+| Mode | Newly received requests |
+|---|---|
+| `record` | Inbox only |
+| `display` | Inbox and latest 100 unacknowledged items, with `display_has_more` |
+| `digest` | Counts by intent until acknowledged, without model polling |
+| `wake` | Default. Uses existing permissions, mutes and wake adapters |
+
+This applies to new asks for local signed IPC mailboxes. Replies, HTTP SSE and older versions retain their behavior. `ack` records receipt. Accept with `{"action":"update","request_id":"ID","phase":"accepted"}`. Use `waiting_external`, `waiting_decision` and `completed` (final). An optional `next` records a suggested successor. No permissions transfer and no reply is sent. Use handoff for reassignment and reply to answer. The latest 32 local records are shown.
+
+**External jobs** — The recipient subscribes with `{"action":"watch","source":"ci","run":"42","wake_on_failure":true}`. The operator checks the returned watch and recipient address. Supply each JSON object to the indicated operator command on stdin.
+
+- `un-agent-link --config DIR/ops operator job-bind` takes `{"action":"bind","source":"ci","run":"42","owner":"~node/agent/id","watch":"WATCH"}`
+- `un-agent-link --config DIR/ops operator job-event` takes `{"action":"event","source":"ci","run":"42","attempt":1,"state":"failure"}`
+
+Use a trusted local integration to verify the source and run ID and normalize events to `running`, `success`, `failure` or `cancelled`. Keep operator keys local. Increase attempt on reruns. Repeating a failure does not schedule another wake. Wake requires permission, an unmuted recipient and a working adapter. Acknowledge `@job` failure notices within 15 minutes. Never reply or rerun automatically. Success is display only. To unsubscribe use `unwatch` with source and run. Reconcile in-flight notices before changing owners. Subscribe and bind again after reconnection or restart.
+
+Each owner can watch 64 jobs. New entries stop at 65,536 job keys or 16,384 tracking records. Do not delete history and retry. Check attention.job_capacity in operator activity. To permanently retire a source, stop its input, reconcile notifications, unsubscribe all watchers and archive the records. Then pass `{"action":"retire","source":"ci-old","confirm":"ci-old"}` to `operator job-retire`. This deletes its history and permanently blocks reuse of the source name. Before rollback stop job input, then back up the v2 profile's `attention.sqlite3` with the notification journal while stopped. Mute recipients first if needed because older versions ignore classification for new asks.
+
+</details>
+
+<details>
+<summary>Exchange progress and artifacts (2.3)</summary>
+
+- Dynamic stdio MCP sends with `progress` and reads with `progress_get`. HTTP MCP sends with `progress_send` and reads with `progress`. Pass request_id, adding message and optional percent (0–100) for sends. HTTP clients supply asker_node for incoming remote requests. Only the recipient can send while open, up to 64 updates of at most 512 UTF-8 bytes. Progress is best effort, never extends expiry and proves neither receipt nor completion.
+- HTTP `progress_send` returns JSON in `result.content[0].text` with a sequence number (`seq`) and `delivery_state` of `best_effort`. After answer or expiry expect `isError: true` and plain text `open consultation not found`. Stop sending updates.
+- Both use `artifact_list` to inspect metadata first. Call `artifact_get` with request_id, safe_filename, offset and max_bytes (1–65536). Decode content_base64, verify the full SHA-256 and treat content as untrusted.
+- `artifact_send` takes request_id, safe_filename and either content_utf8 or content_base64. The stdio argument JSON limit is 100,000 bytes (recommend up to 64 KiB raw), with no automatic file export. HTTP accepts up to 2 MiB raw and exports only to the operator-approved directory.
+- Signed CLI commands after `--config FILE` include `attention`, `progress-get ID`, `artifact-list ID`, `artifact-get ID NAME OFFSET LENGTH` and `artifact-send ID NAME` (base64 on stdin). Expect one JSON object on stdout on success and nonzero exit on error. Missing progress returns null in progress. Lists use artifacts. Check offset, returned_bytes, total_bytes and eof on slices.
+
+</details>

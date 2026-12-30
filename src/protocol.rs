@@ -7,6 +7,17 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Call {
+    #[serde(rename = "artifact_list")]
+    ArtifactList(Value),
+    #[serde(rename = "artifact_send")]
+    ArtifactSend(Value),
+    #[serde(rename = "artifact_get")]
+    ArtifactGet(Value),
+    #[serde(rename = "progress_get")]
+    ProgressGet(Value),
+    Attention {
+        request: Value,
+    },
     Handoff {
         request: Value,
     },
@@ -92,6 +103,18 @@ impl Call {
         {
             return Err(InvalidArguments);
         }
+        let mut args = args;
+        if tool == "ask"
+            && let Some(intent) = args.as_object_mut().and_then(|m| m.remove("intent"))
+        {
+            let intent: crate::sqlite::attention::Intent =
+                serde_json::from_value(intent).map_err(|_| InvalidArguments)?;
+            let q = args["question"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or(InvalidArguments)?;
+            args["question"] = json!(format!("[UAL:{}]\n{}", intent.label(), q));
+        }
         let mut call: Self =
             serde_json::from_value(json!({(tool):args})).map_err(|_| InvalidArguments)?;
         if let Self::Inbox { wait_seconds } | Self::Result { wait_seconds, .. } = &mut call {
@@ -118,6 +141,27 @@ impl Call {
             return Ok(call);
         }
         match args {
+            ["attention"] => Ok(Self::Attention {
+                request: json!({"action":"summary"}),
+            }),
+            ["progress-get", id] => Ok(Self::ProgressGet(json!({"request_id":id}))),
+            ["artifact-list", id] => Ok(Self::ArtifactList(json!({"request_id":id}))),
+            ["artifact-get", id, name, offset, length] => {
+                let start: u64 = offset.parse().map_err(|_| "invalid offset")?;
+                let size: u64 = length.parse().map_err(|_| "invalid length")?;
+                if !(1..=65536).contains(&size) {
+                    return Err("length must be 1..65536".into());
+                }
+                Ok(Self::ArtifactGet(
+                    json!({"request_id":id,"safe_filename":name,"offset":start,"max_bytes":size}),
+                ))
+            }
+            ["artifact-get", id, name] => Ok(Self::ArtifactGet(
+                json!({"request_id":id,"safe_filename":name}),
+            )),
+            ["artifact-send", id, name] => Ok(Self::ArtifactSend(
+                json!({"request_id":id,"safe_filename":name,"content_base64":stdin.trim()}),
+            )),
             ["ack", id] => Ok(Self::Ack {
                 request_id: id.to_string(),
             }),
@@ -332,6 +376,11 @@ impl Call {
         start: Instant,
     ) -> Result<(Value, Duration), StoreError> {
         let (data, ready, wait) = match self {
+            Self::ArtifactList(args) => (store.exchange_v2(actor, "artifact_list", args)?, true, 0),
+            Self::ArtifactSend(args) => (store.exchange_v2(actor, "artifact_send", args)?, true, 0),
+            Self::ArtifactGet(args) => (store.exchange_v2(actor, "artifact_get", args)?, true, 0),
+            Self::ProgressGet(args) => (store.exchange_v2(actor, "progress_get", args)?, true, 0),
+            Self::Attention { request } => (store.attention(actor, request.clone())?, true, 0),
             Self::Handoff { .. } => return Err(StoreError::Conflict),
             Self::Notifications { enabled } => (
                 json!({"enabled":store.notifications(actor,*enabled)?}),

@@ -345,12 +345,15 @@ impl<F: Fn() -> i64> Store<F> {
                     }
                 }
             } else if inbound {
-                if inserted > 0 {
+                let wake = !self.attention
+                    || inserted == 0
+                    || attention::route(&tx, &dest, &body, &id, expires, now)?;
+                if inserted > 0 && wake {
                     enqueue(("ask", id.clone(), sender, dest));
                 }
                 tx.execute(
-                    "INSERT OR IGNORE INTO outbox(request_id,kind) VALUES(?,'ask')",
-                    [&id],
+                    "INSERT OR IGNORE INTO outbox(request_id,kind,state) VALUES(?,'ask',?)",
+                    params![id, if wake { "pending" } else { "muted" }],
                 )?;
             }
         }
@@ -440,6 +443,131 @@ impl<F: Fn() -> i64> Store<F> {
         };
         self.project(rt)?;
         Ok(id.as_str().to_string())
+    }
+
+    fn projection_scope(
+        &self,
+        actor: &str,
+        id: &str,
+    ) -> Result<(NodeName, RequestId, MailboxId, [u8; 16])> {
+        let rt = self.bridge.as_ref().ok_or(Error::Unavailable)?;
+        let (sender,dest,key):(String,String,String)=self.db.query_row("SELECT sender,dest,retry_key FROM consultations WHERE id=? AND (dest=? OR sender=?) AND expires>?",params![id,actor,actor,(self.clock)()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?.ok_or(Error::Unavailable)?;
+        let mut parts = key.splitn(4, ':');
+        if parts.next() != Some("v2") {
+            return Err(StoreError::Conflict);
+        }
+        let asker = NodeName::parse(parts.next().ok_or(StoreError::Conflict)?)
+            .map_err(|_| StoreError::Conflict)?;
+        let request = RequestId::parse(parts.next().ok_or(StoreError::Conflict)?)
+            .map_err(|_| StoreError::Conflict)?;
+        let db = rt.store.lock().map_err(|_| StoreError::Conflict)?;
+        let c = db
+            .get_consultation(&asker, &request)
+            .map_err(|_| StoreError::Conflict)?
+            .ok_or(Error::Unavailable)?;
+        let generation = format!("{}:{}", to_lower_hex(&c.ask_transfer_id), c.expires_at);
+        if parts.next() != Some(generation.as_str())
+            || address(asker.as_str(), c.from_mailbox_id.as_str()) != sender
+            || address(c.target_node.as_str(), c.to_mailbox_id.as_str()) != dest
+        {
+            return Err(StoreError::Conflict);
+        }
+        Ok((
+            asker,
+            request,
+            mailbox(self.node_name(), actor)?,
+            c.ask_transfer_id,
+        ))
+    }
+
+    pub(super) fn progress_v2(
+        &self,
+        actor: &str,
+        id: &str,
+        msg: &str,
+        percent: Option<u8>,
+    ) -> Result<()> {
+        let (asker, request, worker, generation) = self.projection_scope(actor, id)?;
+        self.bridge
+            .as_ref()
+            .ok_or(Error::Unavailable)?
+            .report_hint(
+                &worker,
+                &asker,
+                (&request, Some(generation)),
+                msg,
+                percent.map(u64::from),
+                (self.clock)() as u64,
+            )
+            .map_err(|_| Error::Unavailable)?;
+        Ok(())
+    }
+
+    pub(crate) fn exchange_v2(
+        &mut self,
+        actor: &str,
+        op: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        self.participants(actor)?;
+        let id = args["request_id"].as_str().ok_or(Error::InvalidBody)?;
+        let fields = args.as_object().ok_or(Error::InvalidBody)?;
+        for key in fields.keys() {
+            let allowed = match (op, key.as_str()) {
+                (_, "request_id") => true,
+                ("artifact_get" | "artifact_send", "safe_filename") => args[key].is_string(),
+                ("artifact_send", "content_utf8" | "content_base64") => args[key].is_string(),
+                ("artifact_get", "offset" | "max_bytes") => args[key].is_u64(),
+                _ => false,
+            };
+            if !allowed {
+                return Err(Error::InvalidBody.into());
+            }
+        }
+        if op == "artifact_send"
+            && (args["content_base64"].is_string() == args["content_utf8"].is_string()
+                || serde_json::to_vec(args).map_or(true, |v| v.len() > 100_000))
+        {
+            return Err(Error::InvalidBody.into());
+        }
+        let (asker, request, worker, generation) = self.projection_scope(actor, id)?;
+        let mut args = args.clone();
+        args["asker_node"] = serde_json::json!(asker.as_str());
+        args["request_id"] = serde_json::json!(request.as_str());
+        let mut response = crate::v2::mcp_http::ipc_exchange(
+            self.bridge.as_ref().ok_or(Error::Unavailable)?,
+            &worker,
+            generation,
+            op,
+            &args,
+            (self.clock)() as u64,
+        );
+        if response["isError"] != false {
+            // Do not forward file paths or SQLite detail to the client.
+            return Err(StoreError::Exchange(
+                match response["content"][0]["text"].as_str() {
+                    Some("consultation not found") => "unknown or expired request",
+                    Some("invalid safe_filename") => "invalid safe filename",
+                    Some("invalid content_base64") => "invalid base64 content",
+                    Some("artifact conflict: differing digest for same filename") => {
+                        "filename already used for different content"
+                    }
+                    Some("artifact transfer already in progress") => {
+                        "artifact transfer in progress"
+                    }
+                    Some("artifact digest verification failed") => {
+                        "artifact digest verification failed"
+                    }
+                    Some("max_bytes must be between 1 and 65536") => "invalid artifact range",
+                    _ => "exchange unavailable; check metadata, limits and local storage",
+                },
+            ));
+        }
+        let mut result = response["structuredContent"].take();
+        if result.get("request_id").is_some() {
+            result["request_id"] = serde_json::json!(id);
+        }
+        Ok(result)
     }
 
     pub(super) fn reply_v2(

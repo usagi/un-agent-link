@@ -482,6 +482,7 @@ pub type IssuerReadinessCheck = Arc<dyn Fn(&V2Store, u64) -> bool + Send + Sync>
 /// pre-auth signature verification runs lock-free, `PostAuthSenderLimiter` is acquired before
 /// HPKE/zstd decryption, and heavy SQLite / artifact I/O runs inside `spawn_blocking`.
 pub struct V2DaemonRuntime {
+    pub(super) hints: Mutex<Option<tokio::sync::mpsc::Sender<super::live_progress::Hint>>>,
     pub store: Arc<Mutex<V2Store>>,
     pub identity: Arc<RwLock<DaemonIdentity>>,
     pub artifact_cfg: ArtifactJournalConfig,
@@ -542,6 +543,7 @@ impl V2DaemonRuntime {
             peers: Arc::new(RwLock::new(PeerDirectory::new())),
             local_mailboxes: Arc::new(RwLock::new(mailboxes)),
             delivery_issues: Mutex::default(),
+            hints: Mutex::default(),
             ipc_sessions: RwLock::default(),
             mcp: RwLock::default(),
             info_changed: Arc::new(tokio::sync::Notify::new()),

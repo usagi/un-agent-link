@@ -1,4 +1,5 @@
 //! One connection per caller. The injected clock returns Unix seconds.
+pub mod attention;
 pub mod control;
 pub mod directory;
 pub mod link;
@@ -13,6 +14,8 @@ use std::{collections::BTreeSet, path::Path, time::Duration};
 
 #[derive(Debug)]
 pub enum StoreError {
+    JobsFull,
+    Exchange(&'static str),
     Rule(Error),
     Conflict,
     SelectionChanged,
@@ -69,6 +72,7 @@ pub struct Notice {
 pub struct Store<F> {
     projected_hooks: std::collections::VecDeque<v2_ipc::ProjectedHook>,
     bridge: Option<std::sync::Arc<crate::v2::runtime::V2DaemonRuntime>>,
+    attention: bool,
     db: Connection,
     sessions: BTreeSet<String>,
     clock: F,
@@ -123,6 +127,7 @@ impl<F: Fn() -> i64> Store<F> {
         let sessions: BTreeSet<_> = sessions.into_iter().map(String::from).collect();
         Ok(Self {
             projected_hooks: Default::default(),
+            attention: false,
             bridge: None,
             db,
             local: sessions.clone(),

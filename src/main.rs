@@ -67,7 +67,7 @@ impl Backend {
 }
 
 type Database = Store<fn() -> i64>;
-const USAGE: &str = "un-agent-link --config FILE [--machine NAME --app APP --session UUID] [--role LABEL] list | announce TEXT [--thread UUID]|--clear | notifications [on|off] | ask [--retry-key KEY] TO [TEXT] | inbox | ack ID | diagnose [ID] | recover ID | db-check | operator status|pause|freeze|thaw|resume|handoff|unresolved [AFTER] | reply ID [TEXT] | get ID [--wait SECONDS] [--compact] | mcp | claude-monitor | claude-rewake | daemon | session-keygen | app-keygen | app-run COMMAND [ARG ...]";
+const USAGE: &str = "un-agent-link --config FILE [--machine NAME --app APP --session UUID] [--role LABEL] list | announce TEXT [--thread UUID]|--clear | notifications [on|off] | ask [--retry-key KEY] TO [TEXT] | inbox | ack ID | diagnose [ID] | recover ID | db-check | attention | progress-get ID | artifact-list ID | artifact-get ID NAME [OFFSET LENGTH] | artifact-send ID NAME | operator status|pause|freeze|thaw|resume|handoff|job-bind|job-event|job-retire|unresolved [AFTER] | reply ID [TEXT] | get ID [--wait SECONDS] [--compact] | mcp | claude-monitor | claude-rewake | daemon | session-keygen | app-keygen | app-run COMMAND [ARG ...]";
 
 /// Optional compatibility checks in a dedicated client. These fields never
 /// select a signing key and are never forwarded to IPC or directory peers.
@@ -263,6 +263,10 @@ fn message(error: StoreError) -> &'static str {
         StoreError::FreezeUnsupported => {
             "v2 IPC cannot freeze network traffic; stop the daemon before offline reconciliation"
         }
+        StoreError::JobsFull => {
+            "job ledger full; retire a closed source before registering new runs"
+        }
+        StoreError::Exchange(reason) => reason,
         StoreError::SelectionChanged => "participant changed; search again",
         StoreError::Conflict => "conflicting request",
         _ => "storage error",
@@ -489,26 +493,46 @@ un-agent-link artifact send NODE REQUEST_ID FILE [--dir DIR] | artifact list [RE
         if !config.ipc {
             return Err("operator requires signed IPC".into());
         }
-        if args == ["handoff"] {
+        if matches!(args, ["handoff" | "job-bind" | "job-event" | "job-retire"]) {
             let mut raw = Vec::new();
             io::stdin()
                 .take(65537)
                 .read_to_end(&mut raw)
-                .map_err(|_| "cannot read handoff input")?;
+                .map_err(|_| "cannot read operator input")?;
             if raw.len() > 65536 {
-                return Err("handoff input exceeds 65536 bytes".into());
+                return Err("operator input exceeds 65536 bytes".into());
             }
             let request: Value = serde_json::from_slice(&raw)
-                .map_err(|_| "expected a handoff JSON command on stdin")?;
-            let (data, _) = daemon::request(
-                &daemon::socket(path),
-                &daemon::auth::load(path, &config.actor)?,
-                &config.actor,
-                &daemon::auth::WorkAdmin {
-                    work_admin: request,
-                },
-                Duration::ZERO,
-            )?;
+                .map_err(|_| "expected an operator JSON command on stdin")?;
+            let key = daemon::auth::load(path, &config.actor)?;
+            let socket = daemon::socket(path);
+            let (data, _) = if args != ["handoff"] {
+                let action = match args {
+                    ["job-bind"] => "bind",
+                    ["job-retire"] => "retire",
+                    _ => "event",
+                };
+                if request["action"] != action {
+                    return Err("operator action mismatch".into());
+                }
+                daemon::request(
+                    &socket,
+                    &key,
+                    &config.actor,
+                    &daemon::auth::Job { job: request },
+                    Duration::ZERO,
+                )?
+            } else {
+                daemon::request(
+                    &socket,
+                    &key,
+                    &config.actor,
+                    &daemon::auth::WorkAdmin {
+                        work_admin: request,
+                    },
+                    Duration::ZERO,
+                )?
+            };
             println!("{data}");
             return Ok(());
         }
@@ -752,6 +776,8 @@ fn execute(
                     }
                     missing += 1;
                 }
+                #[cfg(unix)]
+                Err(e) if e == "IPC failure" => missing += 1,
                 Err(e) if e == "daemon unavailable" => missing += 1,
                 Err(e) => return Err(e),
             }
@@ -803,14 +829,23 @@ fn execute(
     let mut stdin = String::new();
     if matches!(
         command,
-        ["ask" | "reply", _]
+        ["artifact-send", _, _]
+            | ["ask" | "reply", _]
             | ["ask", "--retry-key" | "--selection", _, _]
             | ["ask", "--selection", _, "--retry-key", _, _]
     ) {
+        let limit = if command[0] == "artifact-send" {
+            90000
+        } else {
+            16384
+        };
         io::stdin()
-            .take(16385)
+            .take(limit + 1)
             .read_to_string(&mut stdin)
             .map_err(|_| "invalid standard input")?;
+        if stdin.len() as u64 > limit {
+            return Err("standard input too long".into());
+        }
     }
     let call = Call::cli_detailed(command, &stdin)?;
     let start = Instant::now();
