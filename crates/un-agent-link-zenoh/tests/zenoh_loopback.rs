@@ -1055,3 +1055,63 @@ async fn typestate_dual_reload_with_inflight_drain_commit_and_abort() {
         .drain_and_close(Duration::from_millis(500))
         .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn directed_info_waits_for_late_peer_within_one_rpc_budget() {
+    let cluster = LoopbackCluster::new();
+    let a = cluster.issue_node("alpha", 1);
+    let b = cluster.issue_node("beta", 1);
+    let peers = BTreeSet::from([a.name.clone(), b.name.clone()]);
+    let ep = format!("tls/127.0.0.1:{}", free_loopback_port());
+    let listen = |addr| ConnectionMode::ExplicitListen {
+        listen: vec![addr],
+        multicast: false,
+        multicast_address: None,
+        multicast_interface: None,
+    };
+    let cfg = cluster.transport_cfg(&a, listen(ep.clone()), peers.clone(), BTreeSet::new());
+    let (alpha, _rx) = TransportController::open(&cfg, cluster.now).await.unwrap();
+    let out = alpha.outbound();
+    let key = KeyExprV2::info(cluster.id, b.name.clone());
+    let (nonce, query) = info_query_envelope(&cluster, &a);
+    let reply = info_snapshot_envelope(&cluster, &b, Some(nonce));
+    let budget = Duration::from_secs(5);
+    // An absent peer must still release the scheduler slot at the RPC deadline.
+    let missing = out.get_unicast(&key, query.clone(), Duration::from_millis(300));
+    assert!(matches!(
+        tokio::time::timeout(budget, missing).await.unwrap(),
+        Err(TransportError::RpcTimeout)
+    ));
+    let rpc = out.get_unicast(&key, query.clone(), budget);
+    tokio::pin!(rpc);
+    tokio::select! {
+        biased;
+        _ = &mut rpc => panic!("lookup finished before the peer joined"),
+        _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+    }
+    let cfg = cluster.transport_cfg(
+        &b,
+        ConnectionMode::ExplicitBoth {
+            listen: vec![format!("tls/127.0.0.1:{}", free_loopback_port())],
+            connect: vec![ep],
+            multicast: false,
+            multicast_address: None,
+            multicast_interface: None,
+        },
+        peers,
+        BTreeSet::new(),
+    );
+    let (_beta, rx) = TransportController::open(&cfg, cluster.now).await.unwrap();
+    let (result, ()) = tokio::join!(rpc, async {
+        let received = tokio::time::timeout(budget, rx.recv_control())
+            .await
+            .unwrap()
+            .unwrap();
+        let InboundItem::Query(req) = received.item else {
+            panic!("expected query")
+        };
+        assert_eq!(req.payload, query);
+        req.reply.send(reply.clone()).unwrap();
+    });
+    assert_eq!(result.unwrap(), reply);
+}

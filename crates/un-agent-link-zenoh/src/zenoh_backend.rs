@@ -418,6 +418,7 @@ impl InboundReceivers {
 /// Cloneable outbound client handle enforcing per-destination scheduling and size bounds.
 #[derive(Clone)]
 pub struct OutboundClient {
+    discovery_started: tokio::time::Instant,
     cluster_id: ClusterId,
     local_node: NodeName,
     is_outbound_only: bool,
@@ -520,8 +521,30 @@ impl OutboundClient {
         // Keep Zenoh's internal timeout longer than scheduler's rpc_timeout so
         // scheduler timeout is authoritative and reliably maps to RpcTimeout.
         let zenoh_timeout = rpc_timeout.saturating_add(Duration::from_secs(1));
+        // Peer sessions open before declarations arrive. Only the initial
+        // directed certificate lookup needs to wait for a matching route.
+        let discovering =
+            purpose == Purpose::Info && self.discovery_started.elapsed() < rpc_timeout;
+        let draining = self.draining.clone();
         self.scheduler
             .execute(&dest, None, Some(rpc_timeout), move || async move {
+                if discovering {
+                    // Subscribe before checking so a concurrent declaration cannot
+                    // be missed. The scheduler bounds this wait and the RPC together.
+                    let error = |e| TransportError::Backend(format!("info route: {e}"));
+                    let probe = session
+                        .declare_querier(raw_key.clone())
+                        .target(zenoh::query::QueryTarget::All)
+                        .await
+                        .map_err(error)?;
+                    let changes = probe.matching_listener().await.map_err(error)?;
+                    if !probe.matching_status().await.map_err(error)?.matching() {
+                        while !changes.recv_async().await.map_err(error)?.matching() {}
+                    }
+                    if draining.load(Ordering::Acquire) {
+                        return Err(TransportError::Draining);
+                    }
+                }
                 let replies = session
                     .get(&raw_key)
                     .target(zenoh::query::QueryTarget::All)
@@ -693,6 +716,7 @@ impl OutboundClient {
 /// Decoupled from `InboundReceivers` so daemon workers can keep draining closed queues
 /// while reloads/shutdowns proceed without ownership deadlocks (§3.4).
 pub struct TransportController {
+    discovery_started: tokio::time::Instant,
     cluster_id: ClusterId,
     local_node: NodeName,
     is_outbound_only: bool,
@@ -838,6 +862,7 @@ impl TransportController {
             queues: queues.clone(),
         };
         let controller = Self {
+            discovery_started: tokio::time::Instant::now(),
             cluster_id: cfg.cluster_id,
             local_node: cfg.local_node.clone(),
             is_outbound_only,
@@ -863,6 +888,7 @@ impl TransportController {
 
     pub fn outbound(&self) -> OutboundClient {
         OutboundClient {
+            discovery_started: self.discovery_started,
             cluster_id: self.cluster_id,
             local_node: self.local_node.clone(),
             is_outbound_only: self.is_outbound_only,

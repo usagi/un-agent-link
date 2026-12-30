@@ -125,6 +125,68 @@ fn make_runtime(dir: &tempfile::TempDir, sub: &str, id: DaemonIdentity) -> Arc<V
 }
 
 #[tokio::test]
+async fn expiry_during_certificate_lookup_prevents_payload_dispatch() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400).unwrap();
+    let alpha = make_runtime(&dir, "alpha", make_identity(&ca, "alpha", 1));
+    let beta = make_runtime(&dir, "beta", make_identity(&ca, "beta", 2));
+    let bus = InMemoryBus::new(cluster_id());
+    let register = |name| {
+        Arc::new(
+            bus.register_node(
+                node(name),
+                false,
+                &InboundQueuesConfig::default(),
+                PreAuthRateLimitConfig::default(),
+                OutboundSchedulerConfig::default(),
+            )
+            .unwrap(),
+        )
+    };
+    let a = register("alpha");
+    let b = register("beta");
+    let now = Arc::new(AtomicU64::new(NOW));
+    let clock = Arc::new({
+        let now = now.clone();
+        move || now.load(Ordering::Relaxed)
+    });
+    // Advance the sender clock exactly as the peer handles the info query.
+    let _wb = spawn_in_memory_workers(
+        b,
+        beta,
+        Arc::new(move || {
+            now.store(NOW + 10, Ordering::Relaxed);
+            NOW
+        }),
+    );
+    let id = rid("a1000000000000000000000000000002");
+    alpha
+        .store
+        .lock()
+        .unwrap()
+        .create_local_ask_with_retry(AskRetryRequest {
+            profile: "default",
+            agent: "codex",
+            retry_key: None,
+            request_id: &id,
+            transfer_id: [1; 16],
+            target_node: &node("beta"),
+            from_mailbox_id: &mb("codex"),
+            to_mailbox_id: &mb("claude"),
+            body_utf8: "question",
+            from_banner: None,
+            ttl_secs: 10,
+            now_unix: NOW,
+        })
+        .unwrap();
+    let cfg = OutboxWorkerConfig::default();
+    let result = process_due_outbox_once(alpha.clone(), a.clone(), &cfg, clock).await;
+    assert!(alpha.verified_recipient(&node("beta"), NOW + 10).is_ok());
+    assert_eq!(result.failed, 1);
+    assert_eq!(a.outbound_metrics().succeeded, 1, "only the info RPC");
+}
+
+#[tokio::test]
 async fn reply_waits_for_discovery_replay_capacity_then_arrives_once() {
     let dir = tempfile::tempdir().unwrap();
     let ca = generate_ca(cluster_id(), NOW - 3_600, NOW + 365 * 86_400).unwrap();

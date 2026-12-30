@@ -112,6 +112,8 @@ Within `admin_and_sync`, reserve minimum processing slots for `state_sync` so re
 
 - Default `2` in-flight queries per destination with a global concurrency cap so slow/offline peers cannot stall healthy destinations.
 - Measure RPC timeouts from dispatch attempt (with a separate outbound queue wait deadline).
+- During the first RPC timeout interval after opening a session, directed info queries wait for the target's queryable within that same RPC budget. A route match only signals availability. Certificate verification and the delivery deadline still apply before payload dispatch.
+- The outbox attempt count includes certificate lookup failures before payload dispatch. Use the live daemon’s recent delivery issues to distinguish these from missing acknowledgements before restarting it.
 - Protocol v2 handles out-of-order arrivals explicitly ([protocol.md §8](protocol.md#8-consultation-directory-sync-progress--artifact-payloads)).
 
 ---

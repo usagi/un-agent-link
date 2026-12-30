@@ -763,6 +763,16 @@ async fn deliver_single_outbox_item<T: V2OutboundTransport>(
         return mark_retry_until_deadline(&runtime, &item, &cfg, clock(), deadline_unix, None);
     };
 
+    // Discovery may have waited for the remote queryable. Revalidate before
+    // sealing, so the wait cannot extend the delivery deadline.
+    let now = clock();
+    if now >= deadline_unix {
+        return mark_failed(&runtime, &item, now, false);
+    }
+    if !runtime.allows_outbound(key.purpose()) {
+        runtime.record_delivery_issue(&item, now, DeliveryIssue::TrustHold);
+        return defer_trust_hold(&runtime, &item, now);
+    }
     let sealed_res = {
         let id = runtime.identity.read().unwrap_or_else(|e| e.into_inner());
         seal_envelope(SealEnvelopeParams {
@@ -773,7 +783,7 @@ async fn deliver_single_outbox_item<T: V2OutboundTransport>(
             target: EnvelopeTarget::Encrypted(&recipient),
             allow_artifact_compression,
             issued_at: now,
-            ttl_secs,
+            ttl_secs: ttl_secs.min(deadline_unix - now),
             nonce: None,
             payload: &payload,
         })
