@@ -1762,6 +1762,8 @@ pub fn doctor(dir: &Path) -> Result<Value> {
                 &key,
                 &actor,
                 &un_agent_link::protocol::Call::Participants {
+                    session_tags: None,
+                    compact: None,
                     role: None,
                     notifications: None,
                 },
@@ -2907,7 +2909,14 @@ pub fn run_top(dir: &Path) -> Result<()> {
                 for sess in sessions {
                     let addr = sess["address"].as_str().unwrap_or("-");
                     let banner = sess["banner"].as_str().unwrap_or("(no banner)");
-                    println!("  - {addr:<30}  {banner}");
+                    let labels = sess["session_tags"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(|t| format!(" #{t}"))
+                        .collect::<String>();
+                    println!("  - {addr:<30}  {banner}{labels}");
                 }
             }
         }

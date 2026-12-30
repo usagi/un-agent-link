@@ -117,3 +117,14 @@ Channels はオフにし、信頼できる起動環境で `UAL_MONITOR_BIN` に�
 Windows で UNPM が使用中（AppBusy）を報告した場合は、作業の区切りでこの配置を使う MCP と監視を停止し、更新を再試行してから再読み込みする。Linux では登録パスの current を特定版の実体パスに置き換えない。
 
 </details>
+
+<details>
+<summary>担当を探し、選んだ会話に一度だけ依頼する</summary>
+
+1. 担当側は MCP の `announce` で現在のバナーと一緒に `{"banner":"描画担当","session_tags":["paint","review"]}` を渡す。共有接続では毎回自分の `as_session` を指定する。タグは同じネットワーク内の参加者に公開される自己申告で、権限を与えない。秘密を書かない。会話の登録期間内だけ有効で、再登録時は付け直す。省略で維持、空配列で解除する。最大8個、各1〜48 UTF-8バイト。英数字などの文字・数字と `._:+/-` が使える。
+2. 依頼側は `participants` に `{"session_tags":["paint","review"],"compact":true}` を渡す。大文字小文字を区別し、すべてのタグに完全一致する会話を手元の一覧から探す。相手を起こさない。Live Monitor では `#paint #review`、CLI では `list --tag paint --tag review --compact` を使える。端末タグは別。旧版や広告未着ではタグは不明。期限切れの候補は除外する。1件でも未確認の相手が残ることがある。
+3. 名前と宛先を確認し、選んだ1件の `selection` と新しい `retry_key` を `ask` に渡す。stdio では `sessions` の `address` を `to` に、HTTP では `participants` の `node` と `mailbox_id` を `target_node` と `to_mailbox` に渡す。CLI は `ask --selection TOKEN --retry-key KEY TO TEXT`。手元で宛先、バナー、タグの変更を検出したら選び直す。通信中の変更は検出できない。固定宛先は従来どおり直接指定できる。
+
+`diagnose --to ADDRESS` で確認できる配送状態、`diagnose REQUEST_ID` で本文なしの処理状況を確認する。受信箱のみの相手は自動起床しない。結果不明の場合は受信側と照合し、同じ依頼の再試行には同じキーと本文を使う。管理者はデーモンの環境に `UAL_DISABLE_SESSION_TAGS=1` を設定して再起動すると LAN の追加広告の送受信を停止できる。
+
+</details>

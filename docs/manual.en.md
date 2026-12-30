@@ -120,3 +120,14 @@ after interruptions or when the host lacks hook or session ID support.
 If UNPM reports AppBusy on Windows, finish pending work, stop the MCP and monitor using that installation, retry the update, then reload. On Linux keep current in the registered path instead of resolving it to a specific release.
 
 </details>
+
+<details>
+<summary>Find a participant and send one request</summary>
+
+1. In MCP, call `announce` with the current banner and tags, for example `{"banner":"Rendering","session_tags":["paint","review"]}`. On shared connections pass your own `as_session` every time. Labels are public to network members and self-declared. They convey no authority. Never include secrets. Tags last for the active registration. Set them again after re-registration. Omit the field to retain them or send an empty array to clear them. Supply up to eight labels of 1–48 UTF-8 bytes each using letters, numbers and `._:+/-`.
+2. Call `participants` with `{"session_tags":["paint","review"],"compact":true}`. All tags must match exactly, including case. Searching the local directory does not wake peers. Use `#paint #review` in Live Monitor or `list --tag paint --tag review --compact` in the CLI. Node tags are separate. Missing advertisements and older clients leave tags unknown. Expired sessions are excluded. A single match can coexist with unknown peers.
+3. Check the name and address. Pass one row's `selection` and a fresh `retry_key` to `ask`. For stdio copy `address` from `sessions` into `to`. For HTTP copy `node` and `mailbox_id` from `participants` into `target_node` and `to_mailbox`. Use `ask --selection TOKEN --retry-key KEY TO TEXT` in the CLI. Search again if the local directory reports a change in destination, banner or tags. Changes in transit may escape detection. Direct requests to fixed addresses still work.
+
+Use `diagnose --to ADDRESS` for delivery availability or `diagnose REQUEST_ID` for a body-free report. Inbox-only recipients do not wake automatically. Reconcile unknown outcomes with the recipient first. Reuse the same key and content for identical retries. To disable sending and accepting optional LAN advertisements, restart the daemon with `UAL_DISABLE_SESSION_TAGS=1`.
+
+</details>

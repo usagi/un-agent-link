@@ -99,6 +99,30 @@ impl<F: Fn() -> i64> Store<F> {
         })
     }
 
+    pub(crate) fn directory_gaps(&self, target: Option<(&str, &str)>) -> (usize, usize) {
+        self.bridge.as_ref().map_or((0, 0), |rt| {
+            rt.directory_gaps((self.clock)() as u64, target)
+        })
+    }
+
+    pub(crate) fn diagnose_target(&mut self, actor: &str, to: &str) -> Result<Value> {
+        self.participants(actor)?;
+        let delivery = self.recipient_delivery_status(to);
+        let state = if delivery != "offline" {
+            delivery.as_str()
+        } else if let Some((node, agent, id)) = directory::parse_session(to) {
+            match self.directory_gaps(Some((node, &format!("~{agent}/{id}")))) {
+                (1, 0) => "expired",
+                (0, 1) => "certificate_recheck",
+                (0, 0) => "not_discovered",
+                _ => "unknown",
+            }
+        } else {
+            "not_discovered"
+        };
+        Ok(json!({"target":to,"state":state,"source":"local_directory"}))
+    }
+
     pub fn diagnose(&mut self, actor: &str, id: Option<&str>) -> Result<Value> {
         self.participants(actor)?;
         let (mut info, dest) = self.write(|db, now| {
@@ -112,6 +136,25 @@ impl<F: Fn() -> i64> Store<F> {
             Ok((info, dest))
         })?;
         if let Some(dest) = dest {
+            let req = &info["request"];
+            let reason = if req["answered"] == true {
+                "answered"
+            } else if req["expired"] == true {
+                "expired"
+            } else if req["notices"]
+                .as_object()
+                .is_some_and(|notices| notices.values().any(|v| v == "uncertain"))
+                || req["transfers"].as_array().is_some_and(|rows| {
+                    rows.iter().any(|t| {
+                        t["delivered"] == false && t["attempts"].as_i64().unwrap_or_default() > 0
+                    })
+                })
+            {
+                "outcome_unknown"
+            } else {
+                "pending"
+            };
+            info["request"]["assessment"] = json!(reason);
             info["request"]["recipient_delivery"] = json!(self.recipient_delivery_status(&dest));
         }
         info["version"] = json!(env!("CARGO_PKG_VERSION"));

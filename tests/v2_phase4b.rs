@@ -2353,6 +2353,10 @@ async fn coordinator_auto_publishes_live_mcp_session_claims() {
         vec![],
         now,
     );
+    let (_, tok_a) = TokenStore::open(V2ProfileDir::new(&alpha_dir).tokens_path())
+        .unwrap()
+        .issue_token("default", "codex", alpha_port, now)
+        .unwrap();
     let (_, tok_b) = TokenStore::open(V2ProfileDir::new(&beta_dir).tokens_path())
         .unwrap()
         .issue_token("default", "claude", beta_port, now)
@@ -2401,7 +2405,7 @@ async fn coordinator_auto_publishes_live_mcp_session_claims() {
         tok_b.as_str(),
         &sid_b,
         "announce",
-        json!({ "banner": "auto-published-banner" }),
+        json!({ "banner": "auto-published-banner","session_tags":["test","review"] }),
     )
     .await;
     assert_eq!(ann_b["isError"], false);
@@ -2432,6 +2436,32 @@ async fn coordinator_auto_publishes_live_mcp_session_claims() {
         "coordinator must automatically publish active_session_claims()"
     );
 
+    let sid = init_mcp_session(alpha_port, "/mcp/codex", tok_a.as_str()).await;
+    let mut found = false;
+    for _ in 0..30 {
+        let result = call_tool(
+            alpha_port,
+            "/mcp/codex",
+            tok_a.as_str(),
+            &sid,
+            "participants",
+            json!({"compact":true,"session_tags":["review","test"]}),
+        )
+        .await;
+        if result["structuredContent"]["search"]["status"] == "single" {
+            assert_eq!(
+                result["structuredContent"]["participants"][0]["banner"],
+                "auto-published-banner"
+            );
+            found = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        found,
+        "the separately signed advertisement must accompany the claim"
+    );
     beta_d.shutdown().await;
     alpha_d.shutdown().await;
 }

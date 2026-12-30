@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::session_tags::SessionTags;
 use crate::v2::artifact_journal::{
     ArtifactJournalConfig, ArtifactStoreOutcome, stage_and_commit_artifact_with_outbox_shared,
 };
@@ -177,6 +178,7 @@ enum LogicalSessionState {
 
 #[derive(Debug, Clone)]
 struct ConversationSlot {
+    session_tags: SessionTags,
     slot_id: String,
     mailbox_id: MailboxId,
     thread_id: Option<String>,
@@ -416,10 +418,13 @@ impl SharedState {
         result
     }
 
-    pub fn active_session_claims(
+    pub(crate) fn labeled_claims(
         &self,
         now_unix: u64,
-    ) -> Vec<un_agent_link_protocol::payloads::SessionClaimV2> {
+    ) -> Vec<(
+        un_agent_link_protocol::payloads::SessionClaimV2,
+        SessionTags,
+    )> {
         let mut out = Vec::new();
         if let Ok(reg) = self.sessions.lock() {
             for sess in reg.sessions.values() {
@@ -433,12 +438,15 @@ impl SharedState {
                     continue;
                 }
                 for slot in sess.slots.values() {
-                    out.push(un_agent_link_protocol::payloads::SessionClaimV2 {
-                        mailbox_id: slot.mailbox_id.clone(),
-                        banner: slot.banner.clone().unwrap_or_default(),
-                        expires_at,
-                        delivery_mode,
-                    });
+                    out.push((
+                        un_agent_link_protocol::payloads::SessionClaimV2 {
+                            mailbox_id: slot.mailbox_id.clone(),
+                            banner: slot.banner.clone().unwrap_or_default(),
+                            expires_at,
+                            delivery_mode,
+                        },
+                        slot.session_tags.clone(),
+                    ));
                     if out.len() >= 64 {
                         return out;
                     }
@@ -625,7 +633,11 @@ impl McpHttpHandle {
         &self,
         now_unix: u64,
     ) -> Vec<un_agent_link_protocol::payloads::SessionClaimV2> {
-        self.shared.active_session_claims(now_unix)
+        self.shared
+            .labeled_claims(now_unix)
+            .into_iter()
+            .map(|(c, _)| c)
+            .collect()
     }
 
     /// Count currently active MCP HTTP sessions.
@@ -1717,6 +1729,7 @@ async fn handle_post(
                                     slots.insert(
                                         default_slot_id.clone(),
                                         ConversationSlot {
+                                            session_tags: SessionTags::default(),
                                             slot_id: default_slot_id.clone(),
                                             mailbox_id: default_mb,
                                             thread_id: None,
@@ -1944,6 +1957,7 @@ fn tool_definitions() -> Value {
                     "slot_hint": { "type": "string" },
                     "as_session": { "type": "string" },
                     "new_session": { "type": "boolean" },
+                    "session_tags": SessionTags::schema(),
                     "restore_banner": { "type": "boolean" }
                 }
             }
@@ -1954,6 +1968,8 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "session_tags": SessionTags::schema(),
+                    "compact": {"type":"boolean"},
                     "as_session": { "type": "string" },
                     "thread_id": { "type": "string" }
                 }
@@ -1969,6 +1985,7 @@ fn tool_definitions() -> Value {
                     "target_node": { "type": "string" },
                     "to_mailbox": { "type": "string" },
                     "body": { "type": "string" },
+                    "selection":crate::session_tags::selection_schema(),
                     "retry_key": { "type": "string" },
                     "ttl_secs": { "type": "integer", "minimum": 1 },
                     "as_session": { "type": "string" },
@@ -2102,7 +2119,8 @@ fn resolve_slot(
     args: &Value,
 ) -> Result<ConversationSlot, &'static str> {
     let sess = reg.sessions.get(sid).ok_or("session not found")?;
-    if let Some(as_slot) = args.get("as_session").and_then(Value::as_str) {
+    if let Some(raw) = args.get("as_session") {
+        let as_slot = raw.as_str().ok_or("as_session must be a string")?;
         return sess
             .slots
             .get(as_slot)
@@ -2153,6 +2171,10 @@ fn tool_announce(
     args: &Value,
     now: u64,
 ) -> Value {
+    let tags = match SessionTags::from_args(args) {
+        Ok(tags) => tags,
+        Err(e) => return tool_err(e),
+    };
     // Serialize banner restoration and persistence across concurrent announces.
     let _announce_guard = shared
         .announce_lock
@@ -2187,7 +2209,8 @@ fn tool_announce(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    let should_restore = !clear_requested && (banner_arg.is_none() || restore_requested);
+    let should_restore =
+        !clear_requested && ((banner_arg.is_none() && tags.is_none()) || restore_requested);
     let restored = if should_restore {
         shared
             .saved_sessions
@@ -2240,6 +2263,7 @@ fn tool_announce(
                 return tool_err("lease pool exhausted");
             };
             ConversationSlot {
+                session_tags: SessionTags::default(),
                 slot_id: mb.as_str().rsplit('/').next().unwrap_or("slot").to_owned(),
                 mailbox_id: mb,
                 thread_id: None,
@@ -2266,7 +2290,12 @@ fn tool_announce(
     if thread_id.is_some() {
         slot.thread_id = thread_id;
     }
-    slot.banner = (!banner.is_empty()).then_some(banner.clone());
+    if tags.is_none() || banner_arg.is_some() || restore_requested {
+        slot.banner = (!banner.is_empty()).then_some(banner.clone());
+    }
+    if let Some(tags) = tags {
+        slot.session_tags = tags;
+    }
     let persist_res = if clear_requested {
         shared
             .saved_sessions
@@ -2328,10 +2357,44 @@ fn tool_announce(
         "mailbox": format!("{local_node}/{}", slot.mailbox_id.as_str()),
         "mailbox_id": slot.mailbox_id.as_str(),
         "banner": slot.banner,
+        "session_tags": slot.session_tags,
     }))
 }
 
 fn tool_participants(shared: &SharedState, sid: &str, args: &Value, now: u64) -> Value {
+    let tags = match SessionTags::from_args(args) {
+        Ok(tags) => tags,
+        Err(e) => return tool_err(e),
+    };
+    let compact = match args.get("compact") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        _ => return tool_err("compact must be a boolean"),
+    };
+    let mut items = match participant_rows(shared, sid, args, now) {
+        Ok(rows) => rows,
+        Err(e) => return tool_err(e),
+    };
+    if compact || tags.is_some() {
+        let mut search =
+            crate::session_tags::search(&mut items, &tags.unwrap_or_default(), compact);
+        crate::session_tags::add_gaps(
+            &mut search,
+            shared
+                .runtime
+                .as_ref()
+                .map_or((0, 0), |rt| rt.directory_gaps(now, None)),
+        );
+        return tool_ok(json!({"participants":items,"search":search}));
+    }
+    tool_ok(json!({ "participants": items }))
+}
+fn participant_rows(
+    shared: &SharedState,
+    sid: &str,
+    args: &Value,
+    now: u64,
+) -> Result<Vec<Value>, &'static str> {
     let local = shared
         .store
         .lock()
@@ -2342,10 +2405,7 @@ fn tool_participants(shared: &SharedState, sid: &str, args: &Value, now: u64) ->
     let mut items = Vec::new();
     {
         let reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let own = match resolve_slot(&reg, sid, args) {
-            Ok(slot) => slot,
-            Err(e) => return tool_err(e),
-        };
+        let own = resolve_slot(&reg, sid, args)?;
         for (id, session) in &reg.sessions {
             let expires = session.expires_at(&shared.cfg);
             if session.state != LogicalSessionState::Active || expires <= now {
@@ -2359,6 +2419,7 @@ fn tool_participants(shared: &SharedState, sid: &str, args: &Value, now: u64) ->
                     "mailbox": format!("{local}/{mb}"),
                     "mailbox_id": mb,
                     "banner": slot.banner,
+                    "session_tags": slot.session_tags,
                     "expires_at": expires,
                     "self": id == sid && own.slot_id == slot.slot_id,
                 });
@@ -2370,29 +2431,35 @@ fn tool_participants(shared: &SharedState, sid: &str, args: &Value, now: u64) ->
         }
     }
     if let Some(rt) = &shared.runtime {
-        for claim in rt.ipc_claims(now) {
+        for (claim, session_tags) in rt.labeled_ipc(now) {
             let mb = claim.mailbox_id.as_str();
             if let Some((agent, _)) = mb.strip_prefix('~').and_then(|s| s.split_once('/')) {
-                items.push(json!({"node":local,"agent":agent,"mailbox":format!("{local}/{mb}"),"mailbox_id":mb,"banner":claim.banner,"expires_at":claim.expires_at,"self":false}));
+                items.push(json!({"session_tags":session_tags,"node":local,"agent":agent,"mailbox":format!("{local}/{mb}"),"mailbox_id":mb,"banner":claim.banner,"expires_at":claim.expires_at,"self":false}));
             }
         }
-        for (node, claim) in rt.remote_sessions(now) {
-            let mb = claim.mailbox_id.as_str();
-            if let Some((agent, _)) = mb.strip_prefix('~').and_then(|s| s.split_once('/')) {
-                let node = node.as_str();
-                items.push(json!({
-                    "node": node,
-                    "agent": agent,
-                    "mailbox": format!("{node}/{mb}"),
-                    "mailbox_id": mb,
-                    "banner": claim.banner,
-                    "expires_at": claim.expires_at,
-                    "self": false,
-                }));
+        for (node, snap, labels) in rt.verified_snapshots(now) {
+            for claim in snap.active_sessions {
+                let mb = claim.mailbox_id.as_str();
+                if let Some((agent, _)) = mb.strip_prefix('~').and_then(|s| s.split_once('/')) {
+                    let node = node.as_str();
+                    let mut item = json!({
+                        "node": node,
+                        "agent": agent,
+                        "mailbox": format!("{node}/{mb}"),
+                        "mailbox_id": mb,
+                        "banner": claim.banner,
+                        "expires_at": claim.expires_at,
+                        "self": false,
+                    });
+                    if let Some(labels) = labels.get(mb) {
+                        item["session_tags"] = json!(labels);
+                    }
+                    items.push(item);
+                }
             }
         }
     }
-    tool_ok(json!({ "participants": items }))
+    Ok(items)
 }
 
 fn tool_ask(
@@ -2423,6 +2490,18 @@ fn tool_ask(
     };
     let Some(body_utf8) = args.get("body").and_then(Value::as_str) else {
         return tool_err("body is required");
+    };
+    let selected = match args.get("selection") {
+        None => true,
+        Some(Value::String(token)) => match participant_rows(shared, sid, args, now) {
+            Ok(rows) => rows.iter().any(|row| {
+                row["node"] == target_s
+                    && row["mailbox_id"] == to_mb_s
+                    && crate::session_tags::selection(row) == *token
+            }),
+            Err(e) => return tool_err(e),
+        },
+        _ => return tool_err("selection must be a string"),
     };
     let retry_key = args.get("retry_key").and_then(Value::as_str);
     let ttl_secs = args
@@ -2459,7 +2538,7 @@ fn tool_ask(
     }
     let (local, res) = shared.with_live_mailboxes(fixed, now, |store, live| {
         let local = store.local_node() == &target_node;
-        let accepted = !local || live.contains(to_mailbox_id.as_str());
+        let accepted = selected && (!local || live.contains(to_mailbox_id.as_str()));
         (
             local,
             store.create_checked_ask(
@@ -2531,6 +2610,9 @@ fn tool_ask(
                 "replayed": true,
                 "original": orig,
             }))
+        }
+        Err(V2StoreError::InvalidInput("inactive local mailbox")) if !selected => {
+            tool_err("participant changed; search again")
         }
         Err(V2StoreError::RetryKeyConflict) => {
             tool_err("retry_key conflict: reused with different arguments")

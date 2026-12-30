@@ -2871,8 +2871,11 @@ async fn publish_and_discover_once(
     if !runtime.allows_outbound(Purpose::Info) {
         return;
     }
-    if let Ok(put_bytes) = runtime.build_info_snapshot_put(now) {
-        let _ = transport.put_info(put_bytes).await;
+    if let Ok((put_bytes, labels)) = runtime.build_directory_puts(now)
+        && transport.put_info(put_bytes).await.is_ok()
+        && let Some(extra) = labels
+    {
+        let _ = transport.put_info(extra).await;
     }
     if let Ok(query_env) = runtime.build_info_query(None, now) {
         let nonce = query_env.envelope.nonce;

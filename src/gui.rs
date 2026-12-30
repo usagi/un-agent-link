@@ -470,6 +470,7 @@ pub(super) struct SessionRow {
     pub delivery: String,
     pub banner: String,
     pub tags: String,
+    pub session_tags: Option<String>,
     pub is_self: bool,
     pub is_node_placeholder: bool,
 }
@@ -766,7 +767,9 @@ impl Model {
             return Vec::new();
         };
         let self_node = act["self_node"].as_str().unwrap_or("");
-        let needle = filter.trim().to_ascii_lowercase();
+        let (exact, free): (Vec<_>, Vec<_>) =
+            filter.split_whitespace().partition(|s| s.starts_with('#'));
+        let needle = free.join(" ").to_ascii_lowercase();
         let matches = |fields: &[&str]| {
             needle.is_empty()
                 || fields
@@ -796,7 +799,28 @@ impl Model {
                 if !node.is_empty() {
                     seen_nodes.insert(node.clone());
                 }
-                if !matches(&[&node, &app, &delivery, &banner, &address, &tags]) {
+                let labels = s["session_tags"].as_array().map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(|t| format!("#{t}"))
+                        .collect::<Vec<_>>()
+                });
+                if !exact
+                    .iter()
+                    .all(|q| labels.as_ref().is_some_and(|v| v.iter().any(|t| t == q)))
+                {
+                    continue;
+                }
+                let session_tags = labels.map(|v| v.join(" "));
+                if !matches(&[
+                    &node,
+                    &app,
+                    &delivery,
+                    &banner,
+                    &address,
+                    &tags,
+                    session_tags.as_deref().unwrap_or_default(),
+                ]) {
                     continue;
                 }
                 let key = if address.is_empty() {
@@ -808,6 +832,7 @@ impl Model {
                     id: stable_row_id(&key, &mut used),
                     is_self: node == self_node,
                     is_node_placeholder: false,
+                    session_tags,
                     address,
                     node,
                     app,
@@ -820,7 +845,7 @@ impl Model {
 
         if let Some(nodes) = act["nodes"].as_object() {
             for (node, info) in nodes {
-                if seen_nodes.contains(node) {
+                if !exact.is_empty() || seen_nodes.contains(node) {
                     continue;
                 }
                 let tags = info["tags"]
@@ -855,6 +880,7 @@ impl Model {
                     tags,
                     is_self: node == self_node,
                     is_node_placeholder: true,
+                    session_tags: None,
                 });
             }
         }
@@ -917,7 +943,16 @@ impl Model {
             (if ja { "配信" } else { "Delivery" }, row.delivery.clone()),
             (addr_key, row.address.clone()),
             (if ja { "バナー" } else { "Banner" }, banner),
-            (if ja { "タグ" } else { "Tags" }, tags),
+            (
+                if ja { "担当タグ" } else { "Session tags" },
+                match row.session_tags.as_deref() {
+                    Some("") => "-".into(),
+                    Some(tags) => tags.to_owned(),
+                    None if row.is_node_placeholder => "-".into(),
+                    None => if ja { "不明" } else { "Unknown" }.into(),
+                },
+            ),
+            (if ja { "端末タグ" } else { "Node tags" }, tags),
         ])
     }
 
@@ -1559,9 +1594,9 @@ impl Model {
                 INP_SESSION_FILTER,
                 if ja { "検索" } else { "Filter" },
                 if ja {
-                    "ノード・アプリ・バナーで絞り込み"
+                    "端末・アプリ・バナー、または #製品 #担当"
                 } else {
-                    "Filter by node, app, banner"
+                    "Node, app, banner or #product #role"
                 },
                 &self.session_filter,
             ),
@@ -2888,6 +2923,7 @@ mod tests {
                     "agent": "codex",
                     "delivery": "auto",
                     "banner": format!("{long_banner}-{n:02}-{s}"),
+                    "session_tags":["Project",format!("role{s}")],
                     "tags": ["synthetic"]
                 }));
             }
@@ -2932,7 +2968,10 @@ mod tests {
         let filtered = m.build_session_rows("node-11");
         assert_eq!(filtered.len(), 3);
         let detail = m.build_session_detail(Some(&all_sessions[0]));
-        assert_eq!(detail.len(), 6);
+        assert_eq!(detail.len(), 7);
+        assert_eq!(m.build_session_rows("#Project #role1 node-11").len(), 1);
+        assert!(m.build_session_rows("#project").is_empty());
+        assert!(m.build_session_rows("#synthetic").is_empty());
 
         let logs = m.build_log_rows("");
         assert_eq!(logs.len(), 252);

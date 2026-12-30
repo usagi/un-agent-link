@@ -84,6 +84,8 @@ pub enum Control {
     Register {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         initial_banner: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_tags: Option<un_agent_link::session_tags::SessionTags>,
         public: Public,
         #[serde(default)]
         scope_key: Option<String>,
@@ -626,6 +628,7 @@ impl Registry {
             }
             Control::Register {
                 initial_banner,
+                initial_tags,
                 public,
                 scope_key,
                 preferred_id,
@@ -856,6 +859,11 @@ impl Registry {
                     }
                     if let Some(b) = restored_banner.as_deref() {
                         store.announce(&address, b).map_err(crate::message)?;
+                    }
+                    if let Some(tags) = initial_tags.as_ref() {
+                        store
+                            .set_session_tags(&address, tags)
+                            .map_err(crate::message)?;
                     }
                     if let Some(b) = initial_banner.as_deref() {
                         self.record_announce(&address, b, effective_thread.as_deref())?;

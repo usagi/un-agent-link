@@ -693,6 +693,29 @@ InfoSnapshotV2 = {
 }
 ```
 
+#### Optional session labels (2.1)
+
+A second signed Info publication may accompany a snapshot put on the same key.
+It uses a separate envelope, nonce and replay check. The original snapshot,
+queries, replies and session claims keep their previous encodings.
+
+```cddl
+SessionLabels = {
+  1: 3,
+  2: Digest256,                      ; SHA-256 of the exact signed snapshot envelope
+  3: [0*64 [0*8 tstr .size (1..48)]] ; one array per claim in snapshot order
+}
+```
+
+Accept only for the current verified snapshot from the same node and leaf
+certificate. Require the same number of rows as claims. A missing publication
+means unknown support. An empty row means no labels. Reject expired or replayed
+advertisements. A query response cannot extend their lifetime. An advertisement
+received first may wait in bounded memory but cannot create a participant.
+Labels are public, untrusted discovery metadata. Do not use them to authorize
+delivery or automatically route a request. Older peers discard the separate
+message and continue to process ordinary Info snapshots.
+
 ### 8.3 `StateSyncReqV2` & `StateSyncBundleV2` (`purpose = 6`)
 
 Replaces offset cursors with stable **digest keyset pagination** for both G-Sets:

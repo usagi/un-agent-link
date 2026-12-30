@@ -266,12 +266,13 @@ impl DynamicSession {
 
     fn ensure_registered(&self) -> Result<(String, Arc<Ed25519KeyPair>), String> {
         let _guard = self.registration.lock().unwrap_or_else(|e| e.into_inner());
-        self.register_locked(None).map(|(a, k, _)| (a, k))
+        self.register_locked(None, None).map(|(a, k, _)| (a, k))
     }
 
     fn register_locked(
         &self,
         initial: Option<(Option<String>, &str)>,
+        initial_tags: Option<un_agent_link::session_tags::SessionTags>,
     ) -> Result<(String, Arc<Ed25519KeyPair>, Value), String> {
         if self.state.lock().unwrap_or_else(|e| e.into_inner()).retired {
             return Err("session retired; retry directory lookup".into());
@@ -323,6 +324,7 @@ impl DynamicSession {
                     .as_ref()
                     .and_then(|(tid, _)| tid.clone())
                     .or(saved_thread),
+                initial_tags,
                 initial_banner: initial.as_ref().map(|(_, b)| b.to_string()),
             },
             Duration::ZERO,
@@ -343,6 +345,7 @@ impl DynamicSession {
                 &pair,
                 &actor,
                 &Call::Announce {
+                    session_tags: None,
                     banner,
                     thread_id: None,
                 },
@@ -445,9 +448,9 @@ impl DynamicSession {
             other => other,
         }?;
         match call {
-            Call::Announce { banner, thread_id } => {
-                self.set_banner_and_target(banner, thread_id.as_deref())
-            }
+            Call::Announce {
+                banner, thread_id, ..
+            } => self.set_banner_and_target(banner, thread_id.as_deref()),
             Call::Participants {
                 role: Some(banner), ..
             } => self.set_banner_and_target(banner, None),
@@ -748,7 +751,9 @@ impl DynamicSessionPool {
             // Pin a first-call UUID before registration can restore a mailbox
             // from a shared working directory. Never retarget a live slot.
             let initial = match call {
-                Call::Announce { thread_id, banner } => Some((thread_id.as_deref(), banner)),
+                Call::Announce {
+                    thread_id, banner, ..
+                } => Some((thread_id.as_deref(), banner)),
                 Call::Participants {
                     role: Some(banner), ..
                 } => Some((None, banner)),
@@ -776,7 +781,12 @@ impl DynamicSessionPool {
                 // Commit the staged pool only after the daemon saved both values.
                 if state.last_session_id.is_none() {
                     drop(state);
-                    let (actor, _, data) = selected.register_locked(Some((requested, banner)))?;
+                    let initial_tags = match call {
+                        Call::Announce { session_tags, .. } => session_tags.clone(),
+                        _ => None,
+                    };
+                    let (actor, _, data) =
+                        selected.register_locked(Some((requested, banner)), initial_tags)?;
                     if matches!(call, Call::Announce { .. }) {
                         announced = Some(
                             json!({"self":actor,"delivery":data["delivery"],"banner":data["banner"]}),
@@ -834,6 +844,9 @@ impl SessionBackend {
         selector_provided: bool,
     ) -> Value {
         let (_, _, banner, thread_id) = slot.current();
+        if data.get("search").is_some() {
+            return data;
+        }
         let static_mailboxes: Vec<Value> = data["registered"]
             .as_array()
             .map(|arr| {
@@ -1083,7 +1096,7 @@ impl ServerHandler for Server {
                 "announce",
                 "Set, update, or clear this session's public banner/title (untrusted text, max 120 chars). Persists locally across daemon updates and app restarts until cleared with an empty string. Optional local-only thread_id (conversation UUID) enables automatic local wake notifications and never leaves this machine.",
                 json!({
-                    "banner":{"type":"string","maxLength":120},
+                    "session_tags":un_agent_link::session_tags::SessionTags::schema(),"banner":{"type":"string","maxLength":120},
                     "thread_id":{"type":"string","format":"uuid","description":"Optional local conversation/thread UUID for auto-wake notifications (never sent to peers)."}
                 }),
                 &["banner"],
@@ -1091,13 +1104,13 @@ impl ServerHandler for Server {
             tool(
                 "participants",
                 "List active sessions across the cluster (and static mailboxes). Optional role/banner sets this session's untrusted public label (empty clears it).",
-                json!({"role":{"type":"string","maxLength":120},"notifications":{"type":"boolean"}}),
+                json!({"session_tags":un_agent_link::session_tags::SessionTags::schema(),"compact":{"type":"boolean"},"role":{"type":"string","maxLength":120},"notifications":{"type":"boolean"}}),
                 &[],
             ),
             tool(
                 "ask",
                 "Send an authorized question.",
-                json!({"to":text,"question":text,"retry_key":{"type":"string","description":"Unique per sender, 1 to 128 UTF-8 bytes. Reuse for identical retries."}}),
+                json!({"selection":un_agent_link::session_tags::selection_schema(),"to":text,"question":text,"retry_key":{"type":"string","description":"Unique per sender, 1 to 128 UTF-8 bytes. Reuse for identical retries."}}),
                 &["to", "question"],
             ),
             tool(
@@ -1114,8 +1127,8 @@ impl ServerHandler for Server {
             ),
             tool(
                 "diagnose",
-                "Inspect mailbox counters or one request without its text.",
-                json!({"request_id":text}),
+                "Inspect mailbox counters, a destination (to), or one request without its text. Reconcile uncertain delivery before retrying.",
+                json!({"request_id":text,"to":text}),
                 &[],
             ),
             tool(
@@ -1251,10 +1264,18 @@ impl Server {
                 match resolved {
                     Ok((slot, Some(Value::Null))) => {
                         // Registration has already committed the role. Query presence without re-writing it.
-                        if let Call::Participants { notifications, .. } = call.as_ref() {
+                        if let Call::Participants {
+                            notifications,
+                            session_tags,
+                            compact,
+                            ..
+                        } = call.as_ref()
+                        {
                             call = Arc::new(Call::Participants {
                                 role: None,
                                 notifications: *notifications,
+                                session_tags: session_tags.clone(),
+                                compact: *compact,
                             });
                         }
                         Some((pool.clone(), slot))

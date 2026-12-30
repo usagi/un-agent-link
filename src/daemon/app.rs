@@ -241,6 +241,7 @@ pub fn run(
     let socket = socket(path);
     let registration = Control::Register {
         initial_banner: None,
+        initial_tags: None,
         public: session.public_key().as_ref().try_into().unwrap(),
         scope_key: None,
         preferred_id: None,

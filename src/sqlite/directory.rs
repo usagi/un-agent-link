@@ -55,6 +55,8 @@ pub fn owner(address: &str) -> Option<&str> {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_tags: Option<crate::session_tags::SessionTags>,
     pub address: String,
     pub node: String,
     pub agent: String,
@@ -138,6 +140,7 @@ pub struct NodeCapabilities {
 pub(super) struct Directory {
     pub node: Option<String>,
     pub owners: BTreeMap<String, String>,
+    pub(super) session_tags: BTreeMap<String, crate::session_tags::SessionTags>,
     pub(super) roles: BTreeMap<String, String>,
     deliveries: BTreeMap<String, String>,
     /// Local-only mapping of session address to native thread/conversation UUID.
@@ -169,6 +172,7 @@ impl<F: Fn() -> i64> Store<F> {
         self.directory.leases.retain(|s, expiry| {
             if *expiry <= now {
                 self.directory.roles.remove(s);
+                self.directory.session_tags.remove(s);
                 self.directory.deliveries.remove(s);
                 if s.starts_with('~') {
                     self.local.remove(s);
@@ -232,6 +236,7 @@ impl<F: Fn() -> i64> Store<F> {
             return Err(StoreError::Conflict);
         }
         self.directory.roles.remove(address);
+        self.directory.session_tags.remove(address);
         self.directory.deliveries.remove(address);
         self.directory.local_targets.remove(address);
         self.directory.channel_sessions.remove(address);
@@ -291,6 +296,7 @@ impl<F: Fn() -> i64> Store<F> {
     pub fn checkpoint_session(&self, actor: &str) -> impl FnOnce(&mut Self) + use<F> {
         let actor = actor.to_owned();
         let d = &self.directory;
+        let labels = d.session_tags.get(&actor).cloned();
         let role = d.roles.get(&actor).cloned();
         let lease = d.leases.get(&actor).copied();
         let target = d.local_targets.get(&actor).cloned();
@@ -304,6 +310,7 @@ impl<F: Fn() -> i64> Store<F> {
                 }
             }
             let d = &mut store.directory;
+            restore(&mut d.session_tags, &actor, labels);
             restore(&mut d.roles, &actor, role);
             restore(&mut d.leases, &actor, lease);
             restore(&mut d.local_targets, &actor, target);
@@ -420,6 +427,24 @@ impl<F: Fn() -> i64> Store<F> {
         Ok(Some(banner.to_owned()))
     }
 
+    pub fn set_session_tags(
+        &mut self,
+        actor: &str,
+        labels: &crate::session_tags::SessionTags,
+    ) -> Result<()> {
+        self.expire();
+        if !self.local.contains(actor)
+            || !self.directory.leases.contains_key(actor)
+            || parse_session(actor).is_none()
+        {
+            return Err(StoreError::Conflict);
+        }
+        self.directory
+            .session_tags
+            .insert(actor.into(), labels.clone());
+        Ok(())
+    }
+
     /// Return all currently active dynamic sessions across local and discovered nodes.
     pub fn active_sessions(&mut self) -> Vec<SessionSummary> {
         self.expire();
@@ -435,6 +460,12 @@ impl<F: Fn() -> i64> Store<F> {
                     .map(|n| n.tags.clone())
                     .unwrap_or_default();
                 Some(SessionSummary {
+                    session_tags: self
+                        .directory
+                        .session_tags
+                        .get(addr)
+                        .cloned()
+                        .or_else(|| self.local.contains(addr).then(Default::default)),
                     address: addr.clone(),
                     node: node.to_owned(),
                     agent: agent.to_owned(),
@@ -904,6 +935,7 @@ impl<F: Fn() -> i64> Store<F> {
             self.directory.leases.retain(|s, _| {
                 if belongs(s) {
                     self.directory.roles.remove(s);
+                    self.directory.session_tags.remove(s);
                     self.directory.deliveries.remove(s);
                     if s.starts_with('~') {
                         self.sessions.remove(s);
@@ -951,6 +983,7 @@ impl<F: Fn() -> i64> Store<F> {
         self.directory.leases.retain(|s, _| {
             if owner(s) == Some(node) {
                 self.directory.roles.remove(s);
+                self.directory.session_tags.remove(s);
                 self.directory.deliveries.remove(s);
                 self.sessions.remove(s);
                 false
@@ -986,6 +1019,7 @@ impl<F: Fn() -> i64> Store<F> {
         self.directory.leases.retain(|s, _| {
             if belongs(s) {
                 self.directory.roles.remove(s);
+                self.directory.session_tags.remove(s);
                 self.directory.deliveries.remove(s);
                 if s.starts_with('~') {
                     self.sessions.remove(s);

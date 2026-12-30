@@ -222,12 +222,51 @@ impl InfoSnapshotV2 {
 pub enum InfoMessageV2 {
     Query,
     Snapshot(Box<InfoSnapshotV2>),
+    /// Separate public advertisement, indexed by the signed snapshot's claim order.
+    SessionLabels {
+        snapshot_hash: [u8; 32],
+        labels: Vec<Vec<String>>,
+    },
+}
+
+fn validate_label_rows(labels: &[Vec<String>]) -> Result<(), ProtocolError> {
+    if labels.len() > 64
+        || labels
+            .iter()
+            .any(|r| r.len() > 8 || r.iter().any(|t| t.is_empty() || t.len() > 48))
+    {
+        return Err(ProtocolError::SizeLimit("invalid session labels"));
+    }
+    Ok(())
 }
 
 impl InfoMessageV2 {
     pub fn encode(&self) -> Result<Vec<u8>, ProtocolError> {
         match self {
             Self::Query => encode_map_entries(vec![(1, CborValue::Uint(1))]),
+            Self::SessionLabels {
+                snapshot_hash,
+                labels,
+            } => {
+                validate_label_rows(labels)?;
+                encode_map_entries(vec![
+                    (1, CborValue::Uint(3)),
+                    (2, CborValue::Bytes(snapshot_hash.to_vec())),
+                    (
+                        3,
+                        CborValue::Array(
+                            labels
+                                .iter()
+                                .map(|row| {
+                                    CborValue::Array(
+                                        row.iter().cloned().map(CborValue::Text).collect(),
+                                    )
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ])
+            }
             Self::Snapshot(s) => {
                 s.validate()?;
                 let mut entries = vec![
@@ -291,6 +330,34 @@ impl InfoMessageV2 {
             OpenMap::from_value(decode(bytes, Purpose::Info.max_decoded_payload_bytes())?)?;
         match map.require(1)?.as_uint()? {
             1 => Ok(Self::Query),
+            3 => {
+                let snapshot_hash = map
+                    .require(2)?
+                    .into_bytes()?
+                    .try_into()
+                    .map_err(|_| ProtocolError::InvalidPayload("invalid snapshot digest"))?;
+                let rows = map.require(3)?.into_array()?;
+                if rows.len() > 64 {
+                    return Err(ProtocolError::SizeLimit("too many sessions"));
+                }
+                let mut labels = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let row = row.into_array()?;
+                    if row.len() > 8 {
+                        return Err(ProtocolError::SizeLimit("too many labels"));
+                    }
+                    labels.push(
+                        row.into_iter()
+                            .map(CborValue::into_text)
+                            .collect::<Result<Vec<_>, _>>()?,
+                    );
+                }
+                validate_label_rows(&labels)?;
+                Ok(Self::SessionLabels {
+                    snapshot_hash,
+                    labels,
+                })
+            }
             2 => {
                 let snapshot_generation = map.require(2)?.as_uint()?;
                 let snapshot_seq = map.require(3)?.as_uint()?;

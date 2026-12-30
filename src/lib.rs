@@ -3,6 +3,7 @@
 pub mod install;
 pub mod language;
 pub mod protocol;
+pub mod session_tags;
 pub mod sqlite;
 pub mod v2;
 

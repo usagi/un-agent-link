@@ -15,6 +15,7 @@ use std::{collections::BTreeSet, path::Path, time::Duration};
 pub enum StoreError {
     Rule(Error),
     Conflict,
+    SelectionChanged,
     IntakePaused,
     FreezeUnsupported,
     Incompatible,
@@ -175,7 +176,23 @@ impl<F: Fn() -> i64> Store<F> {
         text: &str,
         key: Option<&str>,
     ) -> Result<String> {
+        self.ask_selected(sender, dest, text, key, None)
+    }
+
+    pub(crate) fn ask_selected(
+        &mut self,
+        sender: &str,
+        dest: &str,
+        text: &str,
+        key: Option<&str>,
+        selection: Option<&str>,
+    ) -> Result<String> {
         self.participants(sender)?;
+        let selected = selection.is_none_or(|token| {
+            self.active_sessions().iter().any(|s| {
+                s.address == dest && crate::session_tags::selection(&serde_json::json!(s)) == token
+            })
+        });
         if !self.sessions.contains(dest) {
             return Err(Error::UnknownSession.into());
         }
@@ -184,7 +201,7 @@ impl<F: Fn() -> i64> Store<F> {
         }
         let text = body(text)?;
         if let Some(rt) = self.bridge.clone() {
-            return self.ask_v2(&rt, sender, dest, text, key);
+            return self.ask_v2(&rt, sender, dest, text, key, selected);
         }
         let remote = !self.local.contains(dest);
         let id = self.write(|db, now| {
@@ -212,6 +229,9 @@ impl<F: Fn() -> i64> Store<F> {
                     }
                     return Ok(id);
                 }
+            }
+            if !selected {
+                return Err(StoreError::SelectionChanged);
             }
             if control::mode(db)? != "open" {
                 return Err(StoreError::IntakePaused);

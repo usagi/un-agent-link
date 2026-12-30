@@ -3683,7 +3683,7 @@ dependencies = [
 
 [[package]]
 name = "un-agent-link"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3725,7 +3725,7 @@ dependencies = [
 
 [[package]]
 name = "un-agent-link-protocol"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "curve25519-dalek",
  "ed25519-dalek",
@@ -3742,7 +3742,7 @@ dependencies = [
 
 [[package]]
 name = "un-agent-link-zenoh"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",

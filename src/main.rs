@@ -263,6 +263,7 @@ fn message(error: StoreError) -> &'static str {
         StoreError::FreezeUnsupported => {
             "v2 IPC cannot freeze network traffic; stop the daemon before offline reconciliation"
         }
+        StoreError::SelectionChanged => "participant changed; search again",
         StoreError::Conflict => "conflicting request",
         _ => "storage error",
     }
@@ -777,7 +778,12 @@ fn execute(
         return Ok(());
     }
     let mut stdin = String::new();
-    if matches!(command, ["ask" | "reply", _] | ["ask", "--retry-key", _, _]) {
+    if matches!(
+        command,
+        ["ask" | "reply", _]
+            | ["ask", "--retry-key" | "--selection", _, _]
+            | ["ask", "--selection", _, "--retry-key", _, _]
+    ) {
         io::stdin()
             .take(16385)
             .read_to_string(&mut stdin)

@@ -1303,3 +1303,29 @@ fn state_trust_backup_1000_certs_and_sync_validation() {
     assert_eq!(ooo_val.valid_rev_entries.len(), 3);
     assert_eq!(ooo_val.last_rev_digest, Some(max_digest));
 }
+
+#[test]
+fn session_label_advertisements_are_separate_and_bounded() {
+    let row = vec!["x".repeat(48); 8];
+    let max = InfoMessageV2::SessionLabels {
+        snapshot_hash: [7; 32],
+        labels: vec![row.clone(); 64],
+    };
+    let encoded = max.encode().unwrap();
+    assert_eq!(InfoMessageV2::decode(&encoded).unwrap(), max);
+    for labels in [
+        vec![row; 65],
+        vec![vec![String::new()]],
+        vec![vec!["a".into(); 9]],
+        vec![vec!["x".repeat(49)]],
+    ] {
+        assert!(
+            InfoMessageV2::SessionLabels {
+                snapshot_hash: [0; 32],
+                labels
+            }
+            .encode()
+            .is_err()
+        );
+    }
+}

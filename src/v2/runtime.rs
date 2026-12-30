@@ -101,6 +101,16 @@ impl DaemonIdentity {
     }
 }
 
+use crate::session_tags::SessionTags;
+type Labels = BTreeMap<String, SessionTags>;
+type LocalClaims = (Vec<SessionClaimV2>, Vec<SessionTags>);
+#[derive(Debug, Clone)]
+struct Advertisement {
+    hash: [u8; 32],
+    expires: u64,
+    labels: Option<Labels>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PeerSnapshotRecord {
     pub leaf_cert_der: Vec<u8>,
@@ -110,16 +120,59 @@ pub struct PeerSnapshotRecord {
     pub last_seen: u64,
     pub snapshot: Option<InfoSnapshotV2>,
     // Certificate and receipt time of the accepted snapshot, independent of later traffic.
+    advertisement: Option<Advertisement>,
     snapshot_source: Option<([u8; 32], u64)>,
 }
 
 /// Verified peer directory enforcing monotonic `(snapshot_generation, snapshot_seq)`.
 #[derive(Debug, Default)]
 pub struct PeerDirectory {
+    pending: BTreeMap<NodeName, PendingLabels>,
     peers: BTreeMap<NodeName, PeerSnapshotRecord>,
 }
 
+#[derive(Debug)]
+struct PendingLabels {
+    hash: [u8; 32],
+    signer: [u8; 32],
+    expires: u64,
+    labels: Vec<SessionTags>,
+}
 impl PeerDirectory {
+    // Verification runs concurrently. Keep at most one orphan per authenticated
+    // sender, never expose it until the matching directory snapshot is trusted.
+    fn apply_labels(&mut self, node: NodeName, extra: PendingLabels, now: u64) -> bool {
+        self.pending.retain(|_, v| v.expires > now);
+        if extra.expires <= now {
+            return false;
+        }
+        if let Some(p) = self.peers.get_mut(&node)
+            && let (Some(ad), Some(snap)) = (&mut p.advertisement, &p.snapshot)
+            && ad.hash == extra.hash
+        {
+            if ad.labels.is_some()
+                || ad.expires <= now
+                || extra.labels.len() != snap.active_sessions.len()
+                || p.snapshot_source.map(|x| x.0) != Some(extra.signer)
+            {
+                return false;
+            }
+            ad.expires = ad.expires.min(extra.expires);
+            ad.labels = Some(
+                snap.active_sessions
+                    .iter()
+                    .map(|c| c.mailbox_id.as_str().to_owned())
+                    .zip(extra.labels)
+                    .collect(),
+            );
+            return true;
+        }
+        if self.pending.len() < 64 || self.pending.contains_key(&node) {
+            self.pending.insert(node, extra);
+        }
+        false
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -166,6 +219,7 @@ impl PeerDirectory {
                         last_seen: now_unix,
                         snapshot: None,
                         snapshot_source: None,
+                        advertisement: None,
                     },
                 );
             }
@@ -207,6 +261,7 @@ impl PeerDirectory {
                         last_seen: now_unix,
                         snapshot: None,
                         snapshot_source: None,
+                        advertisement: None,
                     },
                 );
             }
@@ -241,9 +296,21 @@ impl PeerDirectory {
                 existing.leaf_cert_der = leaf_cert_der;
                 existing.leaf_cert = leaf_cert;
             }
+            let previous_generation = existing.snapshot_generation;
             existing.snapshot_generation = incoming_ord.0;
             existing.snapshot_seq = incoming_ord.1;
             existing.last_seen = now_unix;
+            // A query reply may refresh trust, but cannot extend an advertisement.
+            if snapshot.in_reply_to.is_none()
+                || previous_generation != snapshot.snapshot_generation
+                || existing.snapshot_source.map(|x| x.0) != snapshot_source.map(|x| x.0)
+                || existing
+                    .snapshot
+                    .as_ref()
+                    .is_none_or(|s| s.active_sessions != snapshot.active_sessions)
+            {
+                existing.advertisement = None;
+            }
             existing.snapshot_source = snapshot_source;
             existing.snapshot = Some(snapshot);
             return true;
@@ -258,6 +325,7 @@ impl PeerDirectory {
                 last_seen: now_unix,
                 snapshot: Some(snapshot),
                 snapshot_source,
+                advertisement: None,
             },
         );
         true
@@ -289,9 +357,21 @@ impl PeerDirectory {
             {
                 return false;
             }
+            let previous_generation = existing.snapshot_generation;
             existing.snapshot_generation = incoming_ord.0;
             existing.snapshot_seq = incoming_ord.1;
             existing.last_seen = now_unix;
+            // A query reply may refresh trust, but cannot extend an advertisement.
+            if snapshot.in_reply_to.is_none()
+                || previous_generation != snapshot.snapshot_generation
+                || existing.snapshot_source.map(|x| x.0) != snapshot_source.map(|x| x.0)
+                || existing
+                    .snapshot
+                    .as_ref()
+                    .is_none_or(|s| s.active_sessions != snapshot.active_sessions)
+            {
+                existing.advertisement = None;
+            }
             existing.snapshot_source = snapshot_source;
             existing.snapshot = Some(snapshot);
             return true;
@@ -413,7 +493,7 @@ pub struct V2DaemonRuntime {
     pub local_mailboxes: Arc<RwLock<BTreeSet<String>>>,
     pub(super) delivery_issues:
         Mutex<std::collections::VecDeque<super::cli_contract::DeliveryAttempt>>,
-    pub(crate) ipc_sessions: RwLock<Vec<SessionClaimV2>>,
+    pub(crate) ipc_sessions: RwLock<LocalClaims>,
     pub(super) mcp: RwLock<std::sync::Weak<super::mcp_http::SharedState>>,
     pub(crate) info_changed: Arc<tokio::sync::Notify>,
     sync_cycles: Mutex<BTreeMap<NodeName, SyncCycleProgress>>,
@@ -462,7 +542,7 @@ impl V2DaemonRuntime {
             peers: Arc::new(RwLock::new(PeerDirectory::new())),
             local_mailboxes: Arc::new(RwLock::new(mailboxes)),
             delivery_issues: Mutex::default(),
-            ipc_sessions: RwLock::new(Vec::new()),
+            ipc_sessions: RwLock::default(),
             mcp: RwLock::default(),
             info_changed: Arc::new(tokio::sync::Notify::new()),
             sync_cycles: Mutex::new(BTreeMap::new()),
@@ -631,12 +711,14 @@ impl V2DaemonRuntime {
     }
 
     pub(crate) fn ipc_claims(&self, now: u64) -> Vec<SessionClaimV2> {
-        self.ipc_sessions
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .filter(|c| c.expires_at > now)
-            .cloned()
+        self.labeled_ipc(now).into_iter().map(|(c, _)| c).collect()
+    }
+    pub(crate) fn labeled_ipc(&self, now: u64) -> Vec<(SessionClaimV2, SessionTags)> {
+        let g = self.ipc_sessions.read().unwrap_or_else(|e| e.into_inner());
+        g.0.iter()
+            .zip(&g.1)
+            .filter(|(c, _)| c.expires_at > now)
+            .map(|(c, t)| (c.clone(), t.clone()))
             .collect()
     }
 
@@ -673,11 +755,42 @@ impl V2DaemonRuntime {
     pub fn remote_sessions(&self, now: u64) -> Vec<(NodeName, SessionClaimV2)> {
         self.verified_snapshots(now)
             .into_iter()
-            .flat_map(|(n, s)| s.active_sessions.into_iter().map(move |c| (n.clone(), c)))
+            .flat_map(|(n, s, _)| s.active_sessions.into_iter().map(move |c| (n.clone(), c)))
             .collect()
     }
 
-    pub(crate) fn verified_snapshots(&self, now: u64) -> Vec<(NodeName, InfoSnapshotV2)> {
+    /// Summarize missing evidence without returning stale addresses or metadata.
+    pub(crate) fn directory_gaps(&self, now: u64, target: Option<(&str, &str)>) -> (usize, usize) {
+        let peers = self.peers.read().unwrap_or_else(|e| e.into_inner());
+        let mut expired = 0;
+        let mut recheck = 0;
+        for (node, peer) in &peers.peers {
+            if target.is_some_and(|(n, _)| n != node.as_str()) {
+                continue;
+            }
+            let (Some(snap), Some((source, received))) = (&peer.snapshot, peer.snapshot_source)
+            else {
+                continue;
+            };
+            let deadline = snap
+                .snapshot_expires_at
+                .min(received.saturating_add(DEFAULT_INFO_SNAPSHOT_TTL_SECS));
+            let changed = source != sha256(&peer.leaf_cert_der);
+            for c in &snap.active_sessions {
+                if target.is_some_and(|(_, m)| c.mailbox_id.as_str() != m) {
+                    continue;
+                }
+                if now >= deadline.min(c.expires_at).min(peer.leaf_cert.not_after) {
+                    expired += 1;
+                } else if changed {
+                    recheck += 1;
+                }
+            }
+        }
+        (expired, recheck)
+    }
+
+    pub(crate) fn verified_snapshots(&self, now: u64) -> Vec<(NodeName, InfoSnapshotV2, Labels)> {
         let candidates: Vec<_> = {
             let peers = self.peers.read().unwrap_or_else(|e| e.into_inner());
             peers
@@ -697,6 +810,11 @@ impl V2DaemonRuntime {
                         p.leaf_cert_der.clone(),
                         deadline,
                         snap.clone(),
+                        p.advertisement
+                            .as_ref()
+                            .filter(|a| a.expires > now)
+                            .and_then(|a| a.labels.clone())
+                            .unwrap_or_default(),
                     ))
                 })
                 .collect()
@@ -722,7 +840,7 @@ impl V2DaemonRuntime {
             )
         };
         let mut out = Vec::new();
-        for (node, der, deadline, mut snap) in candidates {
+        for (node, der, deadline, mut snap, mut labels) in candidates {
             if node == local {
                 continue;
             }
@@ -751,7 +869,12 @@ impl V2DaemonRuntime {
                     snap.active_sessions.push(claim);
                 }
             }
-            out.push((node, snap));
+            labels.retain(|mb, _| {
+                snap.active_sessions
+                    .iter()
+                    .any(|c| c.mailbox_id.as_str() == mb)
+            });
+            out.push((node, snap, labels));
         }
         out
     }
@@ -796,7 +919,11 @@ impl V2DaemonRuntime {
         decide_artifact_transport(probe, allow_standalone, explicit_target)
     }
 
-    fn build_local_snapshot(&self, in_reply_to: Option<[u8; 16]>, now_unix: u64) -> InfoSnapshotV2 {
+    fn build_local_snapshot(
+        &self,
+        in_reply_to: Option<[u8; 16]>,
+        now_unix: u64,
+    ) -> (InfoSnapshotV2, Vec<Vec<String>>) {
         let seq = self.snapshot_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let (node_description, tags, fixed_mailboxes) = {
             let id = self.identity.read().unwrap_or_else(|e| e.into_inner());
@@ -826,32 +953,37 @@ impl V2DaemonRuntime {
                 s.latest_cert_epoch().cloned(),
             )
         };
-        InfoSnapshotV2 {
-            snapshot_generation,
-            snapshot_seq: seq,
-            snapshot_expires_at: now_unix.saturating_add(DEFAULT_INFO_SNAPSHOT_TTL_SECS),
-            node_description,
-            tags,
-            fixed_mailboxes,
-            active_sessions: if self.allows_outbound(Purpose::Deliver) {
-                let mut sessions = self
-                    .live_mcp()
-                    .map(|mcp| mcp.active_session_claims(now_unix))
-                    .unwrap_or_default();
-                sessions.extend(self.ipc_claims(now_unix));
-                sessions.truncate(64);
-                sessions
-            } else {
-                Vec::new()
+        let (active_sessions, labels) = if self.allows_outbound(Purpose::Deliver) {
+            self.live_mcp()
+                .map(|mcp| mcp.labeled_claims(now_unix))
+                .unwrap_or_default()
+                .into_iter()
+                .chain(self.labeled_ipc(now_unix))
+                .take(64)
+                .map(|(c, t)| (c, t.0))
+                .unzip()
+        } else {
+            Default::default()
+        };
+        (
+            InfoSnapshotV2 {
+                snapshot_generation,
+                snapshot_seq: seq,
+                snapshot_expires_at: now_unix.saturating_add(DEFAULT_INFO_SNAPSHOT_TTL_SECS),
+                node_description,
+                tags,
+                fixed_mailboxes,
+                active_sessions,
+                revocation_entry_count: rev_count,
+                revocation_set_hash: rev_hash,
+                issuance_event_count: iss_count,
+                issuance_set_hash: iss_hash,
+                issuer_epoch,
+                cert_epoch,
+                in_reply_to,
             },
-            revocation_entry_count: rev_count,
-            revocation_set_hash: rev_hash,
-            issuance_event_count: iss_count,
-            issuance_set_hash: iss_hash,
-            issuer_epoch,
-            cert_epoch,
-            in_reply_to,
-        }
+            labels,
+        )
     }
 
     pub fn allows_outbound(&self, purpose: Purpose) -> bool {
@@ -878,7 +1010,31 @@ impl V2DaemonRuntime {
 
     pub fn build_info_snapshot_put(&self, now_unix: u64) -> Result<Vec<u8>, V2StoreError> {
         self.check_outbound_trust(Purpose::Info)?;
-        let snap = self.build_local_snapshot(None, now_unix);
+        let (snap, _) = self.build_local_snapshot(None, now_unix);
+        self.seal_info_put(InfoMessageV2::Snapshot(Box::new(snap)), now_unix)
+    }
+    pub fn build_directory_puts(
+        &self,
+        now: u64,
+    ) -> Result<(Vec<u8>, Option<Vec<u8>>), V2StoreError> {
+        self.check_outbound_trust(Purpose::Info)?;
+        let (snap, labels) = self.build_local_snapshot(None, now);
+        let base = self.seal_info_put(InfoMessageV2::Snapshot(Box::new(snap)), now)?;
+        let extra = if labels.is_empty() || std::env::var_os("UAL_DISABLE_SESSION_TAGS").is_some() {
+            None
+        } else {
+            self.seal_info_put(
+                InfoMessageV2::SessionLabels {
+                    snapshot_hash: sha256(&base),
+                    labels,
+                },
+                now,
+            )
+            .ok()
+        };
+        Ok((base, extra))
+    }
+    fn seal_info_put(&self, msg: InfoMessageV2, now_unix: u64) -> Result<Vec<u8>, V2StoreError> {
         let id = self.identity.read().unwrap_or_else(|e| e.into_inner());
         let sealed = seal_envelope(SealEnvelopeParams {
             cluster_id: id.cluster_id,
@@ -890,7 +1046,7 @@ impl V2DaemonRuntime {
             issued_at: now_unix,
             ttl_secs: DEFAULT_INFO_SNAPSHOT_TTL_SECS,
             nonce: None,
-            payload: &PayloadV2::Info(Box::new(InfoMessageV2::Snapshot(Box::new(snap)))),
+            payload: &PayloadV2::Info(Box::new(msg)),
         })?;
         Ok(sealed.encoded)
     }
@@ -1063,17 +1219,58 @@ impl V2DaemonRuntime {
                         }
                         s.revocations().clone()
                     };
-                    self.peers
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .update_snapshot_checked(
-                            opened.envelope.sender_node,
-                            opened.envelope.sender_cert_der,
-                            opened.sender_cert,
-                            *snap,
-                            &revocations_snap,
-                            now_unix,
-                        )
+                    let mut peers = self.peers.write().unwrap_or_else(|e| e.into_inner());
+                    let accepted = peers.update_snapshot_checked(
+                        sender.clone(),
+                        opened.envelope.sender_cert_der,
+                        opened.sender_cert,
+                        *snap,
+                        &revocations_snap,
+                        now_unix,
+                    );
+                    if accepted
+                        && expected_reply_nonce.is_none()
+                        && let Some(p) = peers.peers.get_mut(&sender)
+                    {
+                        p.advertisement = Some(Advertisement {
+                            hash: sha256(raw),
+                            expires: opened
+                                .envelope
+                                .expires_at
+                                .min(now_unix.saturating_add(DEFAULT_INFO_SNAPSHOT_TTL_SECS)),
+                            labels: None,
+                        });
+                        if let Some(extra) = peers.pending.remove(&sender) {
+                            peers.apply_labels(sender, extra, now_unix);
+                        }
+                    }
+                    accepted
+                }
+                InfoMessageV2::SessionLabels {
+                    snapshot_hash,
+                    labels,
+                } if expected_reply_nonce.is_none()
+                    && std::env::var_os("UAL_DISABLE_SESSION_TAGS").is_none() =>
+                {
+                    labels
+                        .into_iter()
+                        .map(SessionTags::try_from)
+                        .collect::<Result<Vec<_>, _>>()
+                        .is_ok_and(|labels| {
+                            let extra = PendingLabels {
+                                hash: snapshot_hash,
+                                signer: sha256(&opened.envelope.sender_cert_der),
+                                expires: opened
+                                    .envelope
+                                    .expires_at
+                                    .min(now_unix.saturating_add(DEFAULT_INFO_SNAPSHOT_TTL_SECS)),
+                                labels,
+                            };
+                            self.peers
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .apply_labels(sender, extra, now_unix)
+                        })
                 }
                 _ => false,
             },
@@ -1616,7 +1813,7 @@ impl V2DaemonRuntime {
         match opened.payload {
             PayloadV2::Info(info) => {
                 if matches!(*info, InfoMessageV2::Query) {
-                    let snap = self.build_local_snapshot(Some(meta.nonce), now_unix);
+                    let (snap, _) = self.build_local_snapshot(Some(meta.nonce), now_unix);
                     let sealed = {
                         let id = self.identity.read().unwrap_or_else(|e| e.into_inner());
                         seal_envelope(SealEnvelopeParams {

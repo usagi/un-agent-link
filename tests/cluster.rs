@@ -1123,7 +1123,35 @@ fn cluster_mcp_sessions_are_isolated_auto_maintained_and_discoverable() {
     assert!(banner1.chars().count() > 60);
     assert!(banner2.chars().count() > 60);
 
+    a1.call_tool(
+        201,
+        "announce",
+        serde_json::json!({"banner":banner1,"session_tags":["art","design","art"]}),
+    );
+    a2.call_tool(
+        202,
+        "announce",
+        serde_json::json!({"banner":banner2,"session_tags":["design"]}),
+    );
     let ann1 = a1.call_tool(2, "announce", serde_json::json!({"banner": banner1}));
+    let query = serde_json::json!({"session_tags":["design","art"],"compact":true});
+    let found = a2.call_tool(203, "participants", query.clone());
+    assert_eq!(found["search"]["status"], "single", "{found}");
+    assert_eq!(found["sessions"][0]["address"], addr1);
+    assert_eq!(
+        found["sessions"][0]["session_tags"],
+        serde_json::json!(["art", "design"])
+    );
+    assert!(found.get("nodes").is_none());
+    a1.call_tool(
+        204,
+        "announce",
+        serde_json::json!({"banner":banner1,"session_tags":[]}),
+    );
+    assert_eq!(
+        a2.call_tool(205, "participants", query)["search"]["matches"],
+        0
+    );
     let ann2 = a2.call_tool(2, "announce", serde_json::json!({"banner": banner2}));
     assert_eq!(ann1["banner"], banner1);
     assert_eq!(ann2["banner"], banner2);
@@ -2140,11 +2168,35 @@ fn monitor_resume(migrate: bool) {
             }
         }
     });
-    let ask = peer.call_tool(
-        2,
-        "ask",
-        json!({"to":a["self"],"question":"private probe","retry_key":"monitor-test"}),
+    current.call_tool(
+        100,
+        "announce",
+        json!({"banner":"design","session_tags":["drawing","lead"]}),
     );
+    let mut selection = Value::Null;
+    for i in 0..100 {
+        let found = peer.call_tool(
+            200 + i,
+            "participants",
+            json!({"compact":true,"session_tags":["lead","drawing"]}),
+        );
+        assert_eq!(found["search"]["status"], "single");
+        assert_eq!(found["sessions"][0]["address"], a["self"]);
+        selection = found["sessions"][0]["selection"].clone();
+    }
+    assert!(selection.is_string());
+    assert!(matches!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Empty)
+    ));
+    let args = json!({"to":a["self"],"question":"private probe","retry_key":"monitor-test","selection":selection});
+    let ask = peer.call_tool(2, "ask", args.clone());
+    current.call_tool(
+        101,
+        "announce",
+        json!({"banner":"design","session_tags":[]}),
+    );
+    assert_eq!(peer.call_tool(301, "ask", args)["id"], ask["id"]);
     assert_eq!(
         rx.recv_timeout(Duration::from_secs(9)).unwrap(),
         format!(

@@ -2091,3 +2091,102 @@ async fn immediate_http_restart_preserves_tokens_and_resumable_answers() {
     assert_eq!(result["structuredContent"]["answer"], "retained");
     restarted.shutdown();
 }
+
+#[tokio::test]
+async fn session_tags_are_scoped_and_filtered_without_replacing_the_banner() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut handle, _, token, _) = setup_server(&dir, true);
+    let port = handle.local_addr().port();
+    let path = "/mcp/claude";
+    let sid = init_session(port, path, &token).await;
+    let call = |name, args| call_tool(port, path, &token, &sid, name, args);
+    let (_, first) = call(
+        "announce",
+        json!({"banner":"first","session_tags":["project:a","role:lead","project:a"]}),
+    )
+    .await;
+    assert_eq!(
+        first["structuredContent"]["session_tags"],
+        json!(["project:a", "role:lead"])
+    );
+    let (_, second) = call(
+        "announce",
+        json!({"new_session":true,"banner":"second","session_tags":["project:a","role:leader"]}),
+    )
+    .await;
+    let second_id = &second["structuredContent"]["slot_id"];
+    let (_, found) = call(
+        "participants",
+        json!({"compact":true,"session_tags":["role:lead","project:a"]}),
+    )
+    .await;
+    let data = &found["structuredContent"];
+    assert_eq!(data["search"]["status"], "single");
+    assert_eq!(data["participants"][0]["banner"], "first");
+    assert!(data["participants"][0].get("expires_at").is_none());
+    let row = &data["participants"][0];
+    let mut ask = json!({"as_session":second_id,"target_node":row["node"],"to_mailbox":row["mailbox_id"],"selection":row["selection"],"retry_key":"before-change","body":"single delivery"});
+    let (_, sent) = call("ask", ask.clone()).await;
+    assert_eq!(sent["isError"], false, "{sent}");
+    let (_, changed) = call(
+        "announce",
+        json!({"as_session":first["structuredContent"]["slot_id"],"session_tags":["project:a"]}),
+    )
+    .await;
+    assert_eq!(changed["isError"], false);
+    let (_, again) = call("ask", ask.clone()).await;
+    assert_eq!(again["structuredContent"]["replayed"], true, "{again}");
+    assert_eq!(
+        again["structuredContent"]["request_id"],
+        sent["structuredContent"]["request_id"]
+    );
+    ask["retry_key"] = json!("after-change");
+    let (_, rejected) = call("ask", ask).await;
+    assert_eq!(rejected["isError"], true, "{rejected}");
+    assert!(
+        rejected["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("search again")
+    );
+    let (_, both) = call("participants", json!({"session_tags":["project:a"]})).await;
+    assert_eq!(both["structuredContent"]["search"]["status"], "multiple");
+    let other = init_session(port, path, &token).await;
+    let (_, denied) = call_tool(
+        port,
+        path,
+        &token,
+        &other,
+        "announce",
+        json!({"as_session":second_id,"session_tags":[]}),
+    )
+    .await;
+    assert_eq!(denied["isError"], true);
+    for invalid in [
+        json!(null),
+        json!(["a\nb"]),
+        json!(["長".repeat(17)]),
+        json!(vec!["a"; 9]),
+    ] {
+        let (_, bad) = call("announce", json!({"session_tags":invalid})).await;
+        assert_eq!(bad["isError"], true);
+    }
+    let (_, cleared) = call(
+        "announce",
+        json!({"as_session":second_id,"session_tags":[]}),
+    )
+    .await;
+    assert_eq!(cleared["structuredContent"]["banner"], "second");
+    let (_, none) = call("participants", json!({"session_tags":["role:leader"]})).await;
+    assert_eq!(none["structuredContent"]["search"]["status"], "none");
+    let (_, all) = call("participants", json!({})).await;
+    assert!(all["structuredContent"].get("search").is_none());
+    assert_eq!(
+        all["structuredContent"]["participants"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    handle.shutdown();
+}

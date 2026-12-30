@@ -136,6 +136,7 @@ impl<F: Fn() -> i64> Store<F> {
         let Some(rt) = self.bridge.clone() else {
             return Ok(());
         };
+        let mut labels = Vec::new();
         let mut claims = Vec::new();
         for lease in self
             .local_leases()
@@ -143,6 +144,13 @@ impl<F: Fn() -> i64> Store<F> {
             .filter(|l| l.address.starts_with('~'))
         {
             let mailbox_id = mailbox(self.node_name(), &lease.address)?;
+            labels.push(
+                self.directory
+                    .session_tags
+                    .get(&lease.address)
+                    .cloned()
+                    .unwrap_or_default(),
+            );
             let mut banner = lease.role.unwrap_or_default();
             banner.truncate(banner.floor_char_boundary(128));
             claims.push(SessionClaimV2 {
@@ -157,8 +165,9 @@ impl<F: Fn() -> i64> Store<F> {
             });
         }
         let mut current = rt.ipc_sessions.write().map_err(|_| StoreError::Conflict)?;
-        let announce = needs_announcement(&current, &claims, (self.clock)() as u64);
-        *current = claims;
+        let announce =
+            current.1 != labels || needs_announcement(&current.0, &claims, (self.clock)() as u64);
+        *current = (claims, labels);
         drop(current);
         if announce {
             rt.info_changed.notify_one();
@@ -215,7 +224,7 @@ impl<F: Fn() -> i64> Store<F> {
         let now = (self.clock)() as u64;
         let mut stale = self.cluster_nodes();
         stale.remove(self.node_name());
-        for (node, snap) in rt.verified_snapshots(now) {
+        for (node, snap, labels) in rt.verified_snapshots(now) {
             let n = node.as_str();
             let boxes = snap
                 .fixed_mailboxes
@@ -256,6 +265,9 @@ impl<F: Fn() -> i64> Store<F> {
                 )
                 .is_ok()
             {
+                for (mb, tags) in labels {
+                    self.directory.session_tags.insert(address(n, &mb), tags);
+                }
                 stale.remove(n);
             }
         }
@@ -357,6 +369,7 @@ impl<F: Fn() -> i64> Store<F> {
         dest: &str,
         text: &str,
         key: Option<&str>,
+        selected: bool,
     ) -> Result<String> {
         if self.current_mode()? != "open" {
             return Err(StoreError::IntakePaused);
@@ -399,10 +412,16 @@ impl<F: Fn() -> i64> Store<F> {
         };
         let outcome = rt
             .with_mailboxes(now, |s, live| {
-                s.create_checked_ask(req, s.local_node() != &target || live.contains(to.as_str()))
+                s.create_checked_ask(
+                    req,
+                    selected && (s.local_node() != &target || live.contains(to.as_str())),
+                )
             })
             .map_err(|e| match e {
                 V2StoreError::RetryKeyConflict => StoreError::Conflict,
+                V2StoreError::InvalidInput("inactive local mailbox") if !selected => {
+                    StoreError::SelectionChanged
+                }
                 _ => StoreError::Rule(Error::Unavailable),
             })?;
         let id = match outcome {

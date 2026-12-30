@@ -44,6 +44,7 @@ pub(super) fn exercise(root: &Path) -> Result<Value> {
     paths.push((
         "fixed",
         Ok(Call::Ask {
+            selection: None,
             to: "recipient".into(),
             question: "synthetic".into(),
             retry_key: None,
@@ -74,6 +75,8 @@ pub(super) fn exercise(root: &Path) -> Result<Value> {
     serve(
         "recipient",
         Call::Participants {
+            session_tags: None,
+            compact: None,
             role: None,
             notifications: None,
         },

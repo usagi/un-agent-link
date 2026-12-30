@@ -8,12 +8,18 @@ use std::time::{Duration, Instant};
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Call {
     Participants {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_tags: Option<crate::session_tags::SessionTags>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compact: Option<bool>,
         #[serde(default, alias = "banner", skip_serializing_if = "Option::is_none")]
         role: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         notifications: Option<bool>,
     },
     Announce {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_tags: Option<crate::session_tags::SessionTags>,
         #[serde(alias = "role")]
         banner: String,
         #[serde(
@@ -28,6 +34,8 @@ pub enum Call {
         enabled: Option<bool>,
     },
     Ask {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection: Option<String>,
         to: String,
         question: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -40,6 +48,8 @@ pub enum Call {
         request_id: String,
     },
     Diagnose {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
         request_id: Option<String>,
     },
     Inbox {
@@ -73,6 +83,12 @@ impl Call {
         if !args.is_object() {
             return Err(InvalidArguments);
         }
+        if args.get("selection").is_some_and(Value::is_null)
+            || args.get("session_tags").is_some_and(Value::is_null)
+            || args.get("compact").is_some_and(Value::is_null)
+        {
+            return Err(InvalidArguments);
+        }
         let mut call: Self =
             serde_json::from_value(json!({(tool):args})).map_err(|_| InvalidArguments)?;
         if let Self::Inbox { wait_seconds } | Self::Result { wait_seconds, .. } = &mut call {
@@ -86,6 +102,18 @@ impl Call {
     }
 
     pub fn cli_detailed(args: &[&str], stdin: &str) -> Result<Self, String> {
+        if let ["ask", "--selection", token, rest @ ..] = args {
+            if rest.is_empty() || rest[0] == "--selection" {
+                return Err("expected: ask --selection TOKEN [--retry-key KEY] TO [TEXT]".into());
+            }
+            let mut tail = vec!["ask"];
+            tail.extend_from_slice(rest);
+            let mut call = Self::cli_detailed(&tail, stdin)?;
+            if let Self::Ask { selection, .. } = &mut call {
+                *selection = Some((*token).into());
+            }
+            return Ok(call);
+        }
         match args {
             ["ack", id] => Ok(Self::Ack {
                 request_id: id.to_string(),
@@ -109,8 +137,16 @@ impl Call {
                 request_id: id.to_string(),
             }),
             ["recover", ..] => Err("expected: recover REQUEST_ID".into()),
-            ["diagnose"] => Ok(Self::Diagnose { request_id: None }),
+            ["diagnose", "--to", dest] => Ok(Self::Diagnose {
+                to: Some((*dest).into()),
+                request_id: None,
+            }),
+            ["diagnose"] => Ok(Self::Diagnose {
+                to: None,
+                request_id: None,
+            }),
             ["diagnose", id] => Ok(Self::Diagnose {
+                to: None,
                 request_id: Some(id.to_string()),
             }),
             ["diagnose", ..] => Err("expected: diagnose [REQUEST_ID]".into()),
@@ -122,6 +158,7 @@ impl Call {
                     _ => return Err("expected: ask [--retry-key KEY] TO [TEXT]".into()),
                 };
                 Ok(Self::Ask {
+                    selection: None,
                     to: to.to_string(),
                     question: text.into(),
                     retry_key: Some(key.to_string()),
@@ -133,20 +170,57 @@ impl Call {
                 enabled: Some(*mode == "on"),
             }),
             ["notifications", ..] => Err("expected: notifications [on|off]".into()),
+            ["list", _, ..] | ["announce", _, "--tag" | "--clear-tags", ..] => {
+                let (banner, mut rest) = if args[0] == "list" {
+                    (None, &args[1..])
+                } else {
+                    (Some(args[1]), &args[2..])
+                };
+                let mut labels = Vec::new();
+                let mut compact = None;
+                while !rest.is_empty() {
+                    rest=match rest {
+                        ["--tag",v,r @ ..]=>{labels.push((*v).to_owned());r}
+                        ["--compact",r @ ..] if banner.is_none()=>{compact=Some(true);r}
+                        ["--clear-tags"] if banner.is_some() && labels.is_empty()=>break,
+                        _=>return Err("expected: list [--compact] [--tag LABEL]... | announce TEXT (--clear-tags | --tag LABEL ...)".into())
+                    };
+                }
+                let session_tags = Some(labels.try_into()?);
+                match banner {
+                    Some(text) if !text.starts_with('-') => Ok(Self::Announce {
+                        banner: text.into(),
+                        thread_id: None,
+                        session_tags,
+                    }),
+                    Some(_) => Err("expected banner text".into()),
+                    None => Ok(Self::Participants {
+                        role: None,
+                        notifications: None,
+                        session_tags,
+                        compact,
+                    }),
+                }
+            }
             ["list"] => Ok(Self::Participants {
+                session_tags: None,
+                compact: None,
                 role: None,
                 notifications: None,
             }),
             ["announce", "--clear"] => Ok(Self::Announce {
+                session_tags: None,
                 banner: String::new(),
                 thread_id: None,
             }),
             ["announce", "--thread" | "--conversation-id", tid, text]
             | ["announce", text, "--thread" | "--conversation-id", tid] => Ok(Self::Announce {
+                session_tags: None,
                 banner: (*text).to_string(),
                 thread_id: Some((*tid).to_string()),
             }),
             ["announce", text] if !text.starts_with('-') => Ok(Self::Announce {
+                session_tags: None,
                 banner: (*text).to_string(),
                 thread_id: None,
             }),
@@ -154,10 +228,14 @@ impl Call {
                 Err("expected: announce TEXT [--thread UUID] | announce --clear".into())
             }
             ["--role", label, "list"] => Ok(Self::Participants {
+                session_tags: None,
+                compact: None,
                 role: Some(label.to_string()),
                 notifications: None,
             }),
             [flag @ ("--notifications" | "--no-notifications"), "list"] => Ok(Self::Participants {
+                session_tags: None,
+                compact: None,
                 role: None,
                 notifications: Some(*flag == "--notifications"),
             }),
@@ -172,6 +250,7 @@ impl Call {
                 };
                 if *op == "ask" {
                     Ok(Self::Ask {
+                        selection: None,
                         to: target.to_string(),
                         question: text.into(),
                         retry_key: None,
@@ -255,7 +334,14 @@ impl Call {
                 true,
                 0,
             ),
-            Self::Announce { banner, thread_id } => {
+            Self::Announce {
+                banner,
+                thread_id,
+                session_tags,
+            } => {
+                if let Some(labels) = session_tags {
+                    store.set_session_tags(actor, labels)?;
+                }
                 let current = store.announce(actor, banner)?;
                 if let Some(tid) = thread_id {
                     store.set_local_target(actor, Some(tid))?;
@@ -269,6 +355,8 @@ impl Call {
             }
             Self::Participants {
                 role,
+                session_tags,
+                compact,
                 notifications,
             } => {
                 let recent = store.presence(actor, role.as_deref())?;
@@ -296,6 +384,20 @@ impl Call {
                         .collect();
                     out["sessions"] = json!(list);
                 }
+                if session_tags.is_some() || *compact == Some(true) {
+                    let mut rows = out["sessions"]
+                        .take()
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut summary = crate::session_tags::search(
+                        &mut rows,
+                        &session_tags.clone().unwrap_or_default(),
+                        compact.unwrap_or_default(),
+                    );
+                    crate::session_tags::add_gaps(&mut summary, store.directory_gaps(None));
+                    out = json!({"self":actor,"delivery":store.delivery_label(actor),"sessions":rows,"search":summary});
+                }
                 (out, true, 0)
             }
             Self::Ack { request_id } => {
@@ -307,10 +409,20 @@ impl Call {
                 true,
                 0,
             ),
-            Self::Diagnose { request_id } => {
-                (store.diagnose(actor, request_id.as_deref())?, true, 0)
-            }
+            Self::Diagnose {
+                to: Some(dest),
+                request_id: None,
+            } => (store.diagnose_target(actor, dest)?, true, 0),
+            Self::Diagnose {
+                to: Some(_),
+                request_id: Some(_),
+            } => return Err(StoreError::Conflict),
+            Self::Diagnose {
+                request_id,
+                to: None,
+            } => (store.diagnose(actor, request_id.as_deref())?, true, 0),
             Self::Ask {
+                selection,
                 to,
                 question,
                 retry_key,
@@ -321,7 +433,13 @@ impl Call {
                 {
                     return Err(StoreError::Conflict);
                 }
-                let id = store.ask(actor, to, question, retry_key.as_deref())?;
+                let id = store.ask_selected(
+                    actor,
+                    to,
+                    question,
+                    retry_key.as_deref(),
+                    selection.as_deref(),
+                )?;
                 let transport = if !store.local_sessions().contains(to) {
                     "zenoh"
                 } else {
