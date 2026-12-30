@@ -18,6 +18,9 @@ pub enum Call {
     Standby {
         enabled: bool,
     },
+    Cancel {
+        request_id: String,
+    },
     Extend {
         request_id: String,
         until: u64,
@@ -189,6 +192,9 @@ impl Call {
         match args {
             ["attention"] => Ok(Self::Attention {
                 request: json!({"action":"summary"}),
+            }),
+            ["cancel", id] => Ok(Self::Cancel {
+                request_id: id.to_string(),
             }),
             ["extend", id, until] => Ok(Self::Extend {
                 request_id: id.to_string(),
@@ -431,9 +437,14 @@ impl Call {
             Self::ArtifactList(args) => (store.exchange_v2(actor, "artifact_list", args)?, true, 0),
             Self::ArtifactSend(args) => (store.exchange_v2(actor, "artifact_send", args)?, true, 0),
             Self::ArtifactGet(args) => (store.exchange_v2(actor, "artifact_get", args)?, true, 0),
-            Self::Extend { request_id, until } => {
-                (store.extend(actor, request_id, *until)?, true, 0)
+            Self::Cancel { request_id } => {
+                (store.change_deadline(actor, request_id, None)?, true, 0)
             }
+            Self::Extend { request_id, until } => (
+                store.change_deadline(actor, request_id, Some(*until))?,
+                true,
+                0,
+            ),
             Self::ProgressGet(args) => (store.exchange_v2(actor, "progress_get", args)?, true, 0),
             Self::Attention { request } => (store.attention(actor, request.clone())?, true, 0),
             Self::Standby { .. } | Self::Handoff { .. } => return Err(StoreError::Conflict),
@@ -597,7 +608,7 @@ impl Call {
                         "sender": record.question.sender,
                         "dest": record.dest,
                         "body_bytes": record.question.body.len(),
-                        "expires": record.question.expires,
+                        "expires": (record.question.expires!=un_agent_link_protocol::UNTIL_CLOSED as i64).then_some(record.question.expires),
                         "answer": record.answer,
                         "notifications": record.notifications,
                         "recipient_delivery": recipient_delivery,

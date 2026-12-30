@@ -97,9 +97,40 @@ impl<F: Fn() -> i64> Store<F> {
     pub fn purge_older_than(&mut self, cutoff: i64) -> Result<usize> {
         // Both child tables use ON DELETE CASCADE. Keep the entire record
         // while the outcome of even one notification is unknown.
+        let rt = self.bridge.clone().filter(|_| self.attention);
+        let wire = rt
+            .as_ref()
+            .map(|r| r.store.lock().map_err(|_| super::StoreError::Conflict))
+            .transpose()?;
         self.write(|db, _| {
-            Ok(db.execute(
-                "DELETE FROM consultations WHERE expires < ? AND NOT EXISTS
+            let mut removed = 0;
+            // Retain the local receipt while the wire store could recreate a reply notice.
+            if let Some(wire) = wire {
+                let mut q = db.prepare(
+                    "SELECT c.id,c.retry_key FROM consultations c JOIN attention.ask_timing t ON t.id=c.id
+                     WHERE c.expires=? AND t.answered<? AND c.answer IS NOT NULL
+                     AND NOT EXISTS(SELECT 1 FROM outbox WHERE request_id=c.id AND state='uncertain')",
+                )?;
+                let mut rows = q.query(params![un_agent_link_protocol::UNTIL_CLOSED, cutoff])?;
+                let mut stale = Vec::new();
+                let mut exists = wire.db.prepare(
+                    "SELECT 1 FROM consultations WHERE asker_node=? AND request_id=? AND lower(hex(ask_transfer_id))=?",
+                )?;
+                while let Some(row) = rows.next()? {
+                    let key: String = row.get(1)?;
+                    let fields: Vec<_> = key.split(':').collect();
+                    if let ["v2", node, rid, transfer, _] = fields.as_slice()
+                        && !exists.exists(params![node, rid, transfer])?
+                    {
+                        stale.push(row.get::<_, String>(0)?);
+                    }
+                }
+                for id in stale {
+                    removed += db.execute("DELETE FROM consultations WHERE id=?", [id])?;
+                }
+            }
+            Ok(removed + db.execute(
+                "DELETE FROM consultations WHERE expires < ?1 AND expires > -?1 AND NOT EXISTS
                  (SELECT 1 FROM outbox WHERE request_id=consultations.id AND state='uncertain')",
                 [cutoff],
             )?)
@@ -132,10 +163,12 @@ impl<F: Fn() -> i64> Store<F> {
 
     pub fn diagnose(&mut self, actor: &str, id: Option<&str>) -> Result<Value> {
         self.participants(actor)?;
+        let trace = self.attention;
+        let v2 = self.uses_v2();
         let (mut info, dest) = self.write(|db, now| {
             let (info, dest) = match id {
                 Some(id) => {
-                    let (req, dest) = request_status(db, now, actor, id)?;
+                    let (req, dest) = request_status(db, now, actor, id, trace, v2)?;
                     (json!({"request": req}), Some(dest))
                 }
                 None => (mailbox_status(db, now, actor)?, None),
@@ -144,7 +177,9 @@ impl<F: Fn() -> i64> Store<F> {
         })?;
         if let Some(dest) = dest {
             let req = &info["request"];
-            let reason = if req["answered"] == true {
+            let reason = if req["cancelled"] == true {
+                "cancelled"
+            } else if req["answered"] == true {
                 "answered"
             } else if req["expired"] == true {
                 "expired"
@@ -162,7 +197,9 @@ impl<F: Fn() -> i64> Store<F> {
                 "pending"
             };
             info["request"]["assessment"] = json!(reason);
-            if let Some(id) = id
+            if reason == "cancelled" {
+                info["request"]["request_state"] = json!("cancelled");
+            } else if let Some(id) = id
                 && let Some(state) = self.request_state(actor, id)?
             {
                 info["request"]["request_state"] = json!(state);
@@ -181,7 +218,14 @@ impl<F: Fn() -> i64> Store<F> {
     }
 }
 
-fn request_status(db: &Connection, now: i64, actor: &str, id: &str) -> Result<(Value, String)> {
+fn request_status(
+    db: &Connection,
+    now: i64,
+    actor: &str,
+    id: &str,
+    trace: bool,
+    v2: bool,
+) -> Result<(Value, String)> {
     let (expires, answered, sent, dest): (i64, bool, bool, String) = db
         .query_row(
             "SELECT expires,answer IS NOT NULL,sender=?1,dest FROM consultations
@@ -211,18 +255,41 @@ fn request_status(db: &Connection, now: i64, actor: &str, id: &str) -> Result<(V
             }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let created: i64 = db
-        .query_row(
-            "SELECT created FROM projected_times WHERE id=?",
+    let (created, queued, listed): (Option<i64>, Option<i64>, Option<i64>) = if trace {
+        db.query_row(
+            "SELECT created,queued,first_listed FROM attention.ask_timing WHERE id=?",
             [id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?
-        .unwrap_or_else(|| expires.saturating_sub(LIFETIME.as_secs() as i64));
+        .unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    // A v2 lifetime may be custom or extended. Never infer its start from the deadline.
+    let created = match created {
+        Some(t) => Some(t),
+        None if v2 => db
+            .query_row(
+                "SELECT created FROM projected_times WHERE id=?",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?,
+        None => Some(expires.saturating_sub(LIFETIME.as_secs() as i64)),
+    };
+    let cancelled = expires <= 0;
+    let expired = !cancelled && expires <= now;
+    let durable = expires == un_agent_link_protocol::UNTIL_CLOSED as i64;
+    let queued_without_ack = !answered && notices.get("ask").is_some_and(|s| s == "queued");
     Ok((
         json!({
             "role": if sent {"sender"} else {"recipient"}, "answered": answered,
-            "expired": expires <= now, "age_seconds": now.saturating_sub(created).max(0),
+            "expired": expired, "cancelled":cancelled,"cancelled_at":cancelled.then(||expires.saturating_neg()),"until_closed":durable, "age_seconds": created.map(|t|now.saturating_sub(t).max(0)),
+            "created_at":created, "expires_at":(!durable && !cancelled).then_some(expires), "checked_at":now,
+            "expired_seconds_ago": expired.then(||now.saturating_sub(expires)),
+            "ask_queued_at": queued, "first_listed_at":listed,
+            "expired_queued_without_ack": expired && queued_without_ack,
             "notices": notices, "transfers": transfers
         }),
         dest,
@@ -248,6 +315,12 @@ fn mailbox_status(db: &Connection, now: i64, actor: &str) -> Result<Value> {
         [actor],
         |r| r.get(0),
     )?;
-    Ok(json!({"active":{"total":total,"inbox":inbox},
-        "pending_transfers":pending,"uncertain_notices":uncertain}))
+    let missed: i64 = db.query_row(
+        "SELECT count(*) FROM consultations c JOIN outbox o ON o.request_id=c.id
+         WHERE c.dest=?1 AND c.expires>0 AND c.expires<=?2 AND c.answer IS NULL AND o.kind='ask' AND o.state='queued'",
+        params![actor,now],|r|r.get(0))?;
+    Ok(
+        json!({"active":{"total":total,"inbox":inbox},"expired_queued_without_ack":missed,
+        "pending_transfers":pending,"uncertain_notices":uncertain}),
+    )
 }

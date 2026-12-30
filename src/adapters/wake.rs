@@ -174,34 +174,70 @@ mod desktop {
         }
     }
 }
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Decision {
+    Cancel,
+    WaitForIdle,
+    Open,
+}
+
+fn decide(allowed: bool, idle: bool) -> Decision {
+    match (allowed, idle) {
+        (false, _) => Decision::Cancel,
+        (true, false) => Decision::WaitForIdle,
+        (true, true) => Decision::Open,
+    }
+}
+
 #[cfg(windows)]
 pub(crate) async fn attempt(
     db: &std::sync::Arc<std::sync::Mutex<crate::Database>>,
     home: &Path,
     gui: &Path,
     target: Uuid,
-    n: Notice,
-) {
-    let (home, gui, db) = (home.to_owned(), gui.to_owned(), db.clone());
-    let _ = tokio::task::spawn_blocking(move || {
+    n: &Notice,
+    dynamic: bool,
+) -> Decision {
+    let (home, gui, db, n) = (home.to_owned(), gui.to_owned(), db.clone(), n.clone());
+    tokio::task::spawn_blocking(move || {
+        let allowed = || {
+            db.lock().is_ok_and(|mut store| {
+                if dynamic {
+                    store.native_wake_allowed(&n, &target.to_string())
+                } else {
+                    store.wake_allowed(&n)
+                }
+                .unwrap_or(false)
+            })
+        };
+        match decide(allowed(), desktop::idle()) {
+            Decision::Open => (),
+            other => return other,
+        }
         let live_gui = crate::adapters::resolve_versioned_bin(&gui)
             .and_then(|p| fs::canonicalize(p).ok())
             .unwrap_or(gui);
-        if !desktop::idle()
-            || !desktop::ready(&live_gui)
+        if !desktop::ready(&live_gui)
             || !eligible(&home, target, &n, SystemTime::now()).unwrap_or(false)
         {
-            return;
+            return Decision::Cancel;
         }
-        if db
-            .lock()
-            .is_ok_and(|mut store| store.wake_allowed(&n).unwrap_or(false))
-            && desktop::idle()
-        {
+        let decision = decide(allowed(), desktop::idle());
+        if decision == Decision::Open {
             desktop::open(target);
         }
+        decision
     })
-    .await;
+    .await
+    .unwrap_or(Decision::Cancel)
+}
+
+#[test]
+fn busy_desktop_defers_only_while_allowed() {
+    assert_eq!(decide(true, false), Decision::WaitForIdle);
+    assert_eq!(decide(false, false), Decision::Cancel);
+    assert_eq!(decide(false, true), Decision::Cancel);
+    assert_eq!(decide(true, true), Decision::Open);
 }
 
 #[test]

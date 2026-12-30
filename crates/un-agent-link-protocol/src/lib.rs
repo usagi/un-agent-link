@@ -63,6 +63,9 @@ pub const EXPIRY_GRACE_SECS: u64 = 60;
 pub const HPKE_KEY_GRACE_SECS: u64 = 2_160;
 /// Default consultation TTL in seconds (§8.1).
 pub const DEFAULT_CONSULTATION_TTL_SECS: u64 = 1_800;
+/// Reserved wire and storage value for a request with no user deadline.
+/// Fits SQLite integers and JSON safe integers. Envelope lifetimes remain bounded.
+pub const UNTIL_CLOSED: u64 = 253_402_300_799;
 /// Maximum extended consultation TTL in seconds (§8.1).
 pub const MAX_CONSULTATION_TTL_SECS: u64 = 14_400;
 /// Window after `Answered` during which participants may send artifacts (§8.5).

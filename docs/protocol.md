@@ -640,7 +640,7 @@ CaBackupPlaintextV2 = {
 
 ```cddl
 DeliverV2 = {
-  1: 1..3,                   ; kind (1=ask, 2=reply, 3=receipt)
+  1: 1..5,                   ; kind (1=ask, 2=reply, 3=receipt, 4=extend, 5=cancel)
   2: bstr .size 16,          ; transfer_id (unique per sender_node)
   3: RequestIdV2,            ; request_id
   4: MailboxIdV2,            ; from_mailbox_id (owned by envelope.sender_node)
@@ -652,15 +652,21 @@ DeliverV2 = {
 ```
 
 Separate state machines:
-- **Consultation**: `Open -> Answered | Expired | Cancelled` (`Cancelled` is local-only).
+- **Consultation**: `Open -> Answered | Expired | Cancelled`.
 - **Delivery**: `Queued -> AwaitingAck -> Delivered | Uncertain | Failed`.
 
 Mandatory invariants (single SQLite transaction):
 - Consultation primary key is `(asker_node, request_id)`. Distinct `ask` with a different `transfer_id` for the same key returns `id_conflict`.
 - Validation order: (1) `(sender_node, transfer_id)` deduplication (identical canonical plaintext hash → `duplicate`, differing → `invalid/id_conflict`), (2) participant/mailbox verification, (3) expiry and state checks.
-- Default `ask` TTL is `1_800 s` (30 min). Receivers MAY permit an explicit extended TTL up to hard cap `14_400 s` (4 h) for long-running async jobs.
+- The legacy default is 1,800 seconds. Explicit deadlines remain bounded to 1–14,400 seconds. On capable nodes, omitting the deadline selects the durable request extension. Envelope lifetimes, replay checks, quotas and outbox retry limits remain bounded.
 - **`reply` / `receipt` participant check**: `envelope.sender_node == original_ask.target_node`, `from_mailbox_id == original_ask.to_mailbox_id`, `to_mailbox_id == original_ask.from_mailbox_id`.
 - Early valid `reply`/`progress` arriving before the sender's `ask` ACK are accepted and never reverted when the late `ask` ACK arrives.
+
+#### Optional durable requests and cancellation
+
+A verified, current snapshot with field 17 equal to 1 advertises this extension. Without that evidence, new remote requests require an explicit lifetime. Field 7 of a durable ask, its receipt or cancellation carries the reserved integer `253402300799`. This represents an open request without a deadline. A reply retains its own bounded transfer deadline.
+
+The original sender may cancel an open, delivered durable ask with kind 5. Use a new transfer ID and the original request ID and mailbox pair. Field 6 uses the same generation and previous value format as kind 4, with the reserved value as the previous deadline. Omit the banner. The recipient checks the original path, generation and open state, then commits cancellation and deduplication together. A prior answer prevents cancellation. A committed cancellation prevents a later reply. The sender waits for authenticated success or duplicate confirmation. A pending change is never proof of cancellation.
 
 #### Optional extension to §8.1 — later expiry
 
@@ -697,6 +703,7 @@ InfoSnapshotV2 = {
  ? 14: CertEpochV2,
  ? 15: Nonce16,              ; in_reply_to (REQUIRED on query replies; FORBIDDEN on put)
  ? 16: [0*32 {1: MailboxIdV2, 2: tstr .size (1..128), 3: uint}], ; standby
+ ? 17: 1, ; durable requests and cancellation
 }
 ```
 

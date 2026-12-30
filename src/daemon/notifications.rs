@@ -322,8 +322,15 @@ impl Worker {
                 .is_some_and(|(due, _)| *due <= tokio::time::Instant::now())
             {
                 let (_, notice) = wake.take().unwrap();
-                if let (Some(gui), Native::Codex(home, _)) = (&self.desktop, &self.adapter) {
-                    crate::adapters::wake::attempt(&db, home, gui, self.target, notice).await;
+                if let (Some(gui), Native::Codex(home, _)) = (&self.desktop, &self.adapter)
+                    && crate::adapters::wake::attempt(&db, home, gui, self.target, &notice, false)
+                        .await
+                        == crate::adapters::wake::Decision::WaitForIdle
+                {
+                    wake = Some((
+                        tokio::time::Instant::now() + Duration::from_secs(60),
+                        notice,
+                    ));
                 }
             }
             let recipient = self.recipient.clone();
@@ -362,11 +369,7 @@ impl Worker {
                 .submit(&self.bin, self.target, &n, &self.hint, Some(&db))
                 .await;
             #[cfg(windows)]
-            let ticket = self.desktop.as_ref().map(|_| Notice {
-                recipient: n.recipient.clone(),
-                request_id: n.request_id.clone(),
-                kind: n.kind.clone(),
-            });
+            let ticket = self.desktop.as_ref().map(|_| n.clone());
             let app_name = match self.adapter {
                 Native::Codex(..) => "codex",
                 Native::AgentProfile(..) | Native::Antigravity(..) => "antigravity",
@@ -431,8 +434,20 @@ async fn run_dynamic(adapters: Vec<DynamicAdapter>, db: Shared) -> Result<(), St
                 .filter_map(|(k, (due, _, _, _, _))| (*due <= now).then_some(k.clone()))
                 .collect();
             for k in due_keys {
-                if let Some((_, notice, home, gui, target)) = wakes.remove(&k) {
-                    crate::adapters::wake::attempt(&db, &home, &gui, target, notice).await;
+                if let Some((_, notice, home, gui, target)) = wakes.remove(&k)
+                    && crate::adapters::wake::attempt(&db, &home, &gui, target, &notice, true).await
+                        == crate::adapters::wake::Decision::WaitForIdle
+                {
+                    wakes.insert(
+                        k,
+                        (
+                            tokio::time::Instant::now() + Duration::from_secs(60),
+                            notice,
+                            home,
+                            gui,
+                            target,
+                        ),
+                    );
                 }
             }
         }
@@ -440,8 +455,8 @@ async fn run_dynamic(adapters: Vec<DynamicAdapter>, db: Shared) -> Result<(), St
         let active_set: BTreeSet<String> = targets.iter().map(|(s, _, _)| s.clone()).collect();
         previous.retain(|k, _| active_set.contains(k));
         next_due.retain(|k, _| active_set.contains(k));
-        #[cfg(windows)]
-        wakes.retain(|k, _| active_set.contains(k));
+        // Sleeping seats disappear from native_targets once the notice is queued.
+        // Revalidate the binding at wake time independently of pending submissions.
 
         for (session, app, tid) in targets {
             let Some(adapter) = map.get(&app) else {
@@ -474,15 +489,9 @@ async fn run_dynamic(adapters: Vec<DynamicAdapter>, db: Shared) -> Result<(), St
                 .await;
             #[cfg(windows)]
             let wake_info = match (&adapter.desktop, &adapter.adapter) {
-                (Some(gui), Native::Codex(home, _)) => Some((
-                    home.clone(),
-                    gui.clone(),
-                    Notice {
-                        recipient: notice.recipient.clone(),
-                        request_id: notice.request_id.clone(),
-                        kind: notice.kind.clone(),
-                    },
-                )),
+                (Some(gui), Native::Codex(home, _)) => {
+                    Some((home.clone(), gui.clone(), notice.clone()))
+                }
                 _ => None,
             };
             let app_name = app.clone();

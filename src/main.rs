@@ -67,7 +67,7 @@ impl Backend {
 }
 
 type Database = Store<fn() -> i64>;
-const USAGE: &str = "un-agent-link --config FILE [--machine NAME --app APP --session UUID] [--role LABEL] list | announce TEXT [--thread UUID]|--clear | notifications [on|off] | ask [--ttl SECONDS] [--retry-key KEY] TO [TEXT] | inbox | ack ID | diagnose [ID] | recover ID | db-check | attention | extend ID UNTIL | progress-get ID | artifact-list ID | artifact-get ID NAME [OFFSET LENGTH] | artifact-send ID NAME | operator status|pause|update-check|resume-update CHECKPOINT|freeze|thaw|resume|handoff|job-bind|job-event|job-retire|unresolved [AFTER] | reply ID [TEXT] | get ID [--wait SECONDS] [--compact] | mcp | claude-monitor | claude-rewake | daemon | session-keygen | app-keygen | app-run COMMAND [ARG ...]";
+const USAGE: &str = "un-agent-link --config FILE [--machine NAME --app APP --session UUID] [--role LABEL] list | announce TEXT [--thread UUID]|--clear | notifications [on|off] | ask [--ttl SECONDS] [--retry-key KEY] TO [TEXT] | inbox | ack ID | diagnose [ID] | recover ID | db-check | attention | cancel ID | extend ID UNTIL | progress-get ID | artifact-list ID | artifact-get ID NAME [OFFSET LENGTH] | artifact-send ID NAME | operator status|pause|update-check|resume-update CHECKPOINT|freeze|thaw|resume|handoff|job-bind|job-event|job-retire|unresolved [AFTER] | reply ID [TEXT] | get ID [--wait SECONDS] [--compact] | mcp | claude-monitor | claude-rewake | daemon | session-keygen | app-keygen | app-run COMMAND [ARG ...]";
 
 /// Optional compatibility checks in a dedicated client. These fields never
 /// select a signing key and are never forwarded to IPC or directory peers.

@@ -3280,13 +3280,17 @@ impl V2Store {
         req: AskRetryRequest<'_>,
         accepted: bool,
     ) -> Result<RetryOutcome> {
-        if req.ttl_secs == 0 || req.ttl_secs > MAX_CONSULTATION_TTL_SECS {
+        let durable = req.ttl_secs == un_agent_link_protocol::UNTIL_CLOSED;
+        if !durable && (req.ttl_secs == 0 || req.ttl_secs > MAX_CONSULTATION_TTL_SECS) {
             return Err(V2StoreError::InvalidInput("ttl_secs out of bounds"));
         }
-        let expires_at = req
-            .now_unix
-            .checked_add(req.ttl_secs)
-            .ok_or(V2StoreError::InvalidInput("expires_at overflow"))?;
+        let expires_at = if durable {
+            un_agent_link_protocol::UNTIL_CLOSED
+        } else {
+            req.now_unix
+                .checked_add(req.ttl_secs)
+                .ok_or(V2StoreError::InvalidInput("expires_at overflow"))?
+        };
         let deliver = DeliverV2 {
             kind: DeliverKind::Ask,
             transfer_id: req.transfer_id,
@@ -3608,7 +3612,7 @@ impl V2Store {
                     ],
                 )?;
             }
-            DeliverKind::Extend => {
+            DeliverKind::Extend | DeliverKind::Cancel => {
                 if !allowed_local_mailboxes.contains(deliver.to_mailbox_id.as_str()) {
                     return Ok(DeliverApplyOutcome::MailboxNotFound);
                 }
@@ -6204,6 +6208,10 @@ impl V2Store {
                 "DELETE FROM transfer_dedup WHERE asker_node = ?1 AND request_id = ?2",
                 params![asker, rid],
             )?;
+            if asker == self.local_node.as_str() {
+                tx.execute("DELETE FROM retry_keys WHERE request_id=? AND operation='ask' AND expires_at=?",
+                    params![rid,un_agent_link_protocol::UNTIL_CLOSED])?;
+            }
             report.pruned_consultations += tx.execute(
                 "DELETE FROM consultations WHERE asker_node = ?1 AND request_id = ?2",
                 params![asker, rid],

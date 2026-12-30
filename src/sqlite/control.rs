@@ -222,7 +222,9 @@ fn report(db: &Connection, now: i64, mode: &str) -> Result<Value> {
         rusqlite::params![now,stall_cutoff,crate::LIFETIME.as_secs() as i64],
         |r| r.get(0),
     )?;
-    let expired = count("SELECT count(*) FROM consultations WHERE expires<=? AND answer IS NULL")?;
+    let expired = count(
+        "SELECT count(*) FROM consultations WHERE expires>0 AND expires<=? AND answer IS NULL",
+    )?;
     let unread = count(
         "SELECT count(*) FROM outbox JOIN consultations ON id=request_id
         WHERE kind='reply' AND state!='fetched' AND expires<=?",
@@ -250,13 +252,13 @@ fn unresolved(
         return Err(StoreError::Conflict);
     }
     let mut stmt = db.prepare(
-        "SELECT c.rowid,c.id,c.expires,c.answer IS NULL,
+        "SELECT c.rowid,c.id,c.expires,c.expires>0 AND c.answer IS NULL,
            EXISTS(SELECT 1 FROM outbox WHERE request_id=c.id AND kind='reply' AND state!='fetched'),
            EXISTS(SELECT 1 FROM transfers WHERE request_id=c.id AND delivered=0),
            EXISTS(SELECT 1 FROM outbox WHERE request_id=c.id AND state='uncertain'),
            c.sender,c.dest
          FROM consultations c WHERE c.rowid>? AND
-           (c.answer IS NULL OR EXISTS(SELECT 1 FROM outbox WHERE request_id=c.id
+           ((c.expires>0 AND c.answer IS NULL) OR EXISTS(SELECT 1 FROM outbox WHERE request_id=c.id
                AND ((kind='reply' AND state!='fetched') OR state='uncertain'))
             OR EXISTS(SELECT 1 FROM transfers WHERE request_id=c.id AND delivered=0))
          ORDER BY c.rowid LIMIT 101",
@@ -274,7 +276,7 @@ fn unresolved(
         let expires: i64 = row.get(2)?;
         let missing = |address: String| address.starts_with('~') && !live.contains(&address);
         entries.push(json!({
-            "id":row.get::<_,String>(1)?,"expires":expires,"expired":expires<=now,
+            "id":row.get::<_,String>(1)?,"expires":expires,"expired":expires>0 && expires<=now,"cancelled":expires<=0,
             "unanswered":row.get::<_,bool>(3)?,"unread_reply":row.get::<_,bool>(4)?,
             "pending_transfer":row.get::<_,bool>(5)?,"uncertain":row.get::<_,bool>(6)?,
             "sender_not_registered":missing(row.get(7)?),"recipient_not_registered":missing(row.get(8)?)

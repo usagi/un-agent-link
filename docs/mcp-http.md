@@ -137,6 +137,7 @@ Precedence on every tool call (strictly within the current MCP session):
 ### 4.4 SSE Policy & Durable `retry_key` Contract
 
 - SSE push notifications are **advisory only**; authoritative state is always retrieved via `inbox` / `result` (CLI equivalent: `result --wait --compact`). Closing a long-poll `result` cancels only the wait.
+- Omit `ttl_secs` on compatible nodes to keep requests open until answered or cancelled. A remote target without a current capability advertisement requires an explicit 1–14400 second lifetime. A durable request has `expires_at: null`. In the original sending slot call `cancel` with `request_id` after delivery. Check `result` for `cancelled` or an earlier answer before proceeding.
 - Call `extend` in the original sending session with `request_id` and absolute Unix seconds `until`. Only a delivered, unanswered request can be extended before expiry, up to four hours from creation. For a remote change, `pending` includes the previous `expires_at` and `requested_until`. Repeat the same target to check for `confirmed`. An acknowledgement may be lost. Reconcile the current deadline on both hosts before retrying work.
 - Mutating `ask` calls SHOULD supply `retry_key`, persisted in the same SQLite transaction as the consultation and outbox keyed by `(profile, agent, operation, retry_key)`:
   - Stores `{ request_fingerprint, request_id, transfer_id, state, original_result, expires_at }`.

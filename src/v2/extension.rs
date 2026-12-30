@@ -22,13 +22,21 @@ pub(super) struct Extension {
 impl Extension {
     pub fn delivery(self, request_id: RequestId, transfer_id: [u8; 16]) -> Option<DeliverV2> {
         Some(DeliverV2 {
-            kind: DeliverKind::Extend,
+            kind: if self.until == 0 {
+                DeliverKind::Cancel
+            } else {
+                DeliverKind::Extend
+            },
             transfer_id,
             request_id,
             from_mailbox_id: MailboxId::parse(&self.origin).ok()?,
             to_mailbox_id: MailboxId::parse(&self.recipient).ok()?,
             body_utf8: format!("{}:{}", self.extend_generation, self.previous),
-            consultation_expires_at: self.until,
+            consultation_expires_at: if self.until == 0 {
+                self.previous
+            } else {
+                self.until
+            },
             from_banner: None,
         })
     }
@@ -41,6 +49,12 @@ pub(super) fn commit(
     e: &Extension,
     now: u64,
 ) -> rusqlite::Result<bool> {
+    if e.until == 0 {
+        return Ok(db.execute("UPDATE consultations SET state='cancelled',expires_at=?1 WHERE asker_node=?2 AND request_id=?3
+            AND lower(hex(ask_transfer_id))=?4 AND expires_at=?5 AND state='open'
+            AND from_mailbox_id=?6 AND to_mailbox_id=?7",
+            params![now,node,id,e.extend_generation,e.previous,e.origin,e.recipient])? == 1);
+    }
     let changed = db.execute(
         "UPDATE consultations SET expires_at=?1 WHERE asker_node=?2 AND request_id=?3
         AND lower(hex(ask_transfer_id))=?4 AND expires_at=?5 AND expires_at>?6 AND state='open'
@@ -66,7 +80,29 @@ pub(super) fn commit(
 }
 
 impl V2Store {
+    pub(crate) fn cancel_request(
+        &mut self,
+        actor: &MailboxId,
+        id: &RequestId,
+        now: u64,
+    ) -> Result<Value, &'static str> {
+        self.change_request(actor, id, 0, now)
+    }
+
     pub(crate) fn extend_request(
+        &mut self,
+        actor: &MailboxId,
+        id: &RequestId,
+        until: u64,
+        now: u64,
+    ) -> Result<Value, &'static str> {
+        if until == 0 {
+            return Err("expected positive deadline");
+        }
+        self.change_request(actor, id, until, now)
+    }
+
+    fn change_request(
         &mut self,
         actor: &MailboxId,
         id: &RequestId,
@@ -85,10 +121,16 @@ impl V2Store {
         {
             return Err("open delivered request required");
         }
-        if until == c.expires_at {
+        if until == 0 && c.expires_at != un_agent_link_protocol::UNTIL_CLOSED {
+            return Err("cancel requires a request without a deadline");
+        }
+        if until == c.expires_at && until != un_agent_link_protocol::UNTIL_CLOSED {
             return Ok(json!({"status":"confirmed","expires_at":until}));
         }
-        if until < c.expires_at || until > c.created_at.saturating_add(MAX_CONSULTATION_TTL_SECS) {
+        if until != 0
+            && (until < c.expires_at
+                || until > c.created_at.saturating_add(MAX_CONSULTATION_TTL_SECS))
+        {
             return Err("new expiry must be later and within four hours of creation");
         }
         let e = Extension {
@@ -115,7 +157,7 @@ impl V2Store {
                 && state != "delivered"
             {
                 if state == "failed" {
-                    return Err("extension unconfirmed; reconcile with recipient");
+                    return Err("change unconfirmed; reconcile with recipient");
                 }
                 if target != until {
                     return Err("another extension is pending");
@@ -131,6 +173,11 @@ impl V2Store {
             }
         }
         tx.commit().map_err(|_| "storage error")?;
+        if until == 0 {
+            return Ok(
+                json!({"status":if local {"cancelled"} else {"pending"},"request_id":id.as_str()}),
+            );
+        }
         Ok(if local {
             json!({"status":"confirmed","expires_at":until})
         } else {
@@ -155,6 +202,18 @@ pub(super) fn accept(
     let Ok(previous) = prior.parse::<u64>() else {
         return Ok(false);
     };
+    if d.kind == DeliverKind::Cancel {
+        if previous != un_agent_link_protocol::UNTIL_CLOSED
+            || d.consultation_expires_at != previous
+            || prior != previous.to_string()
+            || previous <= now
+        {
+            return Ok(false);
+        }
+        return Ok(db.execute("UPDATE consultations SET state='cancelled',expires_at=?1 WHERE asker_node=?2 AND request_id=?3 AND target_node=?4
+            AND from_mailbox_id=?5 AND to_mailbox_id=?6 AND lower(hex(ask_transfer_id))=?7 AND expires_at=?8 AND state='open'",
+            params![now,sender,d.request_id.as_str(),target,d.from_mailbox_id.as_str(),d.to_mailbox_id.as_str(),generation,previous])?==1);
+    }
     if generation.len() != 32
         || prior != previous.to_string()
         || previous <= now
@@ -209,5 +268,138 @@ mod tests {
         assert!(!check(&bad));
         assert!(check(&d));
         assert!(!check(&d));
+    }
+    #[test]
+    fn durable_delivery_survives_restart_and_serializes_cancel_with_reply() {
+        use crate::v2::store::{AskRetryRequest, DeliverApplyOutcome};
+        use un_agent_link_protocol::{
+            UNTIL_CLOSED,
+            identity::{ClusterId, NodeName},
+            state::DaemonTrustState,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let oak = NodeName::parse("oak").unwrap();
+        let ash = NodeName::parse("ash").unwrap();
+        let open = |node: &NodeName| {
+            let root = dir.path().join(node.as_str());
+            let mut s = V2Store::open(
+                root.join("v2.sqlite3"),
+                root.join("floor"),
+                ClusterId([7; 16]),
+                node.clone(),
+                [1; 32],
+                DaemonTrustState::Healthy,
+            )
+            .unwrap();
+            s.mark_initialized().unwrap();
+            s
+        };
+        let mut a = open(&oak);
+        let mut b = open(&ash);
+        let from = MailboxId::parse("codex").unwrap();
+        let to = MailboxId::parse("claude").unwrap();
+        let mailboxes = std::collections::BTreeSet::from([to.as_str().to_string()]);
+        let later = 100 + 86400;
+        for i in 1..=2 {
+            let id = RequestId::parse(&format!("{i:032x}")).unwrap();
+            let ask = DeliverV2 {
+                kind: DeliverKind::Ask,
+                transfer_id: [i; 16],
+                request_id: id.clone(),
+                from_mailbox_id: from.clone(),
+                to_mailbox_id: to.clone(),
+                body_utf8: "review".into(),
+                consultation_expires_at: UNTIL_CLOSED,
+                from_banner: None,
+            };
+            a.create_local_ask_with_retry(AskRetryRequest {
+                profile: "test",
+                agent: "codex",
+                retry_key: Some(id.as_str()),
+                request_id: &id,
+                transfer_id: ask.transfer_id,
+                target_node: &ash,
+                from_mailbox_id: &from,
+                to_mailbox_id: &to,
+                body_utf8: "review",
+                from_banner: None,
+                ttl_secs: UNTIL_CLOSED,
+                now_unix: 100,
+            })
+            .unwrap();
+            let item = a.claim_due_outbox(1, 100).unwrap().remove(0);
+            assert_eq!(
+                b.apply_inbound_deliver(&oak, &ash, &ask, &mailboxes, 100, 100)
+                    .unwrap(),
+                DeliverApplyOutcome::Applied
+            );
+            a.mark_outbox_delivered(item.id, item.attempts, 101)
+                .unwrap();
+            drop(b);
+            b = open(&ash);
+            assert_eq!(b.list_inbox_for_mailbox(&to, later).unwrap().len(), 1);
+            assert_eq!(
+                b.apply_inbound_deliver(&oak, &ash, &ask, &mailboxes, later, later)
+                    .unwrap(),
+                DeliverApplyOutcome::Duplicate
+            );
+            assert!(a.cancel_request(&to, &id, later).is_err());
+            assert_eq!(
+                a.cancel_request(&from, &id, later).unwrap()["status"],
+                "pending"
+            );
+            assert_eq!(
+                a.cancel_request(&from, &id, later).unwrap()["status"],
+                "pending"
+            );
+            let mut items = a.claim_due_outbox(5, later).unwrap();
+            assert_eq!(items.len(), 1);
+            let item = items.pop().unwrap();
+            let change: Extension = serde_json::from_str(&item.payload_json).unwrap();
+            let wire = change
+                .delivery(id.clone(), item.transfer_id.unwrap())
+                .unwrap();
+            let cancel = DeliverV2::decode(&wire.encode().unwrap()).unwrap();
+            let mut wrong = cancel.clone();
+            wrong.body_utf8 = format!("{}:{}", "0".repeat(32), UNTIL_CLOSED);
+            assert_eq!(
+                b.apply_inbound_deliver(&oak, &ash, &wrong, &mailboxes, later, later)
+                    .unwrap(),
+                DeliverApplyOutcome::Closed
+            );
+            if i == 2 {
+                b.reply_local_consultation(&to, &oak, &id, "done", [7; 16], later)
+                    .unwrap();
+                assert_eq!(
+                    b.apply_inbound_deliver(&oak, &ash, &cancel, &mailboxes, later, later)
+                        .unwrap(),
+                    DeliverApplyOutcome::Closed
+                );
+            } else {
+                assert_eq!(
+                    b.apply_inbound_deliver(&oak, &ash, &cancel, &mailboxes, later, later)
+                        .unwrap(),
+                    DeliverApplyOutcome::Applied
+                );
+                assert_eq!(
+                    b.apply_inbound_deliver(&oak, &ash, &cancel, &mailboxes, later, later)
+                        .unwrap(),
+                    DeliverApplyOutcome::Duplicate
+                );
+                assert!(
+                    b.reply_local_consultation(&to, &oak, &id, "late", [7; 16], later)
+                        .is_err()
+                );
+                assert!(
+                    a.mark_outbox_delivered(item.id, item.attempts, later)
+                        .unwrap()
+                );
+                assert_eq!(
+                    a.get_consultation(&oak, &id).unwrap().unwrap().state,
+                    ConsultationState::Cancelled
+                );
+            }
+            assert!(b.list_inbox_for_mailbox(&to, later).unwrap().is_empty());
+        }
     }
 }

@@ -41,7 +41,7 @@ flowchart LR
 
 ## Key Features
 
-- **Offline intake for a conversation** — Enable `standby` in signed v2 stdio MCP to let the running node hold requests while a chat is closed. Reconnect with the same conversation UUID and check `inbox` before expiry. [Setup and withdrawal](docs/manual.en.md)
+- **Offline intake for a conversation** — Enable `standby` in signed v2 stdio MCP to let the running node hold requests while a chat is closed. On compatible nodes, requests without deadlines stay open until answered or cancelled. Reconnect with the same conversation UUID and check `inbox`. [Setup and withdrawal](docs/manual.en.md)
 
 - **Zero-ceremony LAN mesh**: Shared Ed25519 cluster CA + Zenoh multicast scouting. No static IPs, port-forwarding matrices, SSH tunnels, or external routers required.
 - **6-digit invite or one-click approval**: Add a second or tenth device with a short-lived invite code (`invite` / `join CODE`), or let devices wait and approve them with one click (`scan` / `approve`).

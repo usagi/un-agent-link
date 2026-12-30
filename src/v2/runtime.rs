@@ -713,7 +713,7 @@ impl V2DaemonRuntime {
         let kind = match kind {
             DeliverKind::Ask => "ask",
             DeliverKind::Reply => "reply",
-            DeliverKind::Receipt | DeliverKind::Extend => return,
+            DeliverKind::Receipt | DeliverKind::Extend | DeliverKind::Cancel => return,
         };
         let msg = serde_json::json!({
             "event": kind,
@@ -805,6 +805,12 @@ impl V2DaemonRuntime {
             }
         }
         (expired, recheck)
+    }
+
+    pub(crate) fn supports_durable(&self, target: &NodeName, now: u64) -> bool {
+        self.verified_snapshots(now)
+            .iter()
+            .any(|(node, snapshot, _)| node == target && snapshot.durable_requests)
     }
 
     pub(crate) fn verified_snapshots(&self, now: u64) -> Vec<(NodeName, InfoSnapshotV2, Labels)> {
@@ -984,6 +990,7 @@ impl V2DaemonRuntime {
         };
         (
             InfoSnapshotV2 {
+                durable_requests: true,
                 standby: if self.allows_outbound(Purpose::Deliver) {
                     self.standby
                         .read()

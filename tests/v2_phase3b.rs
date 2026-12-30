@@ -606,6 +606,11 @@ async fn slot_multiplexing_retry_key_saved_sessions_and_bounded_artifacts() {
     assert!(saved_raw.contains("slot-one"));
     assert!(saved_raw.contains("slot-two"));
 
+    let (_,unsupported)=call_tool(port,"/mcp/claude",tok_claude.as_str(),&sid,"ask",
+        json!({"as_session":slot2,"target_node":"beta","to_mailbox":"codex","body":"hello world","retry_key":"mcp-rk-1"})).await;
+    assert_eq!(unsupported["isError"], true);
+    assert!(unsupported.to_string().contains("durable requests"));
+
     // Ask with retry_key, DELETE session, re-initialize, retry ask -> returns original request_id.
     let (_, ask1) = call_tool(
         port,
@@ -616,6 +621,7 @@ async fn slot_multiplexing_retry_key_saved_sessions_and_bounded_artifacts() {
         json!({
             "as_session": slot2,
             "target_node": "beta",
+            "ttl_secs": 1800,
             "to_mailbox": "codex",
             "body": "hello world",
             "retry_key": "mcp-rk-1"
@@ -656,6 +662,7 @@ async fn slot_multiplexing_retry_key_saved_sessions_and_bounded_artifacts() {
         "ask",
         json!({
             "target_node": "beta",
+            "ttl_secs": 1800,
             "to_mailbox": "codex",
             "body": "hello world",
             "retry_key": "mcp-rk-1"
@@ -687,6 +694,7 @@ async fn slot_multiplexing_retry_key_saved_sessions_and_bounded_artifacts() {
         "ask",
         json!({
             "target_node": "beta",
+            "ttl_secs": 1800,
             "to_mailbox": "codex",
             "body": "mutated",
             "retry_key": "mcp-rk-1"
@@ -705,6 +713,7 @@ async fn slot_multiplexing_retry_key_saved_sessions_and_bounded_artifacts() {
         "ask",
         json!({
             "target_node": "beta",
+            "ttl_secs": 1800,
             "to_mailbox": "codex",
             "body": "owned by sid2"
         }),
@@ -1417,6 +1426,7 @@ async fn server_enforces_profile_port_slot_isolation_input_schema_noclobber_and_
         "ask",
         json!({
             "target_node": "beta",
+            "ttl_secs": 1800,
             "to_mailbox": "codex",
             "body": "owned by slot 1"
         }),
@@ -1601,6 +1611,7 @@ async fn strict_http_parser_thread_id_banner_clear_slot_cap_and_inline_toml() {
         "ask",
         json!({
             "target_node": "beta",
+            "ttl_secs": 1800,
             "to_mailbox": "~codex/00000001",
             "body": "hello"
         }),
@@ -1910,7 +1921,7 @@ async fn explicit_resume_is_exclusive_and_restores_only_the_bound_default_slot()
         &token,
         sid,
         "ask",
-        json!({"target_node":"beta","to_mailbox":"codex","body":"synthetic","retry_key":"resume"}),
+        json!({"target_node":"beta","ttl_secs":1800,"to_mailbox":"codex","body":"synthetic","retry_key":"resume"}),
     )
     .await;
     let request = json!({"request_id":ask["structuredContent"]["request_id"]});

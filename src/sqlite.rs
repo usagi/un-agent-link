@@ -46,6 +46,7 @@ pub struct Entry {
     pub id: String,
     pub sender: String,
     pub body: String,
+    #[serde(serialize_with = "visible_deadline")]
     pub expires: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acknowledged: Option<bool>,
@@ -66,7 +67,7 @@ pub struct Record {
     pub progress: Option<directory::ProgressNote>,
 }
 
-#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Notice {
     pub request_id: String,
@@ -84,6 +85,15 @@ pub struct Store<F> {
     clock: F,
     local: BTreeSet<String>,
     directory: directory::Directory,
+}
+
+fn visible_deadline<S: serde::Serializer>(
+    value: &i64,
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    (*value != un_agent_link_protocol::UNTIL_CLOSED as i64)
+        .then_some(*value)
+        .serialize(s)
 }
 
 fn entry(row: &rusqlite::Row<'_>, now: i64) -> rusqlite::Result<Entry> {
@@ -241,7 +251,7 @@ impl<F: Fn() -> i64> Store<F> {
                 text,
                 key,
                 selected,
-                ttl_secs.unwrap_or(LIFETIME.as_secs()),
+                ttl_secs.unwrap_or(un_agent_link_protocol::UNTIL_CLOSED),
             );
         }
         if ttl_secs.is_some() {
@@ -305,6 +315,7 @@ impl<F: Fn() -> i64> Store<F> {
 
     pub fn inbox(&mut self, actor: &str) -> Result<Vec<Entry>> {
         self.participants(actor)?;
+        let trace = self.attention;
         self.write(|db, now| {
             let mut stmt = db.prepare(
                 "SELECT id,sender,body,expires,state='fetched' FROM consultations
@@ -318,6 +329,11 @@ impl<F: Fn() -> i64> Store<F> {
                     Ok(e)
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            if trace && !entries.is_empty() {
+                db.execute("UPDATE attention.ask_timing SET first_listed=?1 WHERE first_listed IS NULL
+                    AND id IN (SELECT id FROM consultations JOIN outbox ON request_id=id AND kind='ask'
+                    WHERE dest=?2 AND answer IS NULL AND expires>?1)",params![now,actor])?;
+            }
             Ok(entries)
         })
     }
@@ -401,6 +417,9 @@ impl<F: Fn() -> i64> Store<F> {
                 )
                 .optional()?
                 .ok_or(Error::Unavailable)?;
+            if record.question.expires <= 0 {
+                return Err(StoreError::Exchange("request cancelled"));
+            }
             if record.answer.is_none() && record.question.expires <= now {
                 return Err(StoreError::Exchange("request expired without an answer; do not retry automatically"));
             }

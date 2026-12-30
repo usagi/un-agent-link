@@ -2917,6 +2917,22 @@ esac
         let inbox = receiver.call_tool_rows(21, "inbox", json!({"as_session":tid}));
         assert_eq!(inbox.len(), 1);
         assert_eq!(inbox[0]["id"], quiet);
+        let q = json!({"as_session":sender,"request_id":quiet});
+        let diag = peer.call_tool(401, "diagnose", q.clone());
+        assert_eq!(diag["request"]["until_closed"], true);
+        assert!(diag["request"]["expires_at"].is_null());
+        assert_eq!(
+            peer.call_tool(402, "cancel", q.clone())["status"],
+            "cancelled"
+        );
+        assert!(
+            receiver
+                .call_tool_rows(403, "inbox", json!({"as_session":tid}))
+                .is_empty()
+        );
+        let diag = peer.call_tool(404, "diagnose", q);
+        assert_eq!(diag["request"]["request_state"], "cancelled");
+        assert_eq!(diag["request"]["expired"], false);
         std::thread::sleep(Duration::from_millis(2100));
         if let Some((_m, rx)) = monitor {
             assert!(rx.try_recv().is_err());

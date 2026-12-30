@@ -94,14 +94,23 @@ impl<F: Fn() -> i64> Store<F> {
     }
 
     fn finish_notice(&mut self, notice: &Notice, state: &str) -> Result<bool> {
-        self.write(|db, _| {
-            Ok(db.execute(
+        let trace = self.attention && state == "queued" && notice.kind == "ask";
+        self.write(|db, now| {
+            let updated = db.execute(
                 "UPDATE outbox SET state=?1
                  WHERE request_id=?2 AND kind=?3 AND state='uncertain'
                    AND EXISTS(SELECT 1 FROM consultations WHERE id=?2
                      AND CASE ?3 WHEN 'ask' THEN dest ELSE sender END=?4)",
                 params![state, notice.request_id, notice.kind, notice.recipient],
-            )? == 1)
+            )? == 1;
+            if updated && trace {
+                db.execute(
+                    "INSERT INTO attention.ask_timing(id,queued) VALUES(?,?)
+                     ON CONFLICT(id) DO UPDATE SET queued=excluded.queued",
+                    params![notice.request_id, now],
+                )?;
+            }
+            Ok(updated)
         })
     }
 
@@ -138,6 +147,19 @@ impl<F: Fn() -> i64> Store<F> {
     pub fn wake_allowed(&mut self, n: &Notice) -> Result<bool> {
         self.notice_current(n, "queued", 15)
     }
+    pub fn native_wake_allowed(&mut self, notice: &Notice, target: &str) -> Result<bool> {
+        if !self.wake_allowed(notice)? {
+            return Ok(false);
+        }
+        let actor = &notice.recipient;
+        let current = if self.local.contains(actor) {
+            self.local_target(actor)
+        } else {
+            self.directory.standby_native.get(actor).map(String::as_str)
+        };
+        Ok(current == Some(target))
+    }
+
     pub fn reservation_current(&mut self, n: &Notice) -> Result<bool> {
         self.notice_current(n, "uncertain", 0)
     }

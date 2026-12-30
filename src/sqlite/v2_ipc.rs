@@ -557,10 +557,28 @@ impl<F: Fn() -> i64> Store<F> {
         let now = (self.clock)();
         let local = self.node_name().to_owned();
         let s = rt.store.lock().map_err(|_| StoreError::Conflict)?;
-        let mut query=s.db.prepare("SELECT asker_node,request_id,target_node,from_mailbox_id,to_mailbox_id,body_utf8,expires_at,answer_utf8,ask_transfer_id,created_at FROM consultations WHERE expires_at>? AND state IN ('open','answered') ORDER BY created_at,request_id")?;
+        let mut query=s.db.prepare("SELECT asker_node,request_id,target_node,from_mailbox_id,to_mailbox_id,body_utf8,expires_at,answer_utf8,ask_transfer_id,created_at,answered_at FROM consultations WHERE expires_at>? AND state IN ('open','answered') ORDER BY created_at,request_id")?;
         let mut rows = query.query([now])?;
         let tx = self.db.transaction()?;
         tx.execute("DELETE FROM projected_times WHERE NOT EXISTS(SELECT 1 FROM consultations WHERE id=projected_times.id AND expires>?)",[now])?;
+        // Match the original transfer, even if another sender reused the wire ID.
+        let mut cancelled=s.db.prepare("SELECT asker_node,request_id,ask_transfer_id,from_mailbox_id,expires_at FROM consultations WHERE state='cancelled'")?;
+        let mut closed = cancelled.query([])?;
+        while let Some(row) = closed.next()? {
+            let asker: String = row.get(0)?;
+            let sender = address(&asker, &row.get::<_, String>(3)?);
+            let key = format!(
+                "v2:{asker}:{}:{}:{}",
+                row.get::<_, String>(1)?,
+                to_lower_hex(&row.get::<_, Vec<u8>>(2)?),
+                un_agent_link_protocol::UNTIL_CLOSED
+            );
+            tx.execute(
+                // Negative closure time keeps cancellation distinct from expiry in the legacy journal.
+                "UPDATE consultations SET expires=-? WHERE sender=? AND retry_key=? AND expires>0",
+                params![row.get::<_, i64>(4)?, sender, key],
+            )?;
+        }
         let mut hooks = Vec::new();
         let mut overflow = false;
         let mut enqueue = |event| {
@@ -603,6 +621,12 @@ impl<F: Fn() -> i64> Store<F> {
             if !matches {
                 return Err(StoreError::Conflict);
             }
+            if self.attention && inserted > 0 {
+                tx.execute(
+                    "INSERT INTO attention.ask_timing(id,created) VALUES(?,?)",
+                    params![id, r.get::<_, i64>(9)?],
+                )?;
+            }
             if inserted == 0 {
                 tx.execute(
                     "UPDATE consultations SET retry_key=? WHERE id=? AND retry_key IS NULL",
@@ -610,10 +634,19 @@ impl<F: Fn() -> i64> Store<F> {
                 )?;
             }
             if answer.is_some() {
-                tx.execute(
+                let changed = tx.execute(
                     "UPDATE consultations SET answer=? WHERE id=? AND answer IS NULL",
                     params![answer, id],
                 )?;
+                if self.attention
+                    && (inserted > 0 || changed > 0)
+                    && expires == un_agent_link_protocol::UNTIL_CLOSED as i64
+                {
+                    tx.execute(
+                        "UPDATE attention.ask_timing SET answered=? WHERE id=?",
+                        params![r.get::<_, Option<i64>>(10)?, id],
+                    )?;
+                }
                 tx.execute("UPDATE outbox SET state='fetched' WHERE request_id=? AND kind='ask' AND state!='fetched'",[&id])?;
                 if outbound {
                     let first = tx.execute(
@@ -685,6 +718,15 @@ impl<F: Fn() -> i64> Store<F> {
         }
         let tid = random_bytes().map_err(|_| StoreError::Corrupt)?;
         let now = (self.clock)() as u64;
+        if ttl_secs == un_agent_link_protocol::UNTIL_CLOSED
+            && n != self.node_name()
+            && !rt.supports_durable(&target, now)
+            && !key.is_some_and(|k| self.has_retry_key(sender, k))
+        {
+            return Err(StoreError::Exchange(
+                "peer has not advertised durable requests; specify ttl_secs (1..14400) or update the peer",
+            ));
+        }
         let req = AskRetryRequest {
             profile: "signed-ipc",
             agent: sender,
@@ -877,11 +919,11 @@ impl<F: Fn() -> i64> Store<F> {
         }))
     }
 
-    pub(crate) fn extend(
+    pub(crate) fn change_deadline(
         &mut self,
         actor: &str,
         id: &str,
-        until: u64,
+        until: Option<u64>,
     ) -> Result<serde_json::Value> {
         self.participants(actor)?;
         if self.current_mode()? != "open" {
@@ -892,12 +934,15 @@ impl<F: Fn() -> i64> Store<F> {
             return Err(Error::Unavailable.into());
         }
         let rt = self.bridge.clone().ok_or(Error::Unavailable)?;
-        let v = rt
-            .store
-            .lock()
-            .map_err(|_| StoreError::Conflict)?
-            .extend_request(&owner, &request, until, (self.clock)() as u64)
-            .map_err(StoreError::Exchange)?;
+        let now = (self.clock)() as u64;
+        let v = {
+            let mut db = rt.store.lock().map_err(|_| StoreError::Conflict)?;
+            match until {
+                Some(t) => db.extend_request(&owner, &request, t, now),
+                None => db.cancel_request(&owner, &request, now),
+            }
+            .map_err(StoreError::Exchange)?
+        };
         self.project(&rt)?;
         Ok(v)
     }

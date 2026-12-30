@@ -124,6 +124,62 @@ fn make_runtime(dir: &tempfile::TempDir, sub: &str, id: DaemonIdentity) -> Arc<V
     ))
 }
 
+#[test]
+fn durable_ask_survives_delayed_inbox_and_is_purged_only_after_answer_retention() {
+    use std::cell::Cell;
+    use un_agent_link::sqlite::Store;
+    let dir = tempfile::tempdir().unwrap();
+    let ca = generate_ca(cluster_id(), NOW - 3600, NOW + 365 * 86400).unwrap();
+    let rt = make_runtime(&dir, "alpha", make_identity(&ca, "alpha", 1));
+    let now = Cell::new(NOW as i64);
+    let mut ipc = Store::open(
+        dir.path().join("ipc"),
+        ["alpha-codex", "alpha-claude"],
+        || now.get(),
+    )
+    .unwrap();
+    ipc.bind_profile(
+        "alpha",
+        &std::collections::BTreeMap::from([
+            ("alpha-codex".into(), "alpha".into()),
+            ("alpha-claude".into(), "alpha".into()),
+        ]),
+        &Default::default(),
+    )
+    .unwrap();
+    ipc.enable_attention(dir.path()).unwrap();
+    ipc.attach_v2(rt.clone()).unwrap();
+    let id = ipc
+        .ask("alpha-codex", "alpha-claude", "question", Some("single"))
+        .unwrap();
+    let n = ipc.claim_for("alpha-claude").unwrap().unwrap();
+    ipc.mark_queued(&n).unwrap();
+    now.set(NOW as i64 + 3600);
+    assert_eq!(ipc.inbox("alpha-claude").unwrap()[0].id, id);
+    let diag = ipc.diagnose("alpha-claude", Some(&id)).unwrap();
+    assert_eq!(diag["request"]["ask_queued_at"], NOW);
+    assert_eq!(diag["request"]["first_listed_at"], NOW + 3600);
+    assert_eq!(diag["request"]["notices"]["ask"], "queued");
+    ipc.ack("alpha-claude", &id).unwrap();
+    ipc.reply("alpha-claude", &id, "done").unwrap();
+    assert_eq!(
+        ipc.result("alpha-codex", &id).unwrap().answer.as_deref(),
+        Some("done")
+    );
+    assert_eq!(ipc.purge_older_than(now.get() + 1).unwrap(), 0);
+    rt.store
+        .lock()
+        .unwrap()
+        .prune_expired_records(
+            &ArtifactJournalConfig::new(dir.path().join("artifacts")),
+            NOW + 100000,
+            86400,
+        )
+        .unwrap();
+    assert_eq!(ipc.purge_older_than(now.get()).unwrap(), 0);
+    assert_eq!(ipc.purge_older_than(now.get() + 1).unwrap(), 1);
+}
+
 #[tokio::test]
 async fn expiry_during_certificate_lookup_prevents_payload_dispatch() {
     let dir = tempfile::tempdir().unwrap();

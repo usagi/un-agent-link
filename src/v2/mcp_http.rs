@@ -38,7 +38,7 @@ use un_agent_link_protocol::identity::{
     MailboxId, NodeName, RequestId, SafeFilename, to_lower_hex,
 };
 use un_agent_link_protocol::payloads::{ArtifactV2, ProgressV2};
-use un_agent_link_protocol::{DEFAULT_CONSULTATION_TTL_SECS, MAX_ARTIFACT_RAW_BYTES};
+use un_agent_link_protocol::{MAX_ARTIFACT_RAW_BYTES, UNTIL_CLOSED};
 use zeroize::Zeroizing;
 
 pub const DEFAULT_MCP_HTTP_PORT: u16 = 47890;
@@ -2094,6 +2094,13 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name":"cancel",
+            "description":"Cancel your delivered open request without a deadline. Pending is not confirmation.",
+            "inputSchema":{"type":"object","required":["request_id"],"properties":{
+                "request_id":{"type":"string"},"as_session":{"type":"string"},"thread_id":{"type":"string"}
+            }}
+        },
+        {
             "name":"extend",
             "description":"Original sender only. Extend open delivered request to Unix time until. Repeat identical time to check confirmation.",
             "inputSchema":{"type":"object","required":["request_id","until"],"properties":{
@@ -2229,7 +2236,7 @@ fn dispatch_tool(
         "inbox" => tool_inbox(shared, sid, args, now),
         "reply" => tool_reply(shared, sid, args, now),
         "result" => tool_result(shared, sid, args, now),
-        "extend" => {
+        "extend" | "cancel" => {
             let slot = {
                 let reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
                 match resolve_slot(&reg, sid, args) {
@@ -2241,16 +2248,21 @@ fn dispatch_tool(
                 args["request_id"]
                     .as_str()
                     .and_then(|v| RequestId::parse(v).ok()),
-                args["until"].as_u64(),
+                if name == "cancel" {
+                    Some(0)
+                } else {
+                    args["until"].as_u64()
+                },
             ) else {
                 return tool_err("request_id and until required");
             };
-            match shared
-                .store
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .extend_request(&slot.mailbox_id, &id, until, now)
-            {
+            let mut db = shared.store.lock().unwrap_or_else(|e| e.into_inner());
+            let result = if name == "cancel" {
+                db.cancel_request(&slot.mailbox_id, &id, now)
+            } else {
+                db.extend_request(&slot.mailbox_id, &id, until, now)
+            };
+            match result {
                 Ok(v) => tool_ok(v),
                 Err(e) => tool_err(e),
             }
@@ -2605,7 +2617,7 @@ fn tool_ask(
     };
     let retry_key = args.get("retry_key").and_then(Value::as_str);
     let ttl_secs = match args.get("ttl_secs") {
-        None => DEFAULT_CONSULTATION_TTL_SECS,
+        None => UNTIL_CLOSED,
         Some(v) => match v.as_u64() {
             Some(t @ 1..=un_agent_link_protocol::MAX_CONSULTATION_TTL_SECS) => t,
             _ => return tool_err("ttl_secs must be 1..14400"),
@@ -2637,6 +2649,22 @@ fn tool_ask(
             rt.ipc_claims(now)
                 .into_iter()
                 .map(|c| c.mailbox_id.as_str().to_owned()),
+        );
+    }
+    if ttl_secs == UNTIL_CLOSED
+        && shared
+            .store
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .local_node()
+            != &target_node
+        && !shared
+            .runtime
+            .as_ref()
+            .is_some_and(|rt| rt.supports_durable(&target_node, now))
+    {
+        return tool_err(
+            "peer has not advertised durable requests; specify ttl_secs (1..14400) or update the peer",
         );
     }
     let (local, res) = shared.with_live_mailboxes(fixed, now, |store, live| {
@@ -2696,7 +2724,7 @@ fn tool_ask(
             tool_ok(json!({
                 "request_id": request_id.as_str(),
                 "transfer_id_hex": to_lower_hex(&transfer_id),
-                "expires_at": expires_at,
+                "expires_at": (expires_at!=UNTIL_CLOSED).then_some(expires_at),
                 "delivery_state": delivery_state,
                 "replayed": false,
             }))
@@ -2706,7 +2734,10 @@ fn tool_ask(
             transfer_id,
             original_result_json,
         }) => {
-            let orig: Value = serde_json::from_str(&original_result_json).unwrap_or(json!({}));
+            let mut orig: Value = serde_json::from_str(&original_result_json).unwrap_or(json!({}));
+            if orig["expires_at"] == UNTIL_CLOSED {
+                orig["expires_at"] = Value::Null;
+            }
             tool_ok(json!({
                 "request_id": request_id.as_str(),
                 "transfer_id_hex": to_lower_hex(&transfer_id),
@@ -2787,7 +2818,7 @@ fn tool_inbox(shared: &SharedState, sid: &str, args: &Value, now: u64) -> Value 
                         "from_mailbox_id": c.from_mailbox_id.as_str(),
                         "from_banner": c.from_banner,
                         "body": c.body_utf8,
-                        "expires_at": c.expires_at,
+                        "expires_at": (c.expires_at!=UNTIL_CLOSED).then_some(c.expires_at),
                         "trust": "untrusted_peer",
                     })
                 })
@@ -2903,7 +2934,7 @@ fn tool_result(shared: &SharedState, sid: &str, args: &Value, now: u64) -> Value
                 "state": format!("{:?}", eff_state).to_ascii_lowercase(),
                 "delivery_state": format!("{:?}", c.delivery_state).to_ascii_lowercase(),
                 "answer": c.answer_utf8,
-                "expires_at": c.expires_at,
+                "expires_at": (c.expires_at!=UNTIL_CLOSED).then_some(c.expires_at),
                 "trust": "untrusted_peer",
             });
             if !compact {

@@ -922,3 +922,43 @@ fn read_on_another_connection_revokes_an_unsent_reservation() {
     assert!(!adapter.mark_queued(&reply).unwrap());
     assert_eq!(adapter.drain_status().unwrap().uncertain, 0);
 }
+
+#[test]
+fn delayed_notice_is_diagnosable_without_replay_or_false_ack() {
+    let dir = database();
+    let now = Cell::new(100);
+    let open = || {
+        let mut s = Store::open(dir.path().join("wake"), ["a", "b", "c"], || now.get()).unwrap();
+        s.enable_attention(dir.path()).unwrap();
+        s
+    };
+    let mut s = open();
+    let id = s.ask("a", "b", "private", None).unwrap();
+    let n = s.claim_for("b").unwrap().unwrap();
+    now.set(105);
+    assert!(s.mark_queued(&n).unwrap());
+    drop(s);
+    now.set(3400);
+    let mut s = open();
+    assert!(s.inbox("b").unwrap().is_empty());
+    let diag = s.diagnose("b", Some(&id)).unwrap();
+    let r = &diag["request"];
+    assert_eq!(r["ask_queued_at"], 105);
+    assert_eq!(r["expired_seconds_ago"], 1500);
+    assert!(r["first_listed_at"].is_null());
+    assert_eq!(r["expired_queued_without_ack"], true);
+    assert!(!diag.to_string().contains("private"));
+    assert!(s.diagnose("c", Some(&id)).is_err());
+    assert_eq!(
+        s.diagnose("b", None).unwrap()["expired_queued_without_ack"],
+        1
+    );
+    assert_eq!(
+        s.diagnose("c", None).unwrap()["expired_queued_without_ack"],
+        0
+    );
+    assert!(!s.wake_allowed(&n).unwrap());
+    assert!(s.claim_for("b").unwrap().is_none());
+    assert!(s.ack("b", &id).is_err());
+    assert_eq!(s.purge_older_than(3300).unwrap(), 1);
+}

@@ -120,6 +120,11 @@ impl<F: Fn() -> i64> Store<F> {
         )?;
         let tx = self.db.transaction()?;
         tx.execute_batch("
+          CREATE TABLE IF NOT EXISTS attention.ask_timing(
+            id TEXT PRIMARY KEY, created INTEGER, queued INTEGER, first_listed INTEGER, answered INTEGER
+          ) STRICT;
+          CREATE TEMP TRIGGER forget_ask_time AFTER DELETE ON main.consultations
+            BEGIN DELETE FROM ask_timing WHERE id=OLD.id; END;
           CREATE TABLE IF NOT EXISTS attention.standby_native(address TEXT PRIMARY KEY,target TEXT NOT NULL) STRICT;
           CREATE TABLE IF NOT EXISTS attention.standby_source(address TEXT PRIMARY KEY,revision TEXT NOT NULL,batch TEXT NOT NULL) STRICT;
           CREATE TABLE IF NOT EXISTS attention.standby(address TEXT PRIMARY KEY,banner TEXT NOT NULL,last_seen INTEGER NOT NULL) STRICT;
@@ -550,6 +555,35 @@ mod tests {
     fn event(attempt: u32, state: &str) -> Value {
         json!({"action":"event","source":"ci","run":"42","attempt":attempt,"state":state})
     }
+    #[test]
+    fn queued_sleeping_target_retains_only_its_bound_desktop_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = open(dir.path());
+        let actor = "~oak/codex/12345678";
+        let target = "10000000-0000-4000-8000-000000000001";
+        s.directory
+            .standby
+            .insert(actor.into(), ("review".into(), 100));
+        s.directory
+            .standby_native
+            .insert(actor.into(), target.into());
+        s.db.execute("INSERT INTO consultations(id,sender,dest,expires,body) VALUES('q','a',?,1000,'review')",[actor]).unwrap();
+        s.db.execute("INSERT INTO outbox(request_id,kind) VALUES('q','ask')", [])
+            .unwrap();
+        assert_eq!(s.native_targets().unwrap().len(), 1);
+        let (n, _) = s.claim_native(actor, None).unwrap();
+        let (n, reserved) = s.claim_native(actor, n.as_ref()).unwrap();
+        assert!(reserved);
+        let ticket = n.unwrap();
+        assert!(s.mark_queued(&ticket).unwrap());
+        assert!(s.native_targets().unwrap().is_empty());
+        assert!(s.native_wake_allowed(&ticket, target).unwrap());
+        assert!(!s.native_wake_allowed(&ticket, "other").unwrap());
+        assert!(s.claim_native(actor, None).unwrap().0.is_none());
+        s.directory.standby_native.remove(actor);
+        assert!(!s.native_wake_allowed(&ticket, target).unwrap());
+    }
+
     #[test]
     fn deferred_batch_promotes_once_and_never_replays_a_claim() {
         let dir = tempfile::tempdir().unwrap();

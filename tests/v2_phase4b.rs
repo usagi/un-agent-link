@@ -538,7 +538,7 @@ async fn two_node_v2_daemon_mcp_http_end_to_end_ask_reply_artifact_and_sse() {
         json!({
             "target_node": remote["node"],
             "to_mailbox": remote["mailbox_id"],
-            "body": "hello via full v2 daemon"
+            "body": "hello via full v2 daemon", "ttl_secs":1800
         }),
     )
     .await;
@@ -772,6 +772,61 @@ async fn two_node_v2_daemon_mcp_http_end_to_end_ask_reply_artifact_and_sse() {
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     assert!(got_art, "beta should receive artifact via MCP");
+
+    let start=call_tool(alpha_port,"/mcp/codex",observer.as_str(),&observer_sid,"ask",
+        json!({"target_node":"beta","to_mailbox":beta_mb,"body":"keep until cancelled","retry_key":"durable"})).await;
+    assert_eq!(start["isError"], false, "{start}");
+    assert!(start["structuredContent"]["expires_at"].is_null());
+    let query = json!({"request_id":start["structuredContent"]["request_id"]});
+    let status = || {
+        call_tool(
+            alpha_port,
+            "/mcp/codex",
+            observer.as_str(),
+            &observer_sid,
+            "result",
+            query.clone(),
+        )
+    };
+    for _ in 0..100 {
+        if status().await["structuredContent"]["delivery_state"] == "delivered" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let change = call_tool(
+        alpha_port,
+        "/mcp/codex",
+        observer.as_str(),
+        &observer_sid,
+        "cancel",
+        query.clone(),
+    )
+    .await;
+    assert_eq!(change["structuredContent"]["status"], "pending", "{change}");
+    for _ in 0..100 {
+        if status().await["structuredContent"]["state"] == "cancelled" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(status().await["structuredContent"]["state"], "cancelled");
+    let inbox = call_tool(
+        beta_port,
+        "/mcp/claude",
+        tok_b.as_str(),
+        &sid_b,
+        "inbox",
+        json!({}),
+    )
+    .await;
+    assert!(
+        inbox["structuredContent"]["inbox"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["request_id"] != query["request_id"])
+    );
 
     // A cached claim must disappear immediately when its signer is revoked.
     let rt = alpha_d.runtime();
@@ -4426,9 +4481,9 @@ async fn join_preserves_staged_credentials_on_ack_loss_and_resumes_atomically() 
         .spawn()
         .unwrap();
     let mut line = String::new();
-    BufReader::new(inv.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
+    // Keep the pipe open for the final status after the listening event.
+    let mut invite_output = BufReader::new(inv.stdout.take().unwrap());
+    invite_output.read_line(&mut line).unwrap();
     let listen_v: Value = serde_json::from_str(line.trim()).unwrap();
     let code = listen_v["data"]["invite_code"].as_str().unwrap().to_owned();
     let ca_pin = listen_v["data"]["ca_pubkey_hash_hex"]
@@ -5848,9 +5903,9 @@ async fn join_staging_preserves_keys_rejects_mismatched_pin_or_code_and_resumes_
         .spawn()
         .unwrap();
     let mut line = String::new();
-    BufReader::new(inv.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
+    // Keep the pipe open for the final status after the listening event.
+    let mut invite_output = BufReader::new(inv.stdout.take().unwrap());
+    invite_output.read_line(&mut line).unwrap();
     let listen_v: Value = serde_json::from_str(line.trim()).unwrap();
     let code = listen_v["data"]["invite_code"].as_str().unwrap().to_owned();
     let ca_pin = listen_v["data"]["ca_pubkey_hash_hex"]

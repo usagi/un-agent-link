@@ -35,6 +35,7 @@ pub enum DeliverKind {
     Reply = 2,
     Receipt = 3,
     Extend = 4,
+    Cancel = 5,
 }
 
 impl DeliverKind {
@@ -44,6 +45,7 @@ impl DeliverKind {
             2 => Ok(Self::Reply),
             3 => Ok(Self::Receipt),
             4 => Ok(Self::Extend),
+            5 => Ok(Self::Cancel),
             _ => Err(ProtocolError::InvalidPayload("unknown deliver kind")),
         }
     }
@@ -85,6 +87,14 @@ impl DeliverV2 {
             return Err(ProtocolError::Timestamp(
                 "consultation_expires_at must exceed envelope issued_at",
             ));
+        }
+        if self.consultation_expires_at == crate::UNTIL_CLOSED
+            && matches!(
+                self.kind,
+                DeliverKind::Ask | DeliverKind::Receipt | DeliverKind::Cancel
+            )
+        {
+            return Ok(());
         }
         if self.consultation_expires_at - envelope_issued_at > MAX_CONSULTATION_TTL_SECS {
             return Err(ProtocolError::Timestamp(
@@ -153,6 +163,7 @@ pub struct SessionClaimV2 {
 /// `InfoSnapshotV2` (`purpose = 1`, discriminant `2`, §8.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InfoSnapshotV2 {
+    pub durable_requests: bool,
     pub snapshot_generation: u64,
     pub snapshot_seq: u64,
     pub snapshot_expires_at: u64,
@@ -354,6 +365,9 @@ impl InfoMessageV2 {
                         ),
                     ));
                 }
+                if s.durable_requests {
+                    entries.push((17, CborValue::Uint(1)));
+                }
                 encode_map_entries(entries)
             }
         }
@@ -472,6 +486,7 @@ impl InfoMessageV2 {
                     }
                 }
                 let snap = InfoSnapshotV2 {
+                    durable_requests: map.take(17).is_some_and(|v| v == CborValue::Uint(1)),
                     standby,
                     snapshot_generation,
                     snapshot_seq,
