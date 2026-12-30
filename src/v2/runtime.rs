@@ -701,6 +701,7 @@ impl V2DaemonRuntime {
             DeliverKind::Ask => "ask",
             DeliverKind::Reply => "reply",
             DeliverKind::Receipt => "receipt",
+            DeliverKind::Extend => return,
         };
         let msg = serde_json::json!({
             "event": kind,

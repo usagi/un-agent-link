@@ -116,3 +116,31 @@ fn mcp_wait_sees_cli_reply_from_another_connection() {
         assert_eq!(waiting.join().unwrap()["answer"], "回答");
     });
 }
+
+#[test]
+fn advisory_time_does_not_close_replies_or_change_intent() {
+    let now = std::cell::Cell::new(100);
+    let mut db = Store::open(":memory:", ["a", "b"], || now.get()).unwrap();
+    let ask = Call::mcp(
+        "ask",
+        json!({"to":"b","question":"review","intent":"task","reply_by":101}),
+    )
+    .unwrap();
+    let sent = ask.run(&mut db, "a").unwrap();
+    let inbox = Call::mcp("inbox", json!({})).unwrap();
+    let row = &inbox.run(&mut db, "b").unwrap()[0];
+    assert_eq!(row["body"], "[UAL:task]\n[UAL:reply_by=101]\nreview");
+    assert_eq!(row["overdue"], false);
+    now.set(101);
+    assert_eq!(inbox.run(&mut db, "b").unwrap()[0]["overdue"], true);
+    db.reply("b", sent["id"].as_str().unwrap(), "ok").unwrap();
+    for bad in [json!(0), json!(14401), json!(-1), json!(null), json!("20")] {
+        assert!(Call::mcp("ask", json!({"to":"b","question":"q","ttl_secs":bad})).is_err());
+    }
+    let custom = Call::cli(&["ask", "--ttl", "14400", "b", "q"], "").unwrap();
+    assert_eq!(
+        custom,
+        Call::mcp("ask", json!({"to":"b","question":"q","ttl_secs":14400})).unwrap()
+    );
+    assert!(custom.run(&mut db, "a").is_err());
+}

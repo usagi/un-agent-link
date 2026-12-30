@@ -851,6 +851,14 @@ fn check_journal_owner(journal: &Path, node: &str) -> Result<()> {
 }
 
 pub(crate) fn active_profile(src: &Path) -> Result<Option<PathBuf>> {
+    let profile = verified_profile(src)?;
+    if let Some(root) = &profile {
+        import_mutes(src, root, &read_cluster_meta(src)?.1)?;
+    }
+    Ok(profile)
+}
+
+pub(crate) fn verified_profile(src: &Path) -> Result<Option<PathBuf>> {
     let active = src.join(".v2-active");
     let meta = match active.symlink_metadata() {
         Ok(m) => m,
@@ -876,7 +884,6 @@ pub(crate) fn active_profile(src: &Path) -> Result<Option<PathBuf>> {
         );
     }
     check_journal_owner(&p.root().join(DB), &cfg.node_name)?;
-    import_mutes(src, p.root(), &cfg.node_name)?;
     Ok(Some(p.root().to_owned()))
 }
 

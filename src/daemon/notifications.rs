@@ -359,7 +359,7 @@ impl Worker {
             // connection while waiting for an external process.
             let result = self
                 .adapter
-                .submit(&self.bin, self.target, &n, &self.hint)
+                .submit(&self.bin, self.target, &n, &self.hint, Some(&db))
                 .await;
             #[cfg(windows)]
             let ticket = self.desktop.as_ref().map(|_| Notice {
@@ -470,7 +470,7 @@ async fn run_dynamic(adapters: Vec<DynamicAdapter>, db: Shared) -> Result<(), St
             }
             let result = adapter
                 .adapter
-                .submit(&adapter.bin, target_uuid, &notice, &adapter.hint)
+                .submit(&adapter.bin, target_uuid, &notice, &adapter.hint, Some(&db))
                 .await;
             #[cfg(windows)]
             let wake_info = match (&adapter.desktop, &adapter.adapter) {

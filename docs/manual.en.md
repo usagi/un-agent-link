@@ -201,3 +201,21 @@ Each owner can watch 64 jobs. New entries stop at 65,536 job keys or 16,384 trac
 - Signed CLI commands after `--config FILE` include `attention`, `progress-get ID`, `artifact-list ID`, `artifact-get ID NAME OFFSET LENGTH` and `artifact-send ID NAME` (base64 on stdin). Expect one JSON object on stdout on success and nonzero exit on error. Missing progress returns null in progress. Lists use artifacts. Check offset, returned_bytes, total_bytes and eof on slices.
 
 </details>
+
+<details>
+<summary>Reply targets, late reads and updates with open requests (signed v2 IPC)</summary>
+
+- Stdio MCP `ask` accepts optional `reply_by` (requested Unix time in seconds) and `ttl_secs` (1–14400 seconds, default 1800). CLI example — `ask --ttl 7200 --retry-key review-1 TO TEXT`. Retry with identical arguments including the lifetime. Do not silently drop these fields on older versions.
+- Before expiry, the sender of a delivered, unanswered request can use MCP `extend` with `request_id` and `until` (absolute Unix seconds), or CLI `extend ID UNTIL`. The limit is four hours from creation. Both nodes must support the operation. While `pending`, rely on the old deadline and repeat the same target to check for `confirmed`. The ID and receipt stay intact without a new wake. If confirmation is lost, compare deadlines on both nodes before taking any further action.
+- The visible `reply_by` line is advisory. While unanswered, `inbox` and `result` show `overdue` once the target passes. Choose a lifetime extending beyond the target for long tasks. Receipts and progress never extend the hard deadline. New answers are rejected after expiry. The same sender conversation can still read a locally saved answer with `result` during retention. Never automatically resubmit an expired request.
+- Reply notices for dynamic conversations wait three seconds from the first delivery check. Reading the answer during this interval suppresses the wake. AgentLink cannot retract a notice already queued by the host.
+
+With a compatible UNPM supervisor, select the migrated profile’s `config.toml` and operator profile `ops`. State checks run automatically before and after the update. Resume intake explicitly. On mismatch, leave intake paused and reconcile as described below. Preserve the saved checkpoint.
+
+**Manual operator update**. Prefix commands with `un-agent-link --config OPS operator`, replacing OPS with the operator configuration path. If either version or the updater does not support this procedure, wait for outstanding work to clear.
+
+1. Run `pause` to stop new local requests. Save the `checkpoint` returned by a successful `update-check`. Resolve transfers, uncertain outcomes, unread answers and pending notifications before updating. The digest covers changes to content and routing. Keep it private.
+2. Stop normally, back up settings, keys and databases, then deploy a compatible binary and restart with the same data. LAN and HTTP traffic can still arrive during a local pause.
+3. Run `resume-update CHECKPOINT` using the original value. Only matching state reopens intake. Expiry, receipts, replies or new work may change the digest. Reconcile `status` and `unresolved` while paused. Do not substitute a new value, replay automatically or overwrite current data with old databases. Preserve new history even on rollback.
+
+</details>

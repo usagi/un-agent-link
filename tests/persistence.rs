@@ -901,3 +901,24 @@ fn local_cluster_node_last_seen_tracks_clock() {
     assert_eq!(act["nodes"][&self_node]["last_seen"], 1500);
     assert_eq!(act["nodes"]["peer"]["last_seen"], 1000);
 }
+
+#[test]
+fn read_on_another_connection_revokes_an_unsent_reservation() {
+    let dir = database();
+    let mut adapter = open(dir.path());
+    let mut client = open(dir.path());
+    let id = client.ask("a", "b", "question", None).unwrap();
+    let ask = adapter.claim_for("b").unwrap().unwrap();
+    assert!(adapter.reservation_current(&ask).unwrap());
+    client.ack("b", &id).unwrap();
+    assert!(!adapter.reservation_current(&ask).unwrap());
+    client.reply("b", &id, "answer").unwrap();
+    let reply = adapter.claim_for("a").unwrap().unwrap();
+    assert!(adapter.reservation_current(&reply).unwrap());
+    assert!(client.result("c", &id).is_err());
+    assert!(adapter.reservation_current(&reply).unwrap());
+    client.result("a", &id).unwrap();
+    assert!(!adapter.reservation_current(&reply).unwrap());
+    assert!(!adapter.mark_queued(&reply).unwrap());
+    assert_eq!(adapter.drain_status().unwrap().uncertain, 0);
+}

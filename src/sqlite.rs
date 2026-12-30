@@ -6,6 +6,7 @@ pub mod link;
 pub mod notification;
 mod operations;
 pub mod schema;
+mod update;
 mod v2_ipc;
 use crate::{Error, LIFETIME, body};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -48,6 +49,10 @@ pub struct Entry {
     pub expires: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acknowledged: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_by: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overdue: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -70,6 +75,7 @@ pub struct Notice {
 }
 
 pub struct Store<F> {
+    reply_grace: std::collections::BTreeMap<String, (String, std::time::Instant)>,
     projected_hooks: std::collections::VecDeque<v2_ipc::ProjectedHook>,
     bridge: Option<std::sync::Arc<crate::v2::runtime::V2DaemonRuntime>>,
     attention: bool,
@@ -80,11 +86,27 @@ pub struct Store<F> {
     directory: directory::Directory,
 }
 
-fn entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
+fn entry(row: &rusqlite::Row<'_>, now: i64) -> rusqlite::Result<Entry> {
+    let body: String = row.get(2)?;
+    let mut lines = body.lines();
+    let header = match lines.next() {
+        Some("[UAL:share]" | "[UAL:task]" | "[UAL:decision]" | "[UAL:question]") => lines.next(),
+        other => other,
+    };
+    let reply_by = header
+        .and_then(|v| {
+            v.strip_prefix("[UAL:reply_by=")?
+                .strip_suffix(']')?
+                .parse::<i64>()
+                .ok()
+        })
+        .filter(|t| *t > 0);
     Ok(Entry {
         id: row.get(0)?,
         sender: row.get(1)?,
-        body: row.get(2)?,
+        body,
+        reply_by,
+        overdue: reply_by.map(|by| now >= by),
         expires: row.get(3)?,
         acknowledged: None,
     })
@@ -124,9 +146,14 @@ impl<F: Fn() -> i64> Store<F> {
             schema::initialize(&tx)?;
         }
         tx.commit()?;
+        // Do not change the on-disk journal format. V2 TTL is per request.
+        db.execute_batch(
+            "CREATE TEMP TABLE projected_times (id TEXT PRIMARY KEY,created INTEGER NOT NULL)",
+        )?;
         let sessions: BTreeSet<_> = sessions.into_iter().map(String::from).collect();
         Ok(Self {
             projected_hooks: Default::default(),
+            reply_grace: Default::default(),
             attention: false,
             bridge: None,
             db,
@@ -181,7 +208,7 @@ impl<F: Fn() -> i64> Store<F> {
         text: &str,
         key: Option<&str>,
     ) -> Result<String> {
-        self.ask_selected(sender, dest, text, key, None)
+        self.ask_selected(sender, dest, text, key, None, None)
     }
 
     pub(crate) fn ask_selected(
@@ -191,6 +218,7 @@ impl<F: Fn() -> i64> Store<F> {
         text: &str,
         key: Option<&str>,
         selection: Option<&str>,
+        ttl_secs: Option<u64>,
     ) -> Result<String> {
         self.participants(sender)?;
         let selected = selection.is_none_or(|token| {
@@ -206,7 +234,18 @@ impl<F: Fn() -> i64> Store<F> {
         }
         let text = body(text)?;
         if let Some(rt) = self.bridge.clone() {
-            return self.ask_v2(&rt, sender, dest, text, key, selected);
+            return self.ask_v2(
+                &rt,
+                sender,
+                dest,
+                text,
+                key,
+                selected,
+                ttl_secs.unwrap_or(LIFETIME.as_secs()),
+            );
+        }
+        if ttl_secs.is_some() {
+            return Err(StoreError::Exchange("custom TTL requires v2"));
         }
         let remote = !self.local.contains(dest);
         let id = self.write(|db, now| {
@@ -274,7 +313,7 @@ impl<F: Fn() -> i64> Store<F> {
             )?;
             let entries = stmt
                 .query_map(params![actor, now], |r| {
-                    let mut e = entry(r)?;
+                    let mut e = entry(r, now)?;
                     e.acknowledged = r.get::<_, bool>(4)?.then_some(true);
                     Ok(e)
                 })?
@@ -348,11 +387,11 @@ impl<F: Fn() -> i64> Store<F> {
                 .query_row(
                     "SELECT id,sender,body,expires,dest,answer
                 FROM consultations
-                WHERE id=? AND sender=? AND expires>?",
-                    params![id, actor, now],
+                WHERE id=? AND sender=? AND (expires>? OR ?)",
+                    params![id, actor, now,projected],
                     |r| {
                         Ok(Record {
-                            question: entry(r)?,
+                            question: entry(r,now)?,
                             dest: r.get(4)?,
                             answer: r.get(5)?,
                             notifications: Default::default(),
@@ -362,6 +401,9 @@ impl<F: Fn() -> i64> Store<F> {
                 )
                 .optional()?
                 .ok_or(Error::Unavailable)?;
+            if record.answer.is_none() && record.question.expires <= now {
+                return Err(StoreError::Exchange("request expired without an answer; do not retry automatically"));
+            }
             if record.answer.is_some() {
                 if projected {
                     db.execute("INSERT INTO outbox(request_id,kind,state) VALUES(?,'reply','fetched')
@@ -394,6 +436,7 @@ impl<F: Fn() -> i64> Store<F> {
                     .into(),
                 );
             }
+            if record.answer.is_some(){record.question.overdue=None;}
             Ok(record)
         })
     }
@@ -475,7 +518,11 @@ impl<F: Fn() -> i64> Store<F> {
                 0
             }
         });
-        self.write(|db, now| {
+        // A client often reads a reply in the same turn. Defer the reservation
+        // itself so a read during the grace period leaves no uncertain send.
+        let dynamic = recipient.filter(|r| r.starts_with('~'));
+        let mut grace = dynamic.and_then(|r| self.reply_grace.remove(r));
+        let result=self.write(|db, now| {
             if lease.is_some_and(|expires|expires<=now) {return Ok(None);}
             if control::mode(db)?=="frozen" {return Ok(None);}
             let next = db
@@ -497,7 +544,21 @@ impl<F: Fn() -> i64> Store<F> {
                     },
                 )
                 .optional()?;
+            if let Some(n) = &next && n.kind == "reply" && dynamic.is_some() {
+                let since = grace.take()
+                    .filter(|(id, _)| *id == n.request_id)
+                    .map(|(_, t)| t)
+                    .unwrap_or_else(std::time::Instant::now);
+                // Keep the timer through the native adapter's two polls.
+                grace = Some((n.request_id.clone(), since));
+                if since.elapsed() < Duration::from_secs(3) {
+                    return Ok(None);
+                }
+            } else {
+                grace = None;
+            }
             if let Some(n) = &next && reserve(n) {
+                grace = None;
                 db.execute(
                     "UPDATE outbox SET state='uncertain'
                     WHERE request_id=? AND kind=?",
@@ -505,6 +566,14 @@ impl<F: Fn() -> i64> Store<F> {
                 )?;
             }
             Ok(next)
-        })
+        });
+        if let (Some(actor), Some(pair)) = (dynamic, grace) {
+            if self.reply_grace.len() >= 1024 {
+                self.reply_grace
+                    .retain(|_, (_, t)| t.elapsed().as_secs() < 60);
+            }
+            self.reply_grace.insert(actor.to_owned(), pair);
+        }
+        result
     }
 }

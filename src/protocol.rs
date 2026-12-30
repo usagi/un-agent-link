@@ -15,6 +15,10 @@ pub enum Call {
     ArtifactGet(Value),
     #[serde(rename = "progress_get")]
     ProgressGet(Value),
+    Extend {
+        request_id: String,
+        until: u64,
+    },
     Attention {
         request: Value,
     },
@@ -48,6 +52,8 @@ pub enum Call {
         enabled: Option<bool>,
     },
     Ask {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_secs: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         selection: Option<String>,
         to: String,
@@ -104,6 +110,23 @@ impl Call {
             return Err(InvalidArguments);
         }
         let mut args = args;
+        if tool == "ask" {
+            if let Some(ttl) = args.get("ttl_secs")
+                && !ttl.as_u64().is_some_and(|v| {
+                    (1..=un_agent_link_protocol::MAX_CONSULTATION_TTL_SECS).contains(&v)
+                })
+            {
+                return Err(InvalidArguments);
+            }
+            if let Some(by) = args.as_object_mut().and_then(|m| m.remove("reply_by")) {
+                let by = by.as_i64().filter(|t| *t > 0).ok_or(InvalidArguments)?;
+                let q = args["question"]
+                    .as_str()
+                    .filter(|q| !q.trim().is_empty())
+                    .ok_or(InvalidArguments)?;
+                args["question"] = json!(format!("[UAL:reply_by={by}]\n{q}"));
+            }
+        }
         if tool == "ask"
             && let Some(intent) = args.as_object_mut().and_then(|m| m.remove("intent"))
         {
@@ -128,6 +151,26 @@ impl Call {
     }
 
     pub fn cli_detailed(args: &[&str], stdin: &str) -> Result<Self, String> {
+        if let ["ask", "--ttl", seconds, rest @ ..] = args {
+            let ttl = seconds
+                .parse::<u64>()
+                .ok()
+                .filter(|v| (1..=un_agent_link_protocol::MAX_CONSULTATION_TTL_SECS).contains(v))
+                .ok_or("expected TTL in seconds (1..14400)")?;
+            if rest.is_empty() || rest.contains(&"--ttl") {
+                return Err(
+                    "expected: ask --ttl SECONDS [--selection TOKEN] [--retry-key KEY] TO [TEXT]"
+                        .into(),
+                );
+            }
+            let mut tail = vec!["ask"];
+            tail.extend_from_slice(rest);
+            let mut call = Self::cli_detailed(&tail, stdin)?;
+            if let Self::Ask { ttl_secs, .. } = &mut call {
+                *ttl_secs = Some(ttl);
+            }
+            return Ok(call);
+        }
         if let ["ask", "--selection", token, rest @ ..] = args {
             if rest.is_empty() || rest[0] == "--selection" {
                 return Err("expected: ask --selection TOKEN [--retry-key KEY] TO [TEXT]".into());
@@ -143,6 +186,10 @@ impl Call {
         match args {
             ["attention"] => Ok(Self::Attention {
                 request: json!({"action":"summary"}),
+            }),
+            ["extend", id, until] => Ok(Self::Extend {
+                request_id: id.to_string(),
+                until: until.parse().map_err(|_| "expected Unix seconds")?,
             }),
             ["progress-get", id] => Ok(Self::ProgressGet(json!({"request_id":id}))),
             ["artifact-list", id] => Ok(Self::ArtifactList(json!({"request_id":id}))),
@@ -205,6 +252,7 @@ impl Call {
                     _ => return Err("expected: ask [--retry-key KEY] TO [TEXT]".into()),
                 };
                 Ok(Self::Ask {
+                    ttl_secs: None,
                     selection: None,
                     to: to.to_string(),
                     question: text.into(),
@@ -297,6 +345,7 @@ impl Call {
                 };
                 if *op == "ask" {
                     Ok(Self::Ask {
+                        ttl_secs: None,
                         selection: None,
                         to: target.to_string(),
                         question: text.into(),
@@ -379,6 +428,9 @@ impl Call {
             Self::ArtifactList(args) => (store.exchange_v2(actor, "artifact_list", args)?, true, 0),
             Self::ArtifactSend(args) => (store.exchange_v2(actor, "artifact_send", args)?, true, 0),
             Self::ArtifactGet(args) => (store.exchange_v2(actor, "artifact_get", args)?, true, 0),
+            Self::Extend { request_id, until } => {
+                (store.extend(actor, request_id, *until)?, true, 0)
+            }
             Self::ProgressGet(args) => (store.exchange_v2(actor, "progress_get", args)?, true, 0),
             Self::Attention { request } => (store.attention(actor, request.clone())?, true, 0),
             Self::Handoff { .. } => return Err(StoreError::Conflict),
@@ -475,6 +527,7 @@ impl Call {
                 to: None,
             } => (store.diagnose(actor, request_id.as_deref())?, true, 0),
             Self::Ask {
+                ttl_secs,
                 selection,
                 to,
                 question,
@@ -492,6 +545,7 @@ impl Call {
                     question,
                     retry_key.as_deref(),
                     selection.as_deref(),
+                    *ttl_secs,
                 )?;
                 let transport = if !store.local_sessions().contains(to) {
                     "zenoh"
@@ -539,6 +593,12 @@ impl Call {
                         "notifications": record.notifications,
                         "recipient_delivery": recipient_delivery,
                     });
+                    if let Some(by) = record.question.reply_by {
+                        out["reply_by"] = json!(by);
+                    }
+                    if let Some(overdue) = record.question.overdue {
+                        out["overdue"] = json!(overdue);
+                    }
                     if let Some(progress) = record.progress {
                         out["progress"] = json!(progress);
                     }

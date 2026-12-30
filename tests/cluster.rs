@@ -2189,7 +2189,11 @@ fn monitor_resume(migrate: bool) {
         rx.try_recv(),
         Err(std::sync::mpsc::TryRecvError::Empty)
     ));
-    let args = json!({"to":a["self"],"question":"private probe","retry_key":"monitor-test","selection":selection});
+    let mut args = json!({"to":a["self"],"question":"private probe","retry_key":"monitor-test","selection":selection});
+    if migrate {
+        args["ttl_secs"] = json!(7200);
+        args["reply_by"] = json!(1);
+    }
     let ask = peer.call_tool(2, "ask", args.clone());
     if migrate {
         let rid = &ask["id"];
@@ -2315,6 +2319,29 @@ fn monitor_resume(migrate: bool) {
             Err(std::sync::mpsc::RecvTimeoutError::Timeout)
         ));
     }
+    let ops = node.join("ops");
+    let admin = ["--config", ops.to_str().unwrap(), "operator"];
+    let mut extended = Value::Null;
+    let checkpoint = if migrate {
+        let id = &ask["id"];
+        let expiry = peer.call_tool(401, "result", json!({"request_id":id}))["expires"]
+            .as_u64()
+            .unwrap();
+        extended = json!(expiry + 100);
+        for i in 402..404 {
+            let updated = peer.call_tool(i, "extend", json!({"request_id":id,"until":extended}));
+            assert_eq!(updated["status"], "confirmed");
+        }
+        let paused = run_json(&[admin.as_slice(), &["pause"]].concat());
+        assert_eq!(paused["mode"], "draining");
+        let c = run_json(&[admin.as_slice(), &["update-check"]].concat());
+        assert_eq!(c["wire_open"], 4);
+        assert_eq!(c["ipc_open"], 4);
+        assert!(!c.to_string().contains("private probe"));
+        c["checkpoint"].as_str().unwrap().to_owned()
+    } else {
+        String::new()
+    };
     // The MCP client and the original reader must both survive a missing IPC
     // endpoint for longer than a full poll interval. Neither is relaunched.
     drop(_daemon);
@@ -2336,6 +2363,101 @@ fn monitor_resume(migrate: bool) {
         rx.try_recv(),
         Err(std::sync::mpsc::TryRecvError::Empty)
     ));
+    if migrate {
+        let bad = Command::new(BIN)
+            .args(admin)
+            .args(["resume-update", &"0".repeat(64)])
+            .output()
+            .unwrap();
+        assert!(!bad.status.success());
+        assert_eq!(
+            run_json(&[admin.as_slice(), &["status"]].concat())["mode"],
+            "draining"
+        );
+        let checked = run_json(&[admin.as_slice(), &["resume-update", &checkpoint]].concat());
+        assert_eq!(checked["mode"], "open");
+        let id = &ask["id"];
+        let entries = current.call_tool_rows(302, "inbox", json!({}));
+        let original = entries.iter().find(|x| x["id"] == *id).unwrap();
+        assert_eq!(original["expires"], extended);
+        assert_eq!(original["overdue"], true);
+        assert_eq!(original["reply_by"], 1);
+        assert!(
+            original["expires"].as_u64().unwrap()
+                > std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+                    + 6000
+        );
+        current.call_tool(
+            303,
+            "reply",
+            json!({"request_id":id,"answer":"after restart"}),
+        );
+        let result = peer.call_tool(304, "result", json!({"request_id":id}));
+        assert_eq!(result["answer"], "after restart");
+        let dest = peer.call_tool(305, "participants", json!({}))["self"].clone();
+        let short = current.call_tool(
+            306,
+            "ask",
+            json!({"to":dest,"question":"short","ttl_secs":7}),
+        );
+        let rid = &short["id"];
+        peer.call_tool(307, "reply", json!({"request_id":rid,"answer":"in time"}));
+        std::thread::sleep(Duration::from_millis(1000));
+        assert_eq!(
+            current.call_tool(308, "result", json!({"request_id":rid}))["answer"],
+            "in time"
+        );
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(7)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert_eq!(
+            current.call_tool(309, "result", json!({"request_id":rid,"compact":true}))["answer"],
+            "in time"
+        );
+        let unread = current.call_tool(310, "ask", json!({"to":dest,"question":"wake"}));
+        peer.call_tool(
+            311,
+            "reply",
+            json!({"request_id":unread["id"],"answer":"unread"}),
+        );
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(12)).unwrap(),
+            format!(
+                "UN-AgentLink reply {}. Check MCP result.",
+                unread["id"].as_str().unwrap()
+            )
+        );
+        run_json(&[admin.as_slice(), &["pause"]].concat());
+        let blocked = Command::new(BIN)
+            .args(admin)
+            .arg("update-check")
+            .output()
+            .unwrap();
+        assert!(!blocked.status.success());
+        assert!(String::from_utf8_lossy(&blocked.stdout).contains("unread replies"));
+        current.call_tool(312, "result", json!({"request_id":unread["id"]}));
+        // The original checkpoint was valid before the first request was answered.
+        let changed = Command::new(BIN)
+            .args(admin)
+            .args(["resume-update", &checkpoint])
+            .output()
+            .unwrap();
+        assert!(!changed.status.success());
+        assert!(String::from_utf8_lossy(&changed.stdout).contains("pending work changed"));
+        let reconciled = run_json(&[admin.as_slice(), &["update-check"]].concat());
+        assert_eq!(reconciled["wire_open"], 3);
+        run_json(
+            &[
+                admin.as_slice(),
+                &["resume-update", reconciled["checkpoint"].as_str().unwrap()],
+            ]
+            .concat(),
+        );
+    }
     drop(monitor);
     std::thread::sleep(Duration::from_secs(7));
     assert_eq!(

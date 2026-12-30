@@ -662,6 +662,12 @@ Mandatory invariants (single SQLite transaction):
 - **`reply` / `receipt` participant check**: `envelope.sender_node == original_ask.target_node`, `from_mailbox_id == original_ask.to_mailbox_id`, `to_mailbox_id == original_ask.from_mailbox_id`.
 - Early valid `reply`/`progress` arriving before the sender's `ask` ACK are accepted and never reverted when the late `ask` ACK arrives.
 
+#### Optional extension to §8.1 — later expiry
+
+Peers implementing this extension also accept kind `4` in field 1. The original sender sends a fresh transfer ID, unchanged request ID and mailbox pair, field 6 equal to the original ask transfer ID (32 lowercase hex digits), a literal colon and the previous expiry in canonical unsigned decimal seconds. Field 7 carries the new absolute expiry. Omit the banner. Use the standard authenticated deliver envelope, bounded by the previous expiry. Older nodes can reject this kind. Never downgrade it to a new ask.
+
+The recipient checks the original sender and destination, allowed mailbox, generation and previous expiry. Only an open, unexpired consultation can advance its deadline, up to 14,400 seconds from creation. Commit the change atomically with transfer deduplication. An identical retransmission receives the usual duplicate acknowledgement. No new consultation, answer or wake is created. The sender commits locally on authenticated success or duplicate while the original generation and deadline are still live. A lost acknowledgement can leave the endpoints with different deadlines. Reconcile both copies if confirmation fails.
+
 ### 8.2 `InfoQueryV2` & `InfoSnapshotV2` (`purpose = 1`)
 
 ```cddl

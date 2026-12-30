@@ -198,3 +198,21 @@ Windows で UNPM が使用中（AppBusy）を報告した場合は、作業の�
 - 署名付き CLI は `--config FILE` の後に `attention`、`progress-get ID`、`artifact-list ID`、`artifact-get ID NAME OFFSET LENGTH`、`artifact-send ID NAME`（標準入力にBase64）を指定する。成功時は標準出力に JSON 1件、エラー時は非ゼロ終了。進捗なしは progress が null、一覧は artifacts、範囲取得は offset・returned_bytes・total_bytes・eof を確認する。
 
 </details>
+
+<details>
+<summary>回答の目安、期限後の確認、未回答を残した更新（v2 の署名付き IPC）</summary>
+
+- stdio MCP の `ask` に任意の `reply_by`（回答希望の Unix 秒）と `ttl_secs`（有効期間、1～14400秒、既定1800秒）を指定できる。CLI は `ask --ttl 7200 --retry-key review-1 TO TEXT`。同じキーの再送では期限指定を含め同じ引数を使う。旧版への再送で指定を外さない。
+- 依頼の送信者は、配送済みで回答前かつ有効な間に、MCP の `extend` に `request_id` と `until`（新しい期限の Unix 秒）を渡せる。CLI は `extend ID UNTIL`。作成から最長4時間。別端末へは両端の対応が必要。`pending` の間は元の期限で扱い、同じ値で再確認する。`confirmed` で確定。元の依頼と受領を維持し、再通知しない。通信断などで結果不明なら両端の期限を照合し、再送を避ける。
+- `reply_by` は本文の先頭付近に表示される目安。未回答のままこの時刻を迎えると `inbox` と `result` で `overdue` が true になる。受領・進捗で有効期限は延びない。長い作業には希望時刻より後まで有効な期間を最初に指定する。有効期限後は新たに回答できない。送信元の同じ会話では保存済みの回答をローカルの保管期間中に `result` で読める。失効した依頼を自動で送り直さない。
+- 動的な会話への返信通知は最初の確認から3秒間保留する。その間に `result` を読むと起床しない。外部アプリのキューに渡した通知は取り消せない。
+
+対応する UNPM の監督下では、移行済みプロファイルの `config.toml` と管理用 `ops` を使う。更新前後の照合を自動で行い、受付再開は明示操作で行う。不一致なら中断したまま下記の手順で照合する。保存された確認値を消したり、上書きしたりしない。
+
+**管理者向けの手動更新**。各コマンドの前に `un-agent-link --config OPS operator` を付ける。OPS は管理者設定のパス。旧版または更新ツールがこの手順に未対応なら従来どおり未処理の解消を待つ。
+
+1. `pause` でローカルの新規受付を止め、`update-check` が成功したら返された `checkpoint` を保管する。配送中・成否不明・未読返信・通知待ち等があれば更新せず照合する。確認値には依頼本文や宛先の変更も反映される。出力は非公開で扱う。
+2. 通常停止し、設定・鍵・DB一式を退避する。同じデータを維持して互換版へ更新・再起動する。LAN や HTTP の新規通信は `pause` で止まらない。
+3. `resume-update CHECKPOINT` に更新前の値を渡す。一致した場合だけ受付を再開する。失効・受領・返信・新着などで一致しなければ停止状態で `status` と `unresolved` を照合する。確認値の取り直しや無条件の再送、古い DB の上書きは避ける。復帰時も更新後の履歴を保全する。
+
+</details>

@@ -136,22 +136,37 @@ impl<F: Fn() -> i64> Store<F> {
     /// Recheck at the point of use. Queued notifications never create new
     /// wake tickets on startup, and a receipt or an operator pause cancels one.
     pub fn wake_allowed(&mut self, n: &Notice) -> Result<bool> {
+        self.notice_current(n, "queued", 15)
+    }
+    pub fn reservation_current(&mut self, n: &Notice) -> Result<bool> {
+        self.notice_current(n, "uncertain", 0)
+    }
+    fn notice_current(&mut self, n: &Notice, state: &str, margin: i64) -> Result<bool> {
+        self.expire();
         if !self.local.contains(&n.recipient) {
             return Ok(false);
         }
         self.write(|db, now| {
-            if super::control::mode(db)? != "open" {
+            if super::control::mode(db)? == "frozen"
+                || (margin > 0 && super::control::mode(db)? != "open")
+            {
                 return Ok(false);
             }
             Ok(db
                 .prepare(
                     "SELECT 1 FROM outbox o JOIN consultations c ON c.id=o.request_id
-                 WHERE o.request_id=?1 AND o.kind=?2 AND o.state='queued' AND c.expires>?4
+                 WHERE o.request_id=?1 AND o.kind=?2 AND o.state=?5 AND c.expires>?4
                    AND ((o.kind='ask' AND c.dest=?3 AND c.answer IS NULL)
                      OR (o.kind='reply' AND c.sender=?3 AND c.answer IS NOT NULL))
                    AND NOT EXISTS (SELECT 1 FROM muted WHERE recipient=?3)",
                 )?
-                .exists(params![n.request_id, n.kind, n.recipient, now + 15])?)
+                .exists(params![
+                    n.request_id,
+                    n.kind,
+                    n.recipient,
+                    now + margin,
+                    state
+                ])?)
         })
     }
 }

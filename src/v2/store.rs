@@ -3440,7 +3440,7 @@ impl V2Store {
         })
     }
 
-    /// Apply an inbound `DeliverV2` (`ask`, `reply`, or `receipt`) in a single transaction (§8.1).
+    /// Apply an inbound `DeliverV2` (`ask`, `reply`, `receipt`, or `extend`) in a single transaction (§8.1).
     pub fn apply_inbound_deliver(
         &mut self,
         sender_node: &NodeName,
@@ -3607,6 +3607,27 @@ impl V2Store {
                         now_unix as i64,
                     ],
                 )?;
+            }
+            DeliverKind::Extend => {
+                if !allowed_local_mailboxes.contains(deliver.to_mailbox_id.as_str()) {
+                    return Ok(DeliverApplyOutcome::MailboxNotFound);
+                }
+                if target_node != &local_node
+                    || sender_node == target_node
+                    || !super::extension::accept(
+                        &tx,
+                        sender_node.as_str(),
+                        target_node.as_str(),
+                        deliver,
+                        now_unix,
+                    )?
+                {
+                    return Ok(DeliverApplyOutcome::Closed);
+                }
+                // Category 3 is the durable control lane; the signed wire kind
+                // and canonical hash distinguish extension from receipt.
+                tx.execute("INSERT INTO transfer_dedup(sender_node,transfer_id,kind,plaintext_hash,asker_node,request_id,created_at)
+                    VALUES(?1,?2,3,?3,?1,?4,?5)",params![sender_node.as_str(),deliver.transfer_id.as_slice(),plaintext_hash.as_slice(),deliver.request_id.as_str(),now_unix])?;
             }
             DeliverKind::Receipt => {
                 if target_node != &local_node {
@@ -5865,6 +5886,15 @@ impl V2Store {
              WHERE id = ?1 AND state = 'in_flight' AND attempts = ?2",
             params![id, expected_attempts as i64, now_unix as i64],
         )?;
+        if n > 0 && kind == "receipt" {
+            let payload: String =
+                tx.query_row("SELECT payload_json FROM outbox WHERE id=?", [id], |r| {
+                    r.get(0)
+                })?;
+            if let Ok(e) = serde_json::from_str::<super::extension::Extension>(&payload) {
+                super::extension::commit(&tx, &asker_node, &request_id, &e, now_unix)?;
+            }
+        }
         if n > 0 && kind == "ask" {
             tx.execute(
                 "UPDATE consultations SET delivery_state = 'delivered'

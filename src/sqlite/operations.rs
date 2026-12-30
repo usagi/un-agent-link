@@ -205,7 +205,14 @@ fn request_status(db: &Connection, now: i64, actor: &str, id: &str) -> Result<(V
             }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let created = expires.saturating_sub(LIFETIME.as_secs() as i64);
+    let created: i64 = db
+        .query_row(
+            "SELECT created FROM projected_times WHERE id=?",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or_else(|| expires.saturating_sub(LIFETIME.as_secs() as i64));
     Ok((
         json!({
             "role": if sent {"sender"} else {"recipient"}, "answered": answered,

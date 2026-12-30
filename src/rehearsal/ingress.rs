@@ -44,6 +44,7 @@ pub(super) fn exercise(root: &Path) -> Result<Value> {
     paths.push((
         "fixed",
         Ok(Call::Ask {
+            ttl_secs: None,
             selection: None,
             to: "recipient".into(),
             question: "synthetic".into(),

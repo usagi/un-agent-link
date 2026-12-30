@@ -36,6 +36,24 @@ fn projection_id(
     {
         return Ok((id, key));
     }
+    // Keep the original local id and all notice receipts on extension.
+    // A reused wire id with a different transfer is still a new generation.
+    let prefix = format!("v2:{asker}:{wire}:{}:", to_lower_hex(transfer));
+    if let Some(id) = db
+        .query_row(
+            "SELECT id FROM consultations WHERE sender=?1 AND retry_key=?2||expires
+         AND expires<?3 AND answer IS NULL",
+            params![sender, prefix, expires],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        db.execute(
+            "UPDATE consultations SET expires=?,retry_key=? WHERE id=?",
+            params![expires, key, id],
+        )?;
+        return Ok((id, key));
+    }
     let occupied = db
         .query_row(
             "SELECT sender,retry_key,expires FROM consultations WHERE id=?",
@@ -283,9 +301,10 @@ impl<F: Fn() -> i64> Store<F> {
         let now = (self.clock)();
         let local = self.node_name().to_owned();
         let s = rt.store.lock().map_err(|_| StoreError::Conflict)?;
-        let mut query=s.db.prepare("SELECT asker_node,request_id,target_node,from_mailbox_id,to_mailbox_id,body_utf8,expires_at,answer_utf8,ask_transfer_id FROM consultations WHERE expires_at>? AND state IN ('open','answered') ORDER BY created_at,request_id")?;
+        let mut query=s.db.prepare("SELECT asker_node,request_id,target_node,from_mailbox_id,to_mailbox_id,body_utf8,expires_at,answer_utf8,ask_transfer_id,created_at FROM consultations WHERE expires_at>? AND state IN ('open','answered') ORDER BY created_at,request_id")?;
         let mut rows = query.query([now])?;
         let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM projected_times WHERE NOT EXISTS(SELECT 1 FROM consultations WHERE id=projected_times.id AND expires>?)",[now])?;
         let mut hooks = Vec::new();
         let mut overflow = false;
         let mut enqueue = |event| {
@@ -314,6 +333,10 @@ impl<F: Fn() -> i64> Store<F> {
             }
             let (id, key) =
                 projection_id(&tx, &asker, &id, &sender, &r.get::<_, Vec<u8>>(8)?, expires)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO projected_times(id,created) VALUES(?,?)",
+                params![id, r.get::<_, i64>(9)?],
+            )?;
             let inserted=tx.execute("INSERT INTO consultations(id,sender,dest,body,expires,answer,retry_key) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",params![id,sender,dest,body,expires,answer,key])?;
             let matches: bool = tx.query_row(
                 "SELECT sender=? AND dest=? AND body=? AND expires=? FROM consultations WHERE id=?",
@@ -365,6 +388,7 @@ impl<F: Fn() -> i64> Store<F> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn ask_v2(
         &mut self,
         rt: &V2DaemonRuntime,
@@ -373,6 +397,7 @@ impl<F: Fn() -> i64> Store<F> {
         text: &str,
         key: Option<&str>,
         selected: bool,
+        ttl_secs: u64,
     ) -> Result<String> {
         if self.current_mode()? != "open" {
             return Err(StoreError::IntakePaused);
@@ -410,7 +435,7 @@ impl<F: Fn() -> i64> Store<F> {
                 .get(sender)
                 .map(String::as_str)
                 .filter(|s| s.len() <= 128),
-            ttl_secs: LIFETIME.as_secs(),
+            ttl_secs,
             now_unix: now,
         };
         let outcome = rt
@@ -480,6 +505,30 @@ impl<F: Fn() -> i64> Store<F> {
         ))
     }
 
+    pub(crate) fn extend(
+        &mut self,
+        actor: &str,
+        id: &str,
+        until: u64,
+    ) -> Result<serde_json::Value> {
+        self.participants(actor)?;
+        if self.current_mode()? != "open" {
+            return Err(StoreError::IntakePaused);
+        }
+        let (asker, request, owner, _) = self.projection_scope(actor, id)?;
+        if asker.as_str() != self.node_name() {
+            return Err(Error::Unavailable.into());
+        }
+        let rt = self.bridge.clone().ok_or(Error::Unavailable)?;
+        let v = rt
+            .store
+            .lock()
+            .map_err(|_| StoreError::Conflict)?
+            .extend_request(&owner, &request, until, (self.clock)() as u64)
+            .map_err(StoreError::Exchange)?;
+        self.project(&rt)?;
+        Ok(v)
+    }
     pub(super) fn progress_v2(
         &self,
         actor: &str,

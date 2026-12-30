@@ -580,6 +580,27 @@ pub async fn serve(
 }
 
 async fn terminate() {
+    // The GUI subsystem has no console for Ctrl+C. Only an explicit
+    // supervisor pipe can request shutdown. EOF (lost owner) is not a stop.
+    #[cfg(windows)]
+    if std::env::var_os("UAL_SUPERVISED_STOP").as_deref() == Some(std::ffi::OsStr::new("stdin-v1"))
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if std::thread::Builder::new()
+            .name("managed-stop".into())
+            .spawn(move || {
+                use std::io::Read;
+                let mut line = [0u8; 5];
+                if std::io::stdin().read_exact(&mut line).is_ok() && &line == b"stop\n" {
+                    let _ = tx.send(());
+                }
+            })
+            .is_ok()
+            && rx.await.is_ok()
+        {
+            return;
+        }
+    }
     #[cfg(unix)]
     if let Ok(mut stream) =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())

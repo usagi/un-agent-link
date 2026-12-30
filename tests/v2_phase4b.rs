@@ -607,6 +607,57 @@ async fn two_node_v2_daemon_mcp_http_end_to_end_ask_reply_artifact_and_sse() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(seen, "remote progress missing");
+    let expiry = items[0]["expires_at"].as_u64().unwrap();
+    let extend = |until| {
+        call_tool(
+            alpha_port,
+            "/mcp/codex",
+            observer.as_str(),
+            &observer_sid,
+            "extend",
+            json!({"request_id":req_id,"until":until}),
+        )
+    };
+    for invalid in [expiry - 1, expiry + 14401] {
+        assert_eq!(extend(invalid).await["isError"], true);
+    }
+    let until = expiry + 100;
+    assert_eq!(
+        call_tool(
+            beta_port,
+            "/mcp/claude",
+            tok_b.as_str(),
+            &sid_b,
+            "extend",
+            json!({"request_id":req_id,"until":until})
+        )
+        .await["isError"],
+        true
+    );
+    let change = extend(until).await;
+    assert_eq!(change["structuredContent"]["status"], "pending", "{change}");
+    for _ in 0..80 {
+        if extend(until).await["structuredContent"]["status"] == "confirmed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        extend(until).await["structuredContent"]["status"],
+        "confirmed"
+    );
+    let updated = call_tool(
+        beta_port,
+        "/mcp/claude",
+        tok_b.as_str(),
+        &sid_b,
+        "inbox",
+        json!({}),
+    )
+    .await;
+    let open = updated["structuredContent"]["inbox"].as_array().unwrap();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0]["expires_at"], until);
     // Beta replies via MCP -> alpha observes exact answer via MCP result.
     let reply_res = call_tool(
         beta_port,
@@ -641,6 +692,7 @@ async fn two_node_v2_daemon_mcp_http_end_to_end_ask_reply_artifact_and_sse() {
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
     assert!(answered, "alpha should receive beta's reply via MCP result");
+    assert_eq!(extend(until + 1).await["isError"], true);
     assert_eq!(
         call_tool(
             beta_port,

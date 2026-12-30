@@ -190,6 +190,7 @@ impl Native {
         target: Uuid,
         n: &Notice,
         hint: &str,
+        guard: Option<&std::sync::Mutex<crate::Database>>,
     ) -> Submission {
         let id = target.to_string();
         let mut text = content(n);
@@ -266,9 +267,22 @@ impl Native {
                     .args(["send-message", &id, &text]);
             }
         }
-        #[cfg(windows)]
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        let Ok(mut child) = command.spawn() else {
+        // Endpoint discovery may have taken long enough for a concurrent
+        // result/ack. Serialize only the last check and spawn with receipts.
+        let Ok(mut child) = ({
+            let mut locked = match guard.map(|db| db.lock()).transpose() {
+                Ok(v) => v,
+                Err(_) => return Submission::NotSubmitted,
+            };
+            if let Some(db) = locked.as_mut()
+                && !db.reservation_current(n).unwrap_or(false)
+            {
+                return Submission::NotSubmitted;
+            }
+            #[cfg(windows)]
+            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+            command.spawn()
+        }) else {
             return Submission::NotSubmitted;
         };
         // Once spawned, even a non-zero exit may follow a committed send.
@@ -486,7 +500,7 @@ pub fn run(path: &Path, config: &Config, args: &[&str]) -> Result<(), String> {
             let (adapter, id) = Native::route(path, &config.actor)?;
             let outcome = database(path, config)?
                 .dispatch_for(&config.actor, |n| {
-                    rt.block_on(adapter.submit(bin, id, n, ""))
+                    rt.block_on(adapter.submit(bin, id, n, "", None))
                 })
                 .map_err(message)?;
             let status = match outcome {

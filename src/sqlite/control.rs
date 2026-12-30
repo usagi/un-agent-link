@@ -4,10 +4,12 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-#[derive(Debug, Serialize, Deserialize, Clone, Copy)]
+#[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operator {
     Status {},
+    UpdateCheck {},
+    ResumeUpdate { checkpoint: String },
     Activity {},
     Unresolved { after: i64 },
     Pause {},
@@ -125,6 +127,11 @@ impl<F: Fn() -> i64> Store<F> {
     }
 
     pub fn operate(&mut self, op: Operator) -> Result<Value> {
+        match &op {
+            Operator::UpdateCheck {} => return self.check_update(None),
+            Operator::ResumeUpdate { checkpoint } => return self.check_update(Some(checkpoint)),
+            _ => {}
+        }
         if self.bridge.is_some() && matches!(op, Operator::Freeze {}) {
             return Err(StoreError::FreezeUnsupported);
         }
@@ -195,6 +202,7 @@ impl<F: Fn() -> i64> Store<F> {
         let mut value = value;
         if self.bridge.is_some() {
             value["protocol"] = json!(2);
+            value["update_checkpoint"] = json!(1);
             value["mode_scope"] = json!("local_ipc");
         }
         Ok(value)
@@ -207,11 +215,11 @@ fn report(db: &Connection, now: i64, mode: &str) -> Result<Value> {
         "SELECT count(*) FROM outbox JOIN consultations ON id=request_id
         WHERE state='pending' AND expires>?",
     )?;
-    let stall_cutoff = now.saturating_add(crate::LIFETIME.as_secs() as i64 - 15);
+    let stall_cutoff = now.saturating_sub(15);
     let stalled: u64 = db.query_row(
         "SELECT count(*) FROM outbox JOIN consultations ON id=request_id
-         WHERE state='pending' AND expires>?1 AND expires<=?2",
-        rusqlite::params![now, stall_cutoff],
+         WHERE state='pending' AND expires>?1 AND COALESCE((SELECT created FROM projected_times WHERE id=request_id),expires-?3)<=?2",
+        rusqlite::params![now,stall_cutoff,crate::LIFETIME.as_secs() as i64],
         |r| r.get(0),
     )?;
     let expired = count("SELECT count(*) FROM consultations WHERE expires<=? AND answer IS NULL")?;

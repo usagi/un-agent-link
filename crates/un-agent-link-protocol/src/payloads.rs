@@ -34,6 +34,7 @@ pub enum DeliverKind {
     Ask = 1,
     Reply = 2,
     Receipt = 3,
+    Extend = 4,
 }
 
 impl DeliverKind {
@@ -42,6 +43,7 @@ impl DeliverKind {
             1 => Ok(Self::Ask),
             2 => Ok(Self::Reply),
             3 => Ok(Self::Receipt),
+            4 => Ok(Self::Extend),
             _ => Err(ProtocolError::InvalidPayload("unknown deliver kind")),
         }
     }

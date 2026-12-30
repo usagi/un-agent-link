@@ -2045,7 +2045,7 @@ fn tool_definitions() -> Value {
                     "body": { "type": "string" },
                     "selection":crate::session_tags::selection_schema(),
                     "retry_key": { "type": "string" },
-                    "ttl_secs": { "type": "integer", "minimum": 1 },
+                    "ttl_secs": { "type": "integer", "minimum": 1, "maximum": un_agent_link_protocol::MAX_CONSULTATION_TTL_SECS },
                     "as_session": { "type": "string" },
                     "thread_id": { "type": "string" }
                 }
@@ -2092,6 +2092,13 @@ fn tool_definitions() -> Value {
                     "thread_id": { "type": "string" }
                 }
             }
+        },
+        {
+            "name":"extend",
+            "description":"Original sender only. Extend open delivered request to Unix time until. Repeat identical time to check confirmation.",
+            "inputSchema":{"type":"object","required":["request_id","until"],"properties":{
+                "request_id":{"type":"string"},"until":{"type":"integer","minimum":1},"as_session":{"type":"string"},"thread_id":{"type":"string"}
+            }}
         },
         {
             "name":"progress_send",
@@ -2222,6 +2229,32 @@ fn dispatch_tool(
         "inbox" => tool_inbox(shared, sid, args, now),
         "reply" => tool_reply(shared, sid, args, now),
         "result" => tool_result(shared, sid, args, now),
+        "extend" => {
+            let slot = {
+                let reg = shared.sessions.lock().unwrap_or_else(|e| e.into_inner());
+                match resolve_slot(&reg, sid, args) {
+                    Ok(s) => s,
+                    Err(e) => return tool_err(e),
+                }
+            };
+            let (Some(id), Some(until)) = (
+                args["request_id"]
+                    .as_str()
+                    .and_then(|v| RequestId::parse(v).ok()),
+                args["until"].as_u64(),
+            ) else {
+                return tool_err("request_id and until required");
+            };
+            match shared
+                .store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_request(&slot.mailbox_id, &id, until, now)
+            {
+                Ok(v) => tool_ok(v),
+                Err(e) => tool_err(e),
+            }
+        }
         "progress_send" => tool_progress_send(shared, sid, args, now),
         "progress" => tool_progress(shared, sid, args, now),
         "artifact_list" => tool_artifact_list(shared, sid, args),
@@ -2571,10 +2604,13 @@ fn tool_ask(
         _ => return tool_err("selection must be a string"),
     };
     let retry_key = args.get("retry_key").and_then(Value::as_str);
-    let ttl_secs = args
-        .get("ttl_secs")
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_CONSULTATION_TTL_SECS);
+    let ttl_secs = match args.get("ttl_secs") {
+        None => DEFAULT_CONSULTATION_TTL_SECS,
+        Some(v) => match v.as_u64() {
+            Some(t @ 1..=un_agent_link_protocol::MAX_CONSULTATION_TTL_SECS) => t,
+            _ => return tool_err("ttl_secs must be 1..14400"),
+        },
+    };
     let Ok(rid_bytes) = random_bytes::<16>() else {
         return tool_err("csprng failure");
     };

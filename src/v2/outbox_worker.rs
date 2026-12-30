@@ -578,6 +578,27 @@ async fn prepare_delivery(
             }
         }
         OutboxKind::Receipt => {
+            if let Ok(ext) = serde_json::from_str::<super::extension::Extension>(&item.payload_json)
+            {
+                let deadline = ext.previous;
+                let Some(tid) = item.transfer_id else {
+                    return PreparedDelivery::TerminalFail;
+                };
+                let Some(d) = ext.delivery(item.request_id.clone(), tid) else {
+                    return PreparedDelivery::TerminalFail;
+                };
+                if now >= deadline {
+                    return PreparedDelivery::TerminalFail;
+                }
+                return PreparedDelivery::Send {
+                    key: KeyExprV2::deliver(cluster_id, item.target_node.clone()),
+                    payload: Box::new(PayloadV2::Deliver(d)),
+                    allow_artifact_compression: false,
+                    ttl_secs: Purpose::Deliver.default_ttl_secs().min(deadline - now),
+                    deadline_unix: deadline,
+                    expected_artifact_sha256: None,
+                };
+            }
             let Ok(p) = serde_json::from_str::<ReplyPayloadJson>(&item.payload_json) else {
                 return PreparedDelivery::TerminalFail;
             };

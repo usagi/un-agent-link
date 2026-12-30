@@ -67,7 +67,7 @@ impl Backend {
 }
 
 type Database = Store<fn() -> i64>;
-const USAGE: &str = "un-agent-link --config FILE [--machine NAME --app APP --session UUID] [--role LABEL] list | announce TEXT [--thread UUID]|--clear | notifications [on|off] | ask [--retry-key KEY] TO [TEXT] | inbox | ack ID | diagnose [ID] | recover ID | db-check | attention | progress-get ID | artifact-list ID | artifact-get ID NAME [OFFSET LENGTH] | artifact-send ID NAME | operator status|pause|freeze|thaw|resume|handoff|job-bind|job-event|job-retire|unresolved [AFTER] | reply ID [TEXT] | get ID [--wait SECONDS] [--compact] | mcp | claude-monitor | claude-rewake | daemon | session-keygen | app-keygen | app-run COMMAND [ARG ...]";
+const USAGE: &str = "un-agent-link --config FILE [--machine NAME --app APP --session UUID] [--role LABEL] list | announce TEXT [--thread UUID]|--clear | notifications [on|off] | ask [--ttl SECONDS] [--retry-key KEY] TO [TEXT] | inbox | ack ID | diagnose [ID] | recover ID | db-check | attention | extend ID UNTIL | progress-get ID | artifact-list ID | artifact-get ID NAME [OFFSET LENGTH] | artifact-send ID NAME | operator status|pause|update-check|resume-update CHECKPOINT|freeze|thaw|resume|handoff|job-bind|job-event|job-retire|unresolved [AFTER] | reply ID [TEXT] | get ID [--wait SECONDS] [--compact] | mcp | claude-monitor | claude-rewake | daemon | session-keygen | app-keygen | app-run COMMAND [ARG ...]";
 
 /// Optional compatibility checks in a dedicated client. These fields never
 /// select a signing key and are never forwarded to IPC or directory peers.
@@ -211,6 +211,15 @@ fn load(path: &Path) -> Result<Config, &'static str> {
         return Err("Zenoh requires ipc=true");
     }
     Ok(config)
+}
+
+fn check_database(path: &Path) -> Result<(), String> {
+    let version = un_agent_link::sqlite::schema::check(path).map_err(message)?;
+    println!(
+        "{}",
+        json!({"db_version":version,"supported":un_agent_link::sqlite::schema::VERSION,"integrity":"ok"})
+    );
+    Ok(())
 }
 
 fn db_path(path: &Path, config: &Config) -> std::path::PathBuf {
@@ -407,6 +416,28 @@ un-agent-link artifact send NODE REQUEST_ID FILE [--dir DIR] | artifact list [RE
         return Err("--rehearse does not accept a configuration".into());
     }
     let path = Path::new(file);
+    // Managed installations pass the profile filename to both commands.
+    #[cfg(all(feature = "zenoh", any(unix, windows)))]
+    if matches!(command, ["daemon"] | ["db-check"])
+        && path.file_name().is_some_and(|name| name == "config.toml")
+        && let Some(dir) = path.parent()
+        && cluster::is_cluster_dir(dir)
+    {
+        if command == ["daemon"] {
+            return run_cluster_cli(&[
+                "start",
+                "--dir",
+                dir.to_str().ok_or("invalid profile path")?,
+            ]);
+        }
+        let active = cluster::migration::verified_profile(dir).map_err(|e| e.to_string())?;
+        return check_database(
+            &active
+                .as_deref()
+                .unwrap_or(dir)
+                .join("un-agent-link-node.sqlite3"),
+        );
+    }
     let config = load(path)?;
     #[cfg(any(target_os = "linux", windows))]
     if let Some(app) = &config.app {
@@ -458,13 +489,7 @@ un-agent-link artifact send NODE REQUEST_ID FILE [--dir DIR] | artifact list [RE
         return Err("dedicated client cannot administer daemon".into());
     }
     if command == ["db-check"] {
-        let version =
-            un_agent_link::sqlite::schema::check(&db_path(path, &config)).map_err(message)?;
-        println!(
-            "{}",
-            json!({"db_version":version,"supported":un_agent_link::sqlite::schema::VERSION,"integrity":"ok"})
-        );
-        return Ok(());
+        return check_database(&db_path(path, &config));
     }
     if config.actor.is_empty() && command.first() != Some(&"daemon") {
         return Err("a mailbox is required".into());
@@ -542,6 +567,10 @@ un-agent-link artifact send NODE REQUEST_ID FILE [--dir DIR] | artifact list [RE
             ["unresolved"] => Operator::Unresolved { after: 0 },
             ["unresolved", cursor] => Operator::Unresolved {
                 after: cursor.parse().map_err(|_| "invalid cursor")?,
+            },
+            ["update-check"] => Operator::UpdateCheck {},
+            ["resume-update", checkpoint] => Operator::ResumeUpdate {
+                checkpoint: checkpoint.to_string(),
             },
             ["pause"] => Operator::Pause {},
             ["freeze"] => Operator::Freeze {},
