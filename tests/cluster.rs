@@ -1531,6 +1531,90 @@ fn cluster_dynamic_auto_wake_compact_result_local_hook_and_cli_errors() {
     assert_eq!(full_done["body"], body);
     assert_eq!(full_done["answer"], "ack reply");
 
+    // Replies arriving during a long turn stay in SQLite. Read just one,
+    // then finish the turn and expect a single wake for the remaining two.
+    let sessions = fake_codex_home.join("sessions");
+    std::fs::create_dir(&sessions).unwrap();
+    let file = sessions.join(format!("{thread_id}.jsonl"));
+    let event = |name: &str| {
+        format!(
+            "{}\n",
+            serde_json::json!({"type":"event_msg","payload":{"type":name}})
+        )
+    };
+    std::fs::write(&file, event("task_started")).unwrap();
+    let state = rusqlite::Connection::open(fake_codex_home.join("state_5.sqlite")).unwrap();
+    state
+        .execute_batch("CREATE TABLE threads(id,rollout_path,archived)")
+        .unwrap();
+    state
+        .execute(
+            "INSERT INTO threads VALUES(?,?,0)",
+            (&thread_id, file.to_str().unwrap()),
+        )
+        .unwrap();
+    let mut responder = McpClient::spawn(&ag_cfg);
+    let dest = responder.call_tool(1, "participants", serde_json::json!({}))["self"].clone();
+    let ask = |m: &mut McpClient, r: &mut McpClient, i| {
+        let q = m.call_tool(i, "ask", serde_json::json!({"to":dest,"question":"test"}));
+        r.call_tool(
+            i,
+            "reply",
+            serde_json::json!({"request_id":q["id"],"answer":secret_phrase}),
+        );
+        q["id"].as_str().unwrap().to_string()
+    };
+    let first = ask(&mut mcp, &mut responder, 101);
+    let seen = ask(&mut mcp, &mut responder, 102);
+    let last = ask(&mut mcp, &mut responder, 103);
+    let log = || std::fs::read_to_string(&adapter_log).unwrap();
+    let before = log();
+    std::thread::sleep(Duration::from_secs(7));
+    assert_eq!(log(), before);
+    assert_eq!(
+        mcp.call_tool(104, "result", serde_json::json!({"request_id":seen}))["answer"],
+        secret_phrase
+    );
+    std::fs::write(&file, event("task_complete") + &event("token_count")).unwrap();
+    let start = std::time::Instant::now();
+    while log() == before {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "missing reply batch"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let sent = log();
+    let batch = sent.strip_prefix(&before).unwrap();
+    assert_eq!(batch.lines().count(), 1);
+    assert!(
+        batch.contains(&first)
+            && batch.contains(&last)
+            && !batch.contains(&seen)
+            && !batch.contains(secret_phrase)
+    );
+    for (i, id) in [first, last].into_iter().enumerate() {
+        assert_eq!(
+            mcp.call_tool(
+                105 + i as u64,
+                "result",
+                serde_json::json!({"request_id":id})
+            )["answer"],
+            secret_phrase
+        );
+    }
+    std::fs::write(&file, event("task_started")).unwrap();
+    let seen = ask(&mut mcp, &mut responder, 120);
+    std::thread::sleep(Duration::from_secs(7));
+    assert_eq!(
+        mcp.call_tool(121, "result", serde_json::json!({"request_id":seen}))["answer"],
+        secret_phrase
+    );
+    std::fs::write(&file, event("turn_aborted")).unwrap();
+    std::thread::sleep(Duration::from_secs(6));
+    assert_eq!(log(), sent);
+    responder.close();
+
     // 8. Closing and reopening MCP automatically restores session address, banner, and thread_id.
     mcp.close();
     let mut mcp2 = McpClient::spawn(&codex_cfg);

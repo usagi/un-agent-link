@@ -10,7 +10,7 @@ use std::{
 use un_agent_link::sqlite::Notice;
 use uuid::Uuid;
 
-fn eligible(home: &Path, target: Uuid, n: &Notice, now: SystemTime) -> Result<bool> {
+fn eligible(home: &Path, target: Uuid, batch: &[Notice], now: SystemTime) -> Result<bool> {
     let db = |name: &str| -> Result<Connection> {
         let path = home.join(name);
         ensure!(
@@ -23,7 +23,14 @@ fn eligible(home: &Path, target: Uuid, n: &Notice, now: SystemTime) -> Result<bo
         )?)
     };
     let id = target.to_string();
-    let marker = format!("U.N. AgentLink {} {}.", n.kind, n.request_id);
+    let Some(n) = batch.first() else {
+        return Ok(false);
+    };
+    let marker = if batch.len() == 1 {
+        format!("U.N. AgentLink {} {}.", n.kind, n.request_id)
+    } else {
+        super::batch_content(batch)
+    };
     let first: Option<(i64, bool)> = db("queue_1.sqlite")?
         .query_row(
             "SELECT created_at_ms,instr(payload_json,?1)>0 OR instr(payload_json,?3)>0 FROM queued_items
@@ -39,19 +46,7 @@ fn eligible(home: &Path, target: Uuid, n: &Notice, now: SystemTime) -> Result<bo
     if queued <= 0 || millis - queued < 120000 {
         return Ok(false);
     }
-    let path: String = db("state_5.sqlite")?.query_row(
-        "SELECT rollout_path FROM threads WHERE id=? AND archived=0",
-        [&id],
-        |r| r.get(0),
-    )?;
-    let root = home.join("sessions").canonicalize()?;
-    let path = fs::canonicalize(path)?;
-    ensure!(
-        root.starts_with(home)
-            && path.starts_with(root)
-            && path.to_string_lossy().ends_with(&format!("{id}.jsonl")),
-        "unexpected transcript"
-    );
+    let path = super::activity::transcript(home, target)?;
     let mut f = fs::File::open(path)?;
     let m = f.metadata()?;
     if !m.is_file() || now.duration_since(m.modified()?)?.as_secs() < 60 {
@@ -195,19 +190,26 @@ pub(crate) async fn attempt(
     home: &Path,
     gui: &Path,
     target: Uuid,
-    n: &Notice,
+    notices: &[Notice],
     dynamic: bool,
 ) -> Decision {
-    let (home, gui, db, n) = (home.to_owned(), gui.to_owned(), db.clone(), n.clone());
+    let (home, gui, db, batch) = (
+        home.to_owned(),
+        gui.to_owned(),
+        db.clone(),
+        notices.to_vec(),
+    );
     tokio::task::spawn_blocking(move || {
         let allowed = || {
             db.lock().is_ok_and(|mut store| {
-                if dynamic {
-                    store.native_wake_allowed(&n, &target.to_string())
-                } else {
-                    store.wake_allowed(&n)
-                }
-                .unwrap_or(false)
+                batch.iter().any(|n| {
+                    if dynamic {
+                        store.native_wake_allowed(n, &target.to_string())
+                    } else {
+                        store.wake_allowed(n)
+                    }
+                    .unwrap_or(false)
+                })
             })
         };
         match decide(allowed(), desktop::idle()) {
@@ -218,7 +220,7 @@ pub(crate) async fn attempt(
             .and_then(|p| fs::canonicalize(p).ok())
             .unwrap_or(gui);
         if !desktop::ready(&live_gui)
-            || !eligible(&home, target, &n, SystemTime::now()).unwrap_or(false)
+            || !eligible(&home, target, &batch, SystemTime::now()).unwrap_or(false)
         {
             return Decision::Cancel;
         }
@@ -276,16 +278,38 @@ fn only_matching_idle_completed_queue_head_is_eligible() {
     .unwrap();
     let now = SystemTime::now();
     let later = now + Duration::from_secs(180);
-    assert!(!eligible(&home, target, &n, now).unwrap_or(false));
-    assert!(eligible(&home, target, &n, later).unwrap());
+    assert!(!eligible(&home, target, std::slice::from_ref(&n), now).unwrap_or(false));
+    assert!(eligible(&home, target, std::slice::from_ref(&n), later).unwrap());
+    let replies = [
+        Notice {
+            kind: "reply".into(),
+            ..n.clone()
+        },
+        Notice {
+            kind: "reply".into(),
+            request_id: "another".into(),
+            ..n.clone()
+        },
+    ];
+    q.execute(
+        "UPDATE queued_items SET payload_json=?",
+        [super::batch_content(&replies)],
+    )
+    .unwrap();
+    assert!(eligible(&home, target, &replies, later).unwrap());
+    q.execute(
+        "UPDATE queued_items SET payload_json='U.N. AgentLink ask ticket.'",
+        [],
+    )
+    .unwrap();
     q.execute(
         "INSERT INTO queued_items VALUES(?,0,20,'other')",
         [target.to_string()],
     )
     .unwrap();
-    assert!(!eligible(&home, target, &n, later).unwrap());
+    assert!(!eligible(&home, target, std::slice::from_ref(&n), later).unwrap());
     q.execute("DELETE FROM queued_items WHERE queue_order=0", [])
         .unwrap();
     fs::write(&file, b"busy").unwrap();
-    assert!(!eligible(&home, target, &n, later).unwrap());
+    assert!(!eligible(&home, target, std::slice::from_ref(&n), later).unwrap());
 }

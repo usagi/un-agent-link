@@ -1,4 +1,5 @@
 //! Local native routes. Remote messages cannot choose executables or target IDs.
+mod activity;
 pub(crate) mod agentapi;
 #[cfg(any(windows, test))]
 pub(crate) mod wake;
@@ -23,6 +24,19 @@ pub fn content(n: &Notice) -> String {
         n.request_id,
         if n.kind == "ask" { "inbox" } else { "result" }
     )
+}
+
+fn batch_content(batch: &[Notice]) -> String {
+    if batch.len() == 1 {
+        content(&batch[0])
+    } else {
+        let ids = batch
+            .iter()
+            .map(|item| item.request_id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("U.N. AgentLink replies {ids}. Check MCP result for each ID.")
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -184,16 +198,33 @@ impl Native {
         }
     }
 
+    pub(crate) async fn hold_reply(&self, target: Uuid, notice: Option<&Notice>) -> bool {
+        let Self::Codex(home, _) = self else {
+            return false;
+        };
+        if !notice.is_some_and(|n| n.kind == "reply") {
+            return false;
+        }
+        let home = home.clone();
+        !matches!(
+            tokio::task::spawn_blocking(move || activity::idle(&home, target)).await,
+            Ok(Ok(true))
+        )
+    }
+
     pub(crate) async fn submit(
         &self,
         bin: &Path,
         target: Uuid,
-        n: &Notice,
+        batch: &[Notice],
         hint: &str,
         guard: Option<&std::sync::Mutex<crate::Database>>,
     ) -> Submission {
         let id = target.to_string();
-        let mut text = content(n);
+        let Some(n) = batch.first() else {
+            return Submission::NotSubmitted;
+        };
+        let mut text = batch_content(batch);
         if n.kind == "ask" {
             text.push_str(hint);
         }
@@ -275,7 +306,9 @@ impl Native {
                 Err(_) => return Submission::NotSubmitted,
             };
             if let Some(db) = locked.as_mut()
-                && !db.reservation_current(n).unwrap_or(false)
+                && !batch
+                    .iter()
+                    .all(|item| db.reservation_current(item).unwrap_or(false))
             {
                 return Submission::NotSubmitted;
             }
@@ -500,7 +533,7 @@ pub fn run(path: &Path, config: &Config, args: &[&str]) -> Result<(), String> {
             let (adapter, id) = Native::route(path, &config.actor)?;
             let outcome = database(path, config)?
                 .dispatch_for(&config.actor, |n| {
-                    rt.block_on(adapter.submit(bin, id, n, "", None))
+                    rt.block_on(adapter.submit(bin, id, std::slice::from_ref(n), "", None))
                 })
                 .map_err(message)?;
             let status = match outcome {

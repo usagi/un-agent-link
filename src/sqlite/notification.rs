@@ -60,12 +60,16 @@ impl<F: Fn() -> i64> Store<F> {
 
     /// Finish a committed reservation after asynchronous adapter I/O.
     pub fn complete_notice(&mut self, notice: &Notice, result: Submission) -> Result<Dispatch> {
+        self.complete_batch(std::slice::from_ref(notice), result)
+    }
+
+    pub fn complete_batch(&mut self, notices: &[Notice], result: Submission) -> Result<Dispatch> {
         let (state, outcome) = match result {
             Submission::Accepted => ("queued", Dispatch::Queued),
             Submission::NotSubmitted => ("pending", Dispatch::Deferred),
             Submission::Unknown => ("uncertain", Dispatch::Uncertain),
         };
-        if self.finish_notice(notice, state)? {
+        if self.finish_batch(notices, state)? {
             Ok(outcome)
         } else {
             Ok(Dispatch::AlreadyFetched)
@@ -94,23 +98,31 @@ impl<F: Fn() -> i64> Store<F> {
     }
 
     fn finish_notice(&mut self, notice: &Notice, state: &str) -> Result<bool> {
-        let trace = self.attention && state == "queued" && notice.kind == "ask";
+        self.finish_batch(std::slice::from_ref(notice), state)
+    }
+
+    fn finish_batch(&mut self, notices: &[Notice], state: &str) -> Result<bool> {
+        let trace = self.attention && state == "queued";
         self.write(|db, now| {
-            let updated = db.execute(
-                "UPDATE outbox SET state=?1
+            let mut changed = false;
+            for notice in notices {
+                let updated = db.execute(
+                    "UPDATE outbox SET state=?1
                  WHERE request_id=?2 AND kind=?3 AND state='uncertain'
                    AND EXISTS(SELECT 1 FROM consultations WHERE id=?2
                      AND CASE ?3 WHEN 'ask' THEN dest ELSE sender END=?4)",
-                params![state, notice.request_id, notice.kind, notice.recipient],
-            )? == 1;
-            if updated && trace {
-                db.execute(
-                    "INSERT INTO attention.ask_timing(id,queued) VALUES(?,?)
+                    params![state, notice.request_id, notice.kind, notice.recipient],
+                )? == 1;
+                changed |= updated;
+                if updated && trace && notice.kind == "ask" {
+                    db.execute(
+                        "INSERT INTO attention.ask_timing(id,queued) VALUES(?,?)
                      ON CONFLICT(id) DO UPDATE SET queued=excluded.queued",
-                    params![notice.request_id, now],
-                )?;
+                        params![notice.request_id, now],
+                    )?;
+                }
             }
-            Ok(updated)
+            Ok(changed)
         })
     }
 

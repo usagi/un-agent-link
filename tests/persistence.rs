@@ -962,3 +962,90 @@ fn delayed_notice_is_diagnosable_without_replay_or_false_ack() {
     assert!(s.ack("b", &id).is_err());
     assert_eq!(s.purge_older_than(3300).unwrap(), 1);
 }
+
+#[test]
+fn native_reply_batch_preserves_reads_and_uncertain_outcomes_across_restart() {
+    use un_agent_link::sqlite::notification::{Dispatch, Submission};
+    let dir = database();
+    let mut client = open(dir.path());
+    let mut adapter = open(dir.path());
+    let mut answer = |sender| {
+        let id = client.ask(sender, "b", "q", None).unwrap();
+        client.reply("b", &id, "answer").unwrap();
+        id
+    };
+    let other = answer("c");
+    let first = answer("a");
+    let read = answer("a");
+    let last = answer("a");
+    let reserve = |db: &mut Db| {
+        let (heads, reserved) = db.claim_native_batch("a", None).unwrap();
+        assert!(!reserved);
+        let (batch, reserved) = db.claim_native_batch("a", heads.first()).unwrap();
+        assert!(reserved);
+        batch
+    };
+    let batch = reserve(&mut adapter);
+    assert_eq!(batch.len(), 3);
+    assert!(
+        batch
+            .iter()
+            .all(|n| n.recipient == "a" && n.kind == "reply")
+    );
+    client.result("a", &read).unwrap();
+    assert!(
+        !batch
+            .iter()
+            .all(|n| adapter.reservation_current(n).unwrap())
+    );
+    assert_eq!(
+        adapter
+            .complete_batch(&batch, Submission::NotSubmitted)
+            .unwrap(),
+        Dispatch::Deferred
+    );
+    drop(adapter);
+    let mut adapter = open(dir.path());
+    let batch = reserve(&mut adapter);
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0].request_id, first);
+    assert_eq!(batch[1].request_id, last);
+    client.result("a", &first).unwrap();
+    assert_eq!(
+        adapter.complete_batch(&batch, Submission::Unknown).unwrap(),
+        Dispatch::Uncertain
+    );
+    drop(adapter);
+    let mut adapter = open(dir.path());
+    assert!(adapter.claim_native_batch("a", None).unwrap().0.is_empty());
+    assert_eq!(adapter.drain_status().unwrap().uncertain, 1);
+    assert_eq!(adapter.claim_for("c").unwrap().unwrap().request_id, other);
+    client.result("a", &last).unwrap();
+    assert_eq!(adapter.drain_status().unwrap().uncertain, 1); // only c's reservation
+}
+
+#[test]
+fn native_reply_batch_is_bounded_and_does_not_block_incoming_asks() {
+    let d = database();
+    let mut s = open(d.path());
+    for _ in 0..17 {
+        let id = s.ask("a", "b", "q", None).unwrap();
+        s.reply("b", &id, "answer").unwrap();
+    }
+    let id = s.ask("c", "a", "new", None).unwrap();
+    for expected in [1, 16, 1] {
+        let (heads, _) = s.claim_native_batch("a", None).unwrap();
+        let (batch, reserved) = s.claim_native_batch("a", heads.first()).unwrap();
+        assert!(reserved);
+        assert_eq!(batch.len(), expected);
+        if batch[0].kind == "ask" {
+            assert_eq!(batch[0].request_id, id);
+        }
+        s.complete_batch(
+            &batch,
+            un_agent_link::sqlite::notification::Submission::Accepted,
+        )
+        .unwrap();
+    }
+    assert!(s.claim_native_batch("a", None).unwrap().0.is_empty());
+}

@@ -507,12 +507,12 @@ impl<F: Fn() -> i64> Store<F> {
 
     /// Reserve once. A crash after commit leaves the outcome uncertain, never pending.
     pub fn claim(&mut self) -> Result<Option<Notice>> {
-        self.claim_matching(None, false, |_| true)
+        self.claim_matching(None, false, None, |_| true)
     }
 
     /// Select only this adapter's mailbox inside the reservation transaction.
     pub fn claim_for(&mut self, recipient: &str) -> Result<Option<Notice>> {
-        self.claim_matching(Some(recipient), false, |_| true)
+        self.claim_matching(Some(recipient), false, None, |_| true)
     }
 
     /// Give an active MCP client time to acknowledge before a native wake.
@@ -522,8 +522,32 @@ impl<F: Fn() -> i64> Store<F> {
         recipient: &str,
         previous: Option<&Notice>,
     ) -> Result<(Option<Notice>, bool)> {
+        self.claim_head(recipient, previous, None)
+    }
+
+    /// Reserve only replies for the same mailbox in the same transaction.
+    /// Retain individual IDs for reads, recovery and acknowledgement.
+    pub fn claim_native_batch(
+        &mut self,
+        recipient: &str,
+        previous: Option<&Notice>,
+    ) -> Result<(Vec<Notice>, bool)> {
+        let mut batch = Vec::new();
+        let (head, reserved) = self.claim_head(recipient, previous, Some(&mut batch))?;
+        if let Some(head) = head {
+            batch.insert(0, head);
+        }
+        Ok((batch, reserved))
+    }
+
+    fn claim_head(
+        &mut self,
+        recipient: &str,
+        previous: Option<&Notice>,
+        batch: Option<&mut Vec<Notice>>,
+    ) -> Result<(Option<Notice>, bool)> {
         let mut reserved = false;
-        let next = self.claim_matching(Some(recipient), true, |head| {
+        let next = self.claim_matching(Some(recipient), true, batch, |head| {
             reserved = Some(head) == previous;
             reserved
         })?;
@@ -534,6 +558,7 @@ impl<F: Fn() -> i64> Store<F> {
         &mut self,
         recipient: Option<&str>,
         native: bool,
+        batch: Option<&mut Vec<Notice>>,
         reserve: impl FnOnce(&Notice) -> bool,
     ) -> Result<Option<Notice>> {
         let sleeping = native
@@ -567,8 +592,8 @@ impl<F: Fn() -> i64> Store<F> {
                 WHERE o.state='pending' AND c.expires>?1 AND (NOT ?3 OR o.kind='ask')
                 AND NOT EXISTS (SELECT 1 FROM muted m WHERE m.recipient=CASE o.kind WHEN 'ask' THEN c.dest ELSE c.sender END)
                 AND (?2 IS NULL OR (CASE o.kind WHEN 'ask' THEN c.dest ELSE c.sender END)=?2)
-                ORDER BY o.rowid LIMIT 1",
-                    params![now, recipient,sleeping],
+                ORDER BY (?4 AND o.kind='reply'), o.rowid LIMIT 1",
+                    params![now, recipient,sleeping,native],
                     |r| {
                         Ok(Notice {
                             request_id: r.get(0)?,
@@ -598,6 +623,16 @@ impl<F: Fn() -> i64> Store<F> {
                     WHERE request_id=? AND kind=?",
                     params![n.request_id, n.kind],
                 )?;
+                if n.kind == "reply" && let Some(extra) = batch {
+                    // Bound native command lines, including on Windows.
+                    let mut q = db.prepare("UPDATE outbox SET state='uncertain' WHERE rowid IN (
+                        SELECT o.rowid FROM outbox o JOIN consultations c ON o.request_id=c.id
+                        WHERE o.kind='reply' AND o.state='pending' AND c.sender=? AND c.answer IS NOT NULL
+                        AND c.expires>? ORDER BY o.rowid LIMIT 15) RETURNING request_id")?;
+                    for id in q.query_map(params![n.recipient, now], |row| row.get(0))? {
+                        extra.push(Notice { request_id: id?, ..n.clone() });
+                    }
+                }
             }
             Ok(next)
         });

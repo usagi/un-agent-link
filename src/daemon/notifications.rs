@@ -311,7 +311,7 @@ async fn with_store<T: Send + 'static>(
 impl Worker {
     async fn run(self, db: Shared) -> Result<(), String> {
         #[cfg(windows)]
-        let mut wake: Option<(tokio::time::Instant, Notice)> = None;
+        let mut wake: Option<(tokio::time::Instant, Vec<Notice>)> = None;
         let mut delay = Duration::from_millis(300);
         let mut candidate = None;
         loop {
@@ -334,7 +334,14 @@ impl Worker {
                 }
             }
             let recipient = self.recipient.clone();
-            let previous = candidate.take();
+            let mut previous = candidate.take();
+            if self
+                .adapter
+                .hold_reply(self.target, previous.as_ref())
+                .await
+            {
+                previous = None;
+            }
             let (next, reserved) = with_store(&db, move |store| {
                 if recipient.starts_with('~') {
                     store.expire();
@@ -344,20 +351,20 @@ impl Worker {
                         .find(|name| name.starts_with(&recipient))
                         .cloned()
                     else {
-                        return Ok((None, false));
+                        return Ok((Vec::new(), false));
                     };
-                    store.claim_native(&active, previous.as_ref())
+                    store.claim_native_batch(&active, previous.as_ref())
                 } else {
-                    store.claim_native(&recipient, previous.as_ref())
+                    store.claim_native_batch(&recipient, previous.as_ref())
                 }
             })
             .await?;
-            let Some(n) = next else {
+            let Some(n) = next.first() else {
                 delay = Duration::from_millis(300);
                 continue;
             };
             if !reserved {
-                candidate = Some(n);
+                candidate = Some(n.clone());
                 // MCP long polls recheck at most one second apart.
                 delay = delay.max(Duration::from_millis(1500));
                 continue;
@@ -366,16 +373,16 @@ impl Worker {
             // connection while waiting for an external process.
             let result = self
                 .adapter
-                .submit(&self.bin, self.target, &n, &self.hint, Some(&db))
+                .submit(&self.bin, self.target, &next, &self.hint, Some(&db))
                 .await;
             #[cfg(windows)]
-            let ticket = self.desktop.as_ref().map(|_| n.clone());
+            let ticket = self.desktop.as_ref().map(|_| next.clone());
             let app_name = match self.adapter {
                 Native::Codex(..) => "codex",
                 Native::AgentProfile(..) | Native::Antigravity(..) => "antigravity",
             };
             let outcome = with_store(&db, move |store| {
-                let outcome = store.complete_notice(&n, result)?;
+                let outcome = store.complete_batch(&next, result)?;
                 match outcome {
                     Dispatch::Queued => store.clear_adapter_issue(app_name),
                     Dispatch::Deferred => store.record_adapter_issue(
@@ -422,7 +429,13 @@ async fn run_dynamic(adapters: Vec<DynamicAdapter>, db: Shared) -> Result<(), St
     #[cfg(windows)]
     let mut wakes: BTreeMap<
         String,
-        (tokio::time::Instant, Notice, PathBuf, PathBuf, uuid::Uuid),
+        (
+            tokio::time::Instant,
+            Vec<Notice>,
+            PathBuf,
+            PathBuf,
+            uuid::Uuid,
+        ),
     > = BTreeMap::new();
     loop {
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -468,35 +481,38 @@ async fn run_dynamic(adapters: Vec<DynamicAdapter>, db: Shared) -> Result<(), St
             if next_due.get(&session).is_some_and(|due| *due > now) {
                 continue;
             }
-            let prev = previous.remove(&session);
+            let mut prev = previous.remove(&session);
+            if adapter.adapter.hold_reply(target_uuid, prev.as_ref()).await {
+                prev = None;
+            }
             let sess_clone = session.clone();
             let (next, reserved) = with_store(&db, move |store| {
-                store.claim_native(&sess_clone, prev.as_ref())
+                store.claim_native_batch(&sess_clone, prev.as_ref())
             })
             .await?;
-            let Some(notice) = next else {
+            let Some(notice) = next.first() else {
                 next_due.insert(session, now + Duration::from_millis(300));
                 continue;
             };
             if !reserved {
-                previous.insert(session.clone(), notice);
+                previous.insert(session.clone(), notice.clone());
                 next_due.insert(session, now + Duration::from_millis(1500));
                 continue;
             }
             let result = adapter
                 .adapter
-                .submit(&adapter.bin, target_uuid, &notice, &adapter.hint, Some(&db))
+                .submit(&adapter.bin, target_uuid, &next, &adapter.hint, Some(&db))
                 .await;
             #[cfg(windows)]
             let wake_info = match (&adapter.desktop, &adapter.adapter) {
                 (Some(gui), Native::Codex(home, _)) => {
-                    Some((home.clone(), gui.clone(), notice.clone()))
+                    Some((home.clone(), gui.clone(), next.clone()))
                 }
                 _ => None,
             };
             let app_name = app.clone();
             let outcome = with_store(&db, move |store| {
-                let outcome = store.complete_notice(&notice, result)?;
+                let outcome = store.complete_batch(&next, result)?;
                 match outcome {
                     Dispatch::Queued => store.clear_adapter_issue(&app_name),
                     Dispatch::Deferred => store.record_adapter_issue(
